@@ -1,0 +1,1 @@
+The benchmark process was stopped by the supervisor before DB::open because it sampled the initial, pre-pin CPU set. The untouched 2.8 GB deep-copy database clone was removed after preserving the failure status, sample, and source provenance; the source database was not modified.

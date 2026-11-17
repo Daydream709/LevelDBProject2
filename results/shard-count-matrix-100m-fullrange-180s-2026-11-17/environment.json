@@ -1,0 +1,65 @@
+{
+  "base_database": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained",
+  "base_database_file_count": 9,
+  "base_database_files_manifest_sha256": "566262e177e8c86aa820951f4fee225cab3ccce728d544c1ecf0aacf7decb418",
+  "base_database_logical_bytes": 2802160437,
+  "benchmark_binary_sha256": {
+    "16": "915707a774fa16dabd0424d9563ad13f7e05f55d16d06c36aef385e11cd68e67",
+    "256": "90ca80dcf2bf666549a48fbfec300ad36fc08fe226ec98df532d7148d40bdb66",
+    "64": "1683cc4a0891b2a0eb1f191ef0796bd0e5f97139820c4608dd27fbc975cdaa78"
+  },
+  "block_devices": "loop0                              27.7M    0 loop\nloop1                              13.1M    0 loop\nloop2                              44.7M    0 loop\nloop3                                74M    0 loop\nloop4                              13.2M    0 loop\nloop5                              92.2M    0 loop\nloop6                              63.8M    0 loop\nloop7                              92.2M    0 loop\nloop8                              32.5M    0 loop\nloop9                              63.8M    0 loop\nloop10                             28.4M    0 loop\nloop11                               74M    0 loop\nnvme0n1 Amazon Elastic Block Store  150G    0 disk",
+  "compile_flags": "-O3 -DNDEBUG -std=c++17 -Wall -Wextra -pthread -Iinclude",
+  "compiler": "g++",
+  "compiler_version": "g++-9 (Ubuntu 9.3.0-10ubuntu2) 9.3.0",
+  "configuration": {
+    "base_points": 100000000,
+    "checkpoint_points": 131072,
+    "driver_cpu_policy": "separate parent process; not pinned by the harness",
+    "engine_cpu_policy": "child and engine workers pinned to first four available CPUs",
+    "expiration": "disabled; base remains fixed for full-range query validation",
+    "free_disk_guard_gib": 10,
+    "max_buffer_points": 262144,
+    "mixed_seconds_per_run": 180,
+    "query_span_ms": 9999,
+    "query_start": 1,
+    "readers": 16,
+    "recovery": "SIGKILL, reopen, then full value scan of base and acknowledged writes",
+    "repetitions_per_shard_count": 3,
+    "rss_guard_mib": 480,
+    "series": 10000,
+    "series_shards": [
+      16,
+      64,
+      256
+    ],
+    "writers": 4
+  },
+  "date_utc": "2026-11-17",
+  "disk_free_bytes_at_capture": 24162185216,
+  "ebs_service_telemetry_collected": false,
+  "filesystem_mount": "/dev/root[/home/ubuntu/LevelDBProject2] ext4   /home/ubuntu/LevelDBProject2 rw,nosuid,nodev,relatime,discard",
+  "kernel": "5.15.0-1120-aws",
+  "production_db_source_sha256": "0fbb0b3a97e9102cf109ecd55c78b188d9f5c8ae64d270101490a04e363f4888",
+  "run_status_sha256": "9a99eab56878352a98b4accb204a84dfc2f0e09f4a3e465cc608c2f754244d79",
+  "source_hashes_sha256": {
+    "bench/soak.cpp": "fc342b465462ac8989dcb9696077c8780d6bab64ecc5ac2f29ccebc5b4ce2060",
+    "include/tsdb/db.hpp": "473e472b26482d3d84d296aae4ed49ab5f5049cd4e18ceb6cb43bd48fd91a749",
+    "scripts/finalize-100m-shard-soak.py": "fafcc6bbce27e94b82856dbf1103bc292904e96ef13758974ae87cbe9c6bf47c",
+    "scripts/guarded-soak.py": "723012682b1f604ab99ad6f78d01a63ba89320fc382540a1d2a7a7459a47e88e",
+    "scripts/shard-count-100m-soak.sh": "effb5a14764ec53c3f773ac6cb90ffe49423fec30c439e18d0cb09d460a9e9e6",
+    "scripts/soak-latency-summary.cpp": "0e88950d19e69f4cc3f1c581ff66b8df32731d4a2efa64bd312c1f34ad4cd25a",
+    "scripts/summarize-100m-shard-soak.py": "7c11d6c5e37676f498e3ac62beaa2903c8519a2104f3b7ad324617aa62c5e58d",
+    "src/db.cpp": "0fbb0b3a97e9102cf109ecd55c78b188d9f5c8ae64d270101490a04e363f4888"
+  },
+  "storage_description": "Amazon EBS NVMe on ext4; treated as SSD-equivalent per user direction",
+  "summary_csv_sha256": "8edcbe73a3b503c4ed4ae35e0a5e3e7706fda1753972f2500d2b4f0e2f62e4db",
+  "system": "Linux-5.15.0-1120-aws-x86_64-with-glibc2.29",
+  "user_reported_iops": 3000,
+  "variant_64_matches_production": true,
+  "variant_source_hashes_sha256": {
+    "16": "9b0470d2dcf783fd6c8959c618a56cfa9af3c58bb240b711b9c5fd0de567d5a5",
+    "256": "91188d29d984e5d579bdb06387386d3a8b1e28129177849aeb651739047ffb18",
+    "64": "0fbb0b3a97e9102cf109ecd55c78b188d9f5c8ae64d270101490a04e363f4888"
+  }
+}

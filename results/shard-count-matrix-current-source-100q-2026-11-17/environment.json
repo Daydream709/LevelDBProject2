@@ -1,0 +1,54 @@
+{
+  "baseline_db_source_sha256": "0fbb0b3a97e9102cf109ecd55c78b188d9f5c8ae64d270101490a04e363f4888",
+  "benchmark_binary_sha256": {
+    "16": "8641e3e5280fda2585008dda0daa00bb477826e9a5fa2ff6b0c4fefdee29b270",
+    "256": "061693984662278f47228e9b79b137e75de5b16fe11d8da9a0c03f61a9610a3f",
+    "64": "bf8b422becf74615aa43f95e88e222f7a494b39847541e39e60ae4418e84dba5"
+  },
+  "block_devices": "loop0                              27.7M    0 loop\nloop1                              13.1M    0 loop\nloop2                              44.7M    0 loop\nloop3                                74M    0 loop\nloop4                              13.2M    0 loop\nloop5                              92.2M    0 loop\nloop6                              63.8M    0 loop\nloop7                              92.2M    0 loop\nloop8                              32.5M    0 loop\nloop9                              63.8M    0 loop\nloop10                             28.4M    0 loop\nloop11                               74M    0 loop\nnvme0n1 Amazon Elastic Block Store  150G    0 disk",
+  "compile_flags": "-O3 -DNDEBUG -std=c++17 -Wall -Wextra -pthread -Iinclude",
+  "compiler": "g++",
+  "compiler_version": "g++-9 (Ubuntu 9.3.0-10ubuntu2) 9.3.0",
+  "configuration": {
+    "count_queries_per_reader": 100,
+    "default_shard_count": 64,
+    "maintenance": "expiration and checkpoint run concurrently with mixed clients",
+    "preloaded_points": 100000,
+    "readers": 16,
+    "repetitions_per_shard_count": 3,
+    "scan_queries_per_reader": 100,
+    "series": 10000,
+    "series_shards": [
+      16,
+      64,
+      256
+    ],
+    "write_batch_points": 16,
+    "writer_transactions_per_writer": 50,
+    "writers": 4
+  },
+  "date_utc": "2026-11-17",
+  "disk_free_bytes_at_capture": 24251949056,
+  "driver_cpu_policy": "Parent driver is separate and inherits shell affinity.",
+  "ebs_service_telemetry_collected": false,
+  "engine_cpu_policy": "Engine child pins itself and worker threads to the first four CPUs available to the process.",
+  "filesystem_mount": "/dev/root[/home/ubuntu/LevelDBProject2] ext4   /home/ubuntu/LevelDBProject2 rw,nosuid,nodev,relatime,discard",
+  "kernel": "5.15.0-1120-aws",
+  "raw_sha256": "d41be5b51da6f8309bc4fbc7dc7fed73a89fa22a84774b5f9d6c876ee5146249",
+  "source_hashes_sha256": {
+    "bench/mixed_bench.cpp": "af95e94a66161ff38cf7e146280022395c2c97b1b99ff64f03c112efb32b1c20",
+    "include/tsdb/db.hpp": "473e472b26482d3d84d296aae4ed49ab5f5049cd4e18ceb6cb43bd48fd91a749",
+    "scripts/shard-count-matrix.sh": "35b7e62b18c20ab35a7812dc0e77897a95fb57d38df774a379923891a1d1644d",
+    "scripts/summarize-shard-count-matrix.py": "1c39ee48d32503a13baa9875df5f2d965aff29f9a23d4a927e6086c93d5dd28c",
+    "src/db.cpp": "0fbb0b3a97e9102cf109ecd55c78b188d9f5c8ae64d270101490a04e363f4888"
+  },
+  "storage_description": "Amazon EBS NVMe on ext4; treated as SSD-equivalent per user direction.",
+  "summary_sha256": "89d7dd4e83f799348567186ca462bb47431e146869de6aef6ae02f6532e92e45",
+  "system": "Linux-5.15.0-1120-aws-x86_64-with-glibc2.29",
+  "user_reported_iops": 3000,
+  "variant_source_hashes_sha256": {
+    "16": "9b0470d2dcf783fd6c8959c618a56cfa9af3c58bb240b711b9c5fd0de567d5a5",
+    "256": "91188d29d984e5d579bdb06387386d3a8b1e28129177849aeb651739047ffb18",
+    "64": "0fbb0b3a97e9102cf109ecd55c78b188d9f5c8ae64d270101490a04e363f4888"
+  }
+}

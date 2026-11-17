@@ -1,0 +1,5 @@
+ASan/UBSan: test
+ASan/UBSan: model_test
+ASan/UBSan: flat_index_test
+ASan/UBSan: query_mode_test
+ASan/UBSan: slow_query_test

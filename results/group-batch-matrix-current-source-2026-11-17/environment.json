@@ -1,0 +1,55 @@
+{
+  "benchmark_binary_path": "provenance/group_bench",
+  "benchmark_binary_sha256": "388bc63edf39c97c24855d3b3946ddbaa53fcf530721d000b1920d25727099cf",
+  "benchmark_matrix": {
+    "group_commit": [
+      false,
+      true
+    ],
+    "iterations_per_writer": 128,
+    "points_per_batch": [
+      1,
+      16,
+      64,
+      256,
+      1000
+    ],
+    "repetitions_per_configuration": 3,
+    "series_policy": "one hot series per writer",
+    "write_api": [
+      "write_batch",
+      "put (batch size 1 only)"
+    ],
+    "writers": [
+      1,
+      4
+    ]
+  },
+  "block_devices": "loop0                              27.7M    0 loop\nloop1                              13.1M    0 loop\nloop2                              44.7M    0 loop\nloop3                                74M    0 loop\nloop4                              13.2M    0 loop\nloop5                              92.2M    0 loop\nloop6                              63.8M    0 loop\nloop7                              92.2M    0 loop\nloop8                              32.5M    0 loop\nloop9                              63.8M    0 loop\nloop10                             28.4M    0 loop\nloop11                               74M    0 loop\nnvme0n1 Amazon Elastic Block Store  150G    0 disk",
+  "compile_command": "g++ -std=c++17 -O2 -pthread -Iinclude src/db.cpp bench/group_bench.cpp -o /home/ubuntu/LevelDBProject2/results/group-batch-matrix-current-source-2026-11-17/provenance/group_bench",
+  "compile_flags": "-std=c++17 -O2 -pthread -Iinclude",
+  "compiler": "g++",
+  "compiler_version": "g++-9 (Ubuntu 9.3.0-10ubuntu2) 9.3.0",
+  "date_utc": "2026-11-17",
+  "disk_free_bytes_at_capture": 24257368064,
+  "driver_cpu_policy": "Parent driver affinity is inherited from the shell; it is not pinned by the harness.",
+  "ebs_service_telemetry_collected": false,
+  "engine_cpu_policy": "Engine child pins itself and worker threads to the first four CPUs available to the process.",
+  "filesystem_mount": "/dev/root[/home/ubuntu/LevelDBProject2] ext4   /home/ubuntu/LevelDBProject2 rw,nosuid,nodev,relatime,discard",
+  "kernel": "5.15.0-1120-aws",
+  "metadata_note": "Timing-scope wording was clarified after collection; raw measurements were not changed.",
+  "raw_file_sha256": "6f1465bae814c9828571e56745a2e5fb4c1a0d107763e2c849387fcc30009c35",
+  "source_hashes_sha256": {
+    "bench/group_bench.cpp": "90c404b9f576694cdc6508b26ed499ed87af0e2848c95f9baa5c19b8415f63f4",
+    "include/tsdb/db.hpp": "473e472b26482d3d84d296aae4ed49ab5f5049cd4e18ceb6cb43bd48fd91a749",
+    "scripts/group-batch-matrix.sh": "0261e8d8a908f6e3c632bc157c25e53a46325637411ba8af5fef04bf0aded68d",
+    "src/db.cpp": "0fbb0b3a97e9102cf109ecd55c78b188d9f5c8ae64d270101490a04e363f4888"
+  },
+  "storage_description": "Amazon EBS NVMe on ext4; treated as SSD-equivalent per user direction.",
+  "summary_csv_sha256": "438b01c9010638ce22118cea01a7dd4f01b341d463aa2c082de3239ca9780094",
+  "summary_script_sha256": "0fc2851e270fbdc3f5e492b9954e227d0006b751348d3c49b59dd2849751ba9e",
+  "system": "Linux-5.15.0-1120-aws-x86_64-with-glibc2.29",
+  "timing_scope": "foreground_s covers closed-loop writes; drain_s ends after the final checkpoint and metrics snapshot; total_s excludes the subsequent close/reopen/full-value scan, which finishes before child exit.",
+  "user_reported_iops": 3000,
+  "verification_scope": "Every run closes, reopens and scans all written points and values before the benchmark child exits; verification is outside the reported timing interval."
+}

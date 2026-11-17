@@ -1,0 +1,18 @@
+{
+  "baseline": "/home/ubuntu/LevelDBProject2/results/aggregate-bench-100m-shard-budget-2026-11-16/database",
+  "device_model": "Amazon Elastic Block Store",
+  "disk_type": "Amazon Elastic Block Store NVMe on ext4; SSD-equivalent by user direction",
+  "ebs_service_telemetry_collected": false,
+  "free_bytes_at_start": 21981483008,
+  "free_reserve_gib": 10,
+  "rss_guard_mib": 480,
+  "sigkill_not_power_loss": true,
+  "target_cpus": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "transactions": 1000,
+  "user_reported_iops": 3000
+}

@@ -1,0 +1,15 @@
+{
+  "baseline": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained",
+  "disk_type": "Amazon Elastic Block Store (NVMe presented), ext4; see disk-device.txt",
+  "free_bytes_at_start": 97707094016,
+  "free_reserve_gib": 10,
+  "rss_guard_mib": 512,
+  "sigkill_not_power_loss": true,
+  "target_cpus": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "transactions": 1000
+}

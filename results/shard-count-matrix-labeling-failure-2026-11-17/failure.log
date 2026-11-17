@@ -1,0 +1,11 @@
+Post-run summarizer failure after all nine benchmark processes returned success:
+
+Traceback (most recent call last):
+  File "scripts/summarize-shard-count-matrix.py", line 20, in <module>
+    groups[row["series_shards"]].append(row)
+KeyError: 'series_shards'
+
+Cause: the benchmark JSON did not include its compile-time shard count. The
+captured JSONL is retained unchanged and was excluded from all summaries. The
+collector was then corrected to add the count from the run loop; later tagged
+matrices completed successfully.

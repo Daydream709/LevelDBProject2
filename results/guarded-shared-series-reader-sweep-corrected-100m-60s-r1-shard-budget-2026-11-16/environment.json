@@ -1,0 +1,41 @@
+{
+  "base_checkpoint_version": 100000,
+  "base_timestamps": 10000,
+  "checkpoint_points": 131072,
+  "device_model": "Amazon Elastic Block Store",
+  "disk_device_evidence": "disk-device.txt",
+  "disk_reserve_gib": 20,
+  "disk_type": "Amazon Elastic Block Store NVMe on ext4; SSD-equivalent by user direction",
+  "driver_affinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "duration_s": 60,
+  "ebs_service_telemetry_collected": false,
+  "engine_target_cpus": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "free_bytes_at_start": 47191789568,
+  "keep_base_capacity": false,
+  "long_span": 10,
+  "max_buffer_points": 4194304,
+  "mem_total_kib": 16097684,
+  "query_start": 9900,
+  "readers": 1,
+  "rss_guard_mib": 480,
+  "shared_reader_count": 1,
+  "shared_series": true,
+  "short_span": 10,
+  "sigkill_not_power_loss": true,
+  "source": "/home/ubuntu/LevelDBProject2/results/aggregate-bench-100m-shard-budget-2026-11-16/database",
+  "user_reported_iops": 3000
+}

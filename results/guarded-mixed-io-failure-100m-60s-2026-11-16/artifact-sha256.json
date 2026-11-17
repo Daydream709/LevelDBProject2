@@ -1,0 +1,58 @@
+{
+  "sha256": {
+    "README.md": "256e14829e93bd20ed1c33af2feedd52a765a712b910843255d80d762b32d8d0",
+    "compile.stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "compile.stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "compile.txt": "ff3e895a49a9d1d2099792dba6383a00f64bd58a85560fc21a06dba5de4c1f03",
+    "database/IDENTITY": "06dca0e99927b0532816df477d7a9e925ea17dd474a35f6a0f5258513abab912",
+    "database/LOCK": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "database/MANIFEST": "0b32dd3ca3927b2bcd224bf197e64ec99de8ce5f623a6c85095515d706ba6fc7",
+    "database/WAL": "3e691b9721d031feb607a12ef999b65a8a1800e6b105b45a2876d59fa29fb611",
+    "environment.json": "c5292e4564c403ed19cdeb42b62c2226aa775e5b5f1eacd9d466fb218752195d",
+    "provenance/compile.txt": "ff3e895a49a9d1d2099792dba6383a00f64bd58a85560fc21a06dba5de4c1f03",
+    "provenance/db.cpp": "3dc5685d3b7643876b2740e360f97022f8628482512cffba4649d92be2c030b3",
+    "provenance/db.hpp": "473e472b26482d3d84d296aae4ed49ab5f5049cd4e18ceb6cb43bd48fd91a749",
+    "provenance/guarded-mixed-io-failure-100m.py": "7e905bc109fe45e3a41ee84f2901f8d29770f5b9331953bc95c33a6934824f45",
+    "provenance/guarded-soak.py": "f75a9bae8fae7fc55179a3d5fb2ec56fc72a8a987f0b81ff363fef7c69822c94",
+    "provenance/injection-test-env.py": "1892f644e20eb737c9f79640bba1e951f4f15ddf90cff4d6e1d698df8d5905c6",
+    "provenance/mixed_io_failure_100m": "aeffd0bad4416f6be232aa26efe5eaa4152cf7849ebeaee8de3904798485025f",
+    "provenance/mixed_io_failure_test.cpp": "50a649318c8b2ff097de52cc58c4aea44b68044cef1b2c41aca1392c4dde1d00",
+    "provenance/run-pinned4.py": "5e5be3fd40845c72ca8c35dbc60d848e60ae4fb8e1040d243ffe7b292cadf494",
+    "provenance/sha256.json": "2da5ebd0a6bc854882257a3b79e1aa5d050803e3ed85718f895c548a1daffa81",
+    "run.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "samples.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "status.json": "9c3119094b14af822d238bfffabe021ffcd40918ef487e1a96f5feda3c8552d4"
+  },
+  "shared_base_segment_hardlinks_not_rehashed": [
+    {
+      "bytes": 22760048,
+      "path": "database/SEG-100000",
+      "source": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained/SEG-100000"
+    },
+    {
+      "bytes": 1433960048,
+      "path": "database/SEG-51200",
+      "source": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained/SEG-51200"
+    },
+    {
+      "bytes": 717160048,
+      "path": "database/SEG-76800",
+      "source": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained/SEG-76800"
+    },
+    {
+      "bytes": 358760048,
+      "path": "database/SEG-89600",
+      "source": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained/SEG-89600"
+    },
+    {
+      "bytes": 179560048,
+      "path": "database/SEG-96000",
+      "source": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained/SEG-96000"
+    },
+    {
+      "bytes": 89960048,
+      "path": "database/SEG-99200",
+      "source": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained/SEG-99200"
+    }
+  ]
+}

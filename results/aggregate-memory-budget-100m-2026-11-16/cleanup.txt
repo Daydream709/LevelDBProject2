@@ -1,0 +1,1 @@
+Removed read-only hard-link database clone after all 30 aggregate result rows passed value/count verification. The input base was not modified.

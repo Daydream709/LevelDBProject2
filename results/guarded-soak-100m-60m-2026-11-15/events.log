@@ -1,0 +1,26 @@
+ENGINE_READY pid=4
+MIXED_START pid=3
+engine handler: pipe response timeout
+driver thread driver thread driver thread 14driver thread : 1driver thread driver thread driver thread driver thread driver thread 4driver thread driver thread driver thread 18pipe read failed13
+: 6: : driver thread pipe read faileddriver thread 
+driver thread driver thread 1710: pipe read failed
+52: : pipe read failed
+12driver thread driver thread driver thread 16: pipe read failed: pipe read failed
+driver thread pipe read failed03: 15: pipe read failed: 9
+pipe read failed
+
+19: pipe read failed7: 
+: pipe read failed: 
+pipe read failed
+11: : pipe read failed
+: pipe read failedpipe read failed
+pipe read failed
+pipe read failed
+pipe read failedpipe read failed
+8: pipe read failed
+
+
+
+MIXED_STOP pid=3
+terminate called after throwing an instance of 'std::runtime_error'
+  what():  pipe write failed

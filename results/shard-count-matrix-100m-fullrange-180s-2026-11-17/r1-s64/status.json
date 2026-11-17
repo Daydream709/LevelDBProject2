@@ -1,0 +1,34 @@
+{
+  "checkpoint_backlog_pause": {
+    "buffer_cap_reached_s": null,
+    "enabled": false,
+    "hold_completed": false,
+    "pause_duration_s": null,
+    "pause_started_s": null,
+    "peak_buffered_points": 0,
+    "released_s": null
+  },
+  "course_acceptance": false,
+  "elapsed_wall_s": 235.62710857400089,
+  "events_observed_s": {
+    "DRAIN_DONE": 184.9941877569945,
+    "ENGINE_READY": 0.5023092089977581,
+    "MIXED_START": 0.5023092089977581,
+    "MIXED_STOP": 180.48210465701413,
+    "RECOVERY_READY": 185.49529656401137,
+    "VERIFY_DONE": 235.5966973240138
+  },
+  "exit_code": 0,
+  "limits": "sampled peaks may miss transients; SIGKILL is not power loss; storage type and full course acceptance require independent verification",
+  "min_free_bytes": 24223907840,
+  "reason": null,
+  "sample_count": 470,
+  "sampled_cpu_sets": [
+    "0-3"
+  ],
+  "sampled_peak_hwm_kib": 118980,
+  "sampled_peak_logical_disk_bytes": 2815194325,
+  "sampled_peak_rss_kib": 118980,
+  "sampled_peak_wal_bytes": 3392032,
+  "success": true
+}

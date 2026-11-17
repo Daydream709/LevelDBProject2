@@ -1,0 +1,81 @@
+{
+  "sha256": {
+    "README.md": "96f9b9bd74eeed53b56d95a1f9aea1c35194aaf09dab63b179b55833f5451d98",
+    "checkpoint-metrics.jsonl": "177b76940c1216fc4c4c3d6fefa78b162d088b7c6c7760ecb0def197bcd16d84",
+    "database/IDENTITY": "06dca0e99927b0532816df477d7a9e925ea17dd474a35f6a0f5258513abab912",
+    "database/LOCK": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "database/MANIFEST": "3ad42ad8d2a695a6d5ed0c3b699edc42f806b312a3b573b8facdb99a37c49ba6",
+    "database/SEG-116386": "baba0fef1b75aa37251643000aed0a1752e855b4dee0445a157a92990ea786fc",
+    "database/SEG-124581": "d0a94f10be01983fe9a62483d1de567cdd2ef4f7c57119dc902c6eef6dc69da8",
+    "database/SEG-125581": "644a17d48f583968d3810de93f9931c1a7f6af72264ae57cf977ec313ee81801",
+    "database/WAL": "a8d331d0127dcef6c127f6bdb738838c26d5d46bd2adb244e51a09e31734cdda",
+    "environment.json": "d12d6b0bb62053150f249fb2621400f5fc08560d8ba1acaa4e20939991e3843a",
+    "events.log": "dafc6870e88ca97fa2f080b42350e25fc2050a4c9ac207cd40639b9bf762d29a",
+    "latency-0.f64le": "00eea65435440cb006472489079eab44792ab709de6b2b6579e7d67355f18c0d",
+    "latency-1.f64le": "a9dd2800498069d08cb7b0f2fc48598b40cbd46e38bab816c8d3fbe2907a6fee",
+    "latency-10.f64le": "1853dc454de4e23bfbe2dc2b070df0f32a637fec86fcf5ff48df5c305939415b",
+    "latency-11.f64le": "a6237b11f9c4f41b94923a5842b190ad9dc7a109b5393d857e67e0f2dbd9fac4",
+    "latency-12.f64le": "19f768a97d8950a9bd0629457e54e1e3797589ab11fec5d22b26888d552651f2",
+    "latency-13.f64le": "05ad553290aef6227dd4fd8c45f38a2cc31bdb411918f5129a0145cef2a24298",
+    "latency-14.f64le": "265a006700b2064cb7509a6e74ed43ad7c1ca22c83c019b8c2099c358279eede",
+    "latency-15.f64le": "c5cfae9cd28b93b4104f382555a1cd99744821be0fd814594bdc85aede64441b",
+    "latency-16.f64le": "a26e0ab4a2aed331017f2701e5766625a76b77d56cf0d0d446119bbd51ceddde",
+    "latency-17.f64le": "33c00fd9c60d915534a536ba533ad92ed4a2a664be27830e5a1e58a3a3c8d1d6",
+    "latency-18.f64le": "9a0474fe4f6c6f842b014140b89f80194efda9a0c0802d3331347a4a41341cac",
+    "latency-19.f64le": "fcdccb783f531cf77c3fea0e7dad470d387d405689f59c3f8f26f23b83bda44f",
+    "latency-2.f64le": "c32962cc6656d9ddb58a942cd0ff52ed5f1ab4784ee090bc084d95f652c64f87",
+    "latency-3.f64le": "2a9d373ccc803fa6413f337e9cda3ef224086ad28d409449943ad0f1ffb365c4",
+    "latency-4.f64le": "a934c4e09433b0ed8b7c4777c50bf59c4b2651e99f83db4a030d5aa6eedd42ca",
+    "latency-5.f64le": "4cc1f74a23eb925e3cda734ccf21c3940a3cceec0e2461414a7a350e16ee6a26",
+    "latency-6.f64le": "ec127a4c19e1cd9cf86fbc4d5539e17be4d450cc2455add6179fd587a01a1f13",
+    "latency-7.f64le": "5be8d86c2fc57858f84af1c61b38495959e483901f42b5ee88d19acfea28d284",
+    "latency-8.f64le": "84f151b7010587710c7892e3401be92d7e0b60dc00037cb433496dded768adc4",
+    "latency-9.f64le": "aba63e92fe9652e7f31a7ded325ccdfdf77d4c76091be5293b9dfcc65877cc77",
+    "latency-summary.json": "af23944bbd63fc163c1d940d1dc4db57e0823426332e44b59a635cdab94791e6",
+    "provenance/compile.txt": "caf555772b3a8ece2de6faae33ff9fa4bd603b350980e32df783fe8f2d2b6ea6",
+    "provenance/db.cpp": "3dc5685d3b7643876b2740e360f97022f8628482512cffba4649d92be2c030b3",
+    "provenance/db.hpp": "473e472b26482d3d84d296aae4ed49ab5f5049cd4e18ceb6cb43bd48fd91a749",
+    "provenance/guarded-soak.py": "f75a9bae8fae7fc55179a3d5fb2ec56fc72a8a987f0b81ff363fef7c69822c94",
+    "provenance/sha256.json": "83ef934cc5ce031192ec99ee319f5fdd7b99187b36e574138e374813ded8cade",
+    "provenance/soak-latency-summary": "9b3d393cd36ac662939e3790ee0afdab9b19c453ae2701019cd8d3a727b28041",
+    "provenance/soak-latency-summary.cpp": "0e88950d19e69f4cc3f1c581ff66b8df32731d4a2efa64bd312c1f34ad4cd25a",
+    "provenance/soak.cpp": "d42d1fa90e02c29cdfa4714b23a4198e4ad4ffcf140d7ec929fb90a91b7614e5",
+    "provenance/soak_bench_fault": "8f483b831f4217269c2cf959e5625724b108c6495f09a606d19ce018cc5cf1be",
+    "reader-latency-summary.json": "63ccd39bc80a694044230dd0bd944a8f415155ba463aa93897c718e1ecfda38f",
+    "result.jsonl": "9781a6251bcfe8c85d16df2dd7a9eeb63fa45ef11b8fbe92613664ade7471165",
+    "samples.jsonl": "a3a63451cc90e779faa91798d47ca5517cef45d1d4e12631e90d87fcf7ce44e2",
+    "status.json": "680f1d5f7971af82a3714ce87bbf9dae1ff9b4cd437347d52641ac5e966261fd"
+  },
+  "shared_base_segment_hardlinks_not_rehashed": [
+    {
+      "bytes": 22760048,
+      "path": "database/SEG-100000",
+      "source": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained/SEG-100000"
+    },
+    {
+      "bytes": 1433960048,
+      "path": "database/SEG-51200",
+      "source": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained/SEG-51200"
+    },
+    {
+      "bytes": 717160048,
+      "path": "database/SEG-76800",
+      "source": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained/SEG-76800"
+    },
+    {
+      "bytes": 358760048,
+      "path": "database/SEG-89600",
+      "source": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained/SEG-89600"
+    },
+    {
+      "bytes": 179560048,
+      "path": "database/SEG-96000",
+      "source": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained/SEG-96000"
+    },
+    {
+      "bytes": 89960048,
+      "path": "database/SEG-99200",
+      "source": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained/SEG-99200"
+    }
+  ]
+}

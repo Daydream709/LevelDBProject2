@@ -1,0 +1,21 @@
+{
+  "base": "results/guarded-scale-100m-2026-11-15/database-retained",
+  "base_points": 100000000,
+  "series_count": 10000,
+  "base_segment_count": 6,
+  "base_segment_files": [
+    "SEG-100000",
+    "SEG-51200",
+    "SEG-76800",
+    "SEG-89600",
+    "SEG-96000",
+    "SEG-99200"
+  ],
+  "query_cache": "warm; not cleared",
+  "query_threads": 1,
+  "engine_cpus": "0-3",
+  "disk_type": "Amazon EBS NVMe on ext4; SSD-equivalent per user direction",
+  "user_reported_iops": 3000,
+  "aws_side_io_telemetry_collected": false,
+  "verified_aggregate_rows": 30
+}

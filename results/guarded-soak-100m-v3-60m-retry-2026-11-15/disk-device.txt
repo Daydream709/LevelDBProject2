@@ -1,0 +1,19 @@
+NAME         TYPE   SIZE ROTA MODEL                      SERIAL               TRAN   MOUNTPOINT
+loop0        loop  27.7M    0                                                        /snap/amazon-ssm-agent/11797
+loop1        loop  13.1M    0                                                        /snap/canonical-livepatch/414
+loop2        loop  44.7M    0                                                        /snap/snapd/28254
+loop3        loop    74M    0                                                        /snap/core22/2987
+loop4        loop  13.2M    0                                                        /snap/canonical-livepatch/418
+loop5        loop  92.2M    0                                                        /snap/lxd/40953
+loop6        loop  63.8M    0                                                        /snap/core20/2922
+loop7        loop  92.2M    0                                                        /snap/lxd/41263
+loop8        loop  32.5M    0                                                        /snap/snapd/28332
+loop9        loop  63.8M    0                                                        /snap/core20/2669
+loop10       loop  28.4M    0                                                        /snap/amazon-ssm-agent/13349
+loop11       loop    74M    0                                                        /snap/core22/2955
+nvme0n1      disk   150G    0 Amazon Elastic Block Store vol045e838c06859d92a nvme   
+├─nvme0n1p1  part 149.9G    0                                                 nvme   /home/ubuntu/LevelDBProject2/.git
+├─nvme0n1p14 part     4M    0                                                 nvme   
+└─nvme0n1p15 part   106M    0                                                 nvme   /boot/efi
+SOURCE                                  FSTYPE TARGET                       OPTIONS
+/dev/root[/home/ubuntu/LevelDBProject2] ext4   /home/ubuntu/LevelDBProject2 rw,nosuid,nodev,relatime,discard

@@ -1,0 +1,1 @@
+${CXX:-g++} -std=c++17 -g -O2 -Wall -Wextra -pthread -DTSDB_FAULT_INJECTION -Iinclude src/db.cpp bench/maintenance_backlog.cpp -o build/maintenance_backlog

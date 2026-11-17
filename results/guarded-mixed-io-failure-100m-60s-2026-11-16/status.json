@@ -1,0 +1,17 @@
+{
+  "course_acceptance": false,
+  "elapsed_wall_s": 0.001268959982553497,
+  "exit_code": -9,
+  "limits": "the EIO is injected before real fdatasync; one process hosts engine and clients; the failed engine is closed normally before reopen",
+  "min_free_bytes": 21732818944,
+  "reason": "CPU affinity mismatch: 0-7",
+  "sample_count": 0,
+  "sampled_cpu_sets": [
+    "0-7"
+  ],
+  "sampled_peak_hwm_kib": 624,
+  "sampled_peak_logical_database_bytes": 0,
+  "sampled_peak_rss_kib": 624,
+  "sampled_peak_wal_bytes": 0,
+  "success": false
+}

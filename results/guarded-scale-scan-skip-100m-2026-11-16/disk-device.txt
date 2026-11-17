@@ -1,0 +1,13 @@
+findmnt -T results/guarded-scale-scan-skip-100m-2026-11-16:
+/dev/root[/home/ubuntu/LevelDBProject2] ext4 rw,nosuid,nodev,relatime,discard
+
+lsblk -o NAME,TYPE,SIZE,FSTYPE,ROTA,MODEL,MOUNTPOINT:
+nvme0n1 disk 150G Amazon Elastic Block Store NVMe (rotational=0)
+nvme0n1p1 part 149.9G ext4 mounted under the workspace bind mount
+
+/sys/block/nvme0n1/device/model: Amazon Elastic Block Store
+/sys/block/nvme0n1/queue/rotational: 0
+
+The user reports 3,000 provisioned IOPS. AWS-side IOPS and latency telemetry
+were not sampled. Per user direction this EBS is treated as SSD-equivalent for
+continued goal work; the device remains EBS.

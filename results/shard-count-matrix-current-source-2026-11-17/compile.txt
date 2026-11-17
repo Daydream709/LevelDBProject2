@@ -1,0 +1,3 @@
+g++ -O3 -DNDEBUG -std=c++17 -Wall -Wextra -pthread -Iinclude provenance/variants/db-16.cpp bench/mixed_bench.cpp -o provenance/mixed_bench-16
+g++ -O3 -DNDEBUG -std=c++17 -Wall -Wextra -pthread -Iinclude provenance/variants/db-64.cpp bench/mixed_bench.cpp -o provenance/mixed_bench-64
+g++ -O3 -DNDEBUG -std=c++17 -Wall -Wextra -pthread -Iinclude provenance/variants/db-256.cpp bench/mixed_bench.cpp -o provenance/mixed_bench-256

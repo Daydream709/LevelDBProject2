@@ -1,0 +1,15 @@
+{
+  "baseline": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained",
+  "disk_type": "inspect device evidence; EBS in current environment",
+  "free_bytes_at_start": 101512241152,
+  "free_reserve_gib": 10,
+  "rss_guard_mib": 480,
+  "sigkill_not_power_loss": true,
+  "target_cpus": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "transactions": 1000
+}

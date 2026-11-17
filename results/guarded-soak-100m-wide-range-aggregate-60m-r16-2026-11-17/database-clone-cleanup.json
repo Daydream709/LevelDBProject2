@@ -1,0 +1,53 @@
+{
+  "database_path": "database/",
+  "estimated_unique_allocated_bytes_reclaimed": 2805616640,
+  "file_count": 6,
+  "files": [
+    {
+      "allocated_bytes": 4096,
+      "link_count": 1,
+      "path": "IDENTITY",
+      "sha256": "06dca0e99927b0532816df477d7a9e925ea17dd474a35f6a0f5258513abab912",
+      "size_bytes": 9
+    },
+    {
+      "allocated_bytes": 0,
+      "link_count": 1,
+      "path": "LOCK",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size_bytes": 0
+    },
+    {
+      "allocated_bytes": 4096,
+      "link_count": 1,
+      "path": "MANIFEST",
+      "sha256": "76debe275683f5fce4d5253057c2fe07623a47e40ca8724364fb947517657cf6",
+      "size_bytes": 56
+    },
+    {
+      "allocated_bytes": 2800771072,
+      "link_count": 1,
+      "path": "SEG-351457",
+      "sha256": "d54c7e71bccb0a7e56905d04a1c375647628aba8347db2cf81902be03286d84d",
+      "size_bytes": 2800766096
+    },
+    {
+      "allocated_bytes": 4833280,
+      "link_count": 1,
+      "path": "SEG-362156",
+      "sha256": "6ef9638a75940353a551e33656a9611a329876b4792460b3a29031d4516db485",
+      "size_bytes": 4829200
+    },
+    {
+      "allocated_bytes": 4096,
+      "link_count": 1,
+      "path": "WAL",
+      "sha256": "70d51a8d07ba44bd5ac4284f591da3e0e77ea3b6f76be6c38939078df91cb239",
+      "size_bytes": 36
+    }
+  ],
+  "reason": "reclaimed workspace space to rerun the current-source 100M synchronous import gate; query/write logs, source provenance and file hashes are retained",
+  "removed_after_post_recovery_full_verification": true,
+  "status_success": true,
+  "verify_done_event": true
+}

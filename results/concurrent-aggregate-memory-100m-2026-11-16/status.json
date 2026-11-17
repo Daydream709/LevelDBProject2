@@ -1,0 +1,24 @@
+{
+  "active_query_heads_at_barrier_each_run": 96000,
+  "active_query_resources_released_each_run": true,
+  "all_160000_aggregate_rows_verified_each_run": true,
+  "all_16_queries_active_at_measurement_barrier": true,
+  "all_six_segment_sources_active_for_each_query": true,
+  "all_three_runs_completed": true,
+  "course_acceptance": false,
+  "hard_rss_bound_proven": false,
+  "no_writes_or_background_maintenance": true,
+  "observed_process_peak_rss_kib": [
+    100828,
+    100752,
+    100864
+  ],
+  "process_rss_under_512_mib_in_all_runs": true,
+  "remaining_limits": [
+    "read-only aggregate workload; no writer or maintenance overlap",
+    "only 1,000 of 10,000 series queried per cursor",
+    "process RSS observations do not prove a hard bound for allocator fragmentation or every workload",
+    "AWS-side EBS telemetry was not collected"
+  ],
+  "success": true
+}

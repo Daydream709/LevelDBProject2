@@ -1,0 +1,103 @@
+{
+  "run": "guarded-scan-per-stream-block-wide-span-100m-10m-r8-repeat2-2026-11-16",
+  "successful_guarded_run": true,
+  "mixed_seconds": 600.014,
+  "readers": 8,
+  "hot_readers": 4,
+  "query_start": 9000,
+  "short_span_ms": 100,
+  "long_span_ms": 1000,
+  "percentile_method": "18-bit ordered IEEE-754 histogram; bin width is at most about 1.6% for positive normal latencies",
+  "query_counts_by_reader": [
+    61376,
+    60190,
+    1021,
+    986,
+    16812067,
+    16696535,
+    4417242,
+    4599907
+  ],
+  "latency_records_by_thread": [
+    75400,
+    74998,
+    75130,
+    74938,
+    61376,
+    60190,
+    1021,
+    986,
+    16812067,
+    16696535,
+    4417242,
+    4599907
+  ],
+  "groups": {
+    "write": {
+      "samples": 300459,
+      "p50_ms": 5.65625,
+      "p95_ms": 14.0625,
+      "p99_ms": 22.125
+    },
+    "hot_series_scan": {
+      "samples": 21228764,
+      "p50_ms": 0.0240478515625,
+      "p95_ms": 0.1279296875,
+      "p99_ms": 0.279296875
+    },
+    "hot_series_count": {
+      "samples": 21295938,
+      "p50_ms": 0.0245361328125,
+      "p95_ms": 0.1259765625,
+      "p99_ms": 0.275390625
+    },
+    "hot_series_short_scan": {
+      "samples": 16811655,
+      "p50_ms": 0.0206298828125,
+      "p95_ms": 0.056396484375,
+      "p99_ms": 0.1435546875
+    },
+    "hot_series_short_count": {
+      "samples": 16696094,
+      "p50_ms": 0.0208740234375,
+      "p95_ms": 0.056884765625,
+      "p99_ms": 0.1455078125
+    },
+    "hot_series_long_scan": {
+      "samples": 4417109,
+      "p50_ms": 0.07373046875,
+      "p95_ms": 0.2177734375,
+      "p99_ms": 1.3359375
+    },
+    "hot_series_long_count": {
+      "samples": 4599844,
+      "p50_ms": 0.07080078125,
+      "p95_ms": 0.2119140625,
+      "p99_ms": 1.2421875
+    },
+    "baseline_100_series_scan": {
+      "samples": 61373,
+      "p50_ms": 9.0625,
+      "p95_ms": 19.125,
+      "p99_ms": 24.875
+    },
+    "baseline_100_series_count": {
+      "samples": 60188,
+      "p50_ms": 9.1875,
+      "p95_ms": 19.375,
+      "p99_ms": 25.375
+    },
+    "baseline_1000_series_scan": {
+      "samples": 1020,
+      "p50_ms": 580,
+      "p95_ms": 764,
+      "p99_ms": 820
+    },
+    "baseline_1000_series_count": {
+      "samples": 985,
+      "p50_ms": 596,
+      "p95_ms": 788,
+      "p99_ms": 884
+    }
+  }
+}

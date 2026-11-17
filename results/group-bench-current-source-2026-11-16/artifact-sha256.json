@@ -1,0 +1,10 @@
+{
+  "sha256": {
+    "README.md": "489012d304b4ea907ede6880f6a21e99f271b1e02c466f2c9b2dd777778fe2ed",
+    "environment.json": "844a1bddfd25e540d9474a837e1705ff131faa5427bafd86997677765cfff706",
+    "provenance/group_bench": "ad9531a6015a3a3167169b9b75b370f4057f9ea1fc074891c14ae923eb80259d",
+    "raw.jsonl": "6f0df92586dbce60c968af4eab229f1ffc44e04b9644fdf6dd7855f29f613eef",
+    "status.json": "369d2c30b64883cf9497a6bca13e1b600bd83c3902eded3e6b46bd6646f04dd6",
+    "summary.json": "ce7ca63c85fa5e7834f9737b056666de5427437da720e37393dce4e16ab7d73b"
+  }
+}

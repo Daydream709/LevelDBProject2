@@ -1,0 +1,12 @@
+Captured from the workspace mount after trial 2.
+
+findmnt target: /home/ubuntu/LevelDBProject2
+findmnt source: /dev/root[/home/ubuntu/LevelDBProject2]
+filesystem: ext4
+
+Block device reported by lsblk: nvme0n1, 150G, Amazon Elastic Block Store,
+ROTA=0. The workspace ext4 mount is backed by this EBS volume.
+
+Provisioned 3,000 IOPS is user-reported. This run did not collect AWS-side
+IOPS or latency telemetry. Per user direction, this EBS is treated as
+SSD-equivalent for this goal; the device remains EBS.

@@ -1,0 +1,196 @@
+{
+  "configurations": [
+    {
+      "batch_p50_ms": {
+        "median": 4.12319,
+        "range": [
+          4.11342,
+          4.13303
+        ]
+      },
+      "batch_p95_ms": {
+        "median": 4.34189,
+        "range": [
+          4.30902,
+          4.34827
+        ]
+      },
+      "batch_p99_ms": {
+        "median": 4.4218,
+        "range": [
+          4.39755,
+          4.44737
+        ]
+      },
+      "checkpoint_segment_read_bytes": {
+        "median": 10080000,
+        "range": [
+          10080000,
+          10080000
+        ]
+      },
+      "checkpoint_segment_read_requests": {
+        "median": 180000,
+        "range": [
+          180000,
+          180000
+        ]
+      },
+      "drain_s": {
+        "median": 0.0534616,
+        "range": [
+          0.0526078,
+          0.0553558
+        ]
+      },
+      "engine_peak_rss_kib": {
+        "median": 6448,
+        "range": [
+          6148,
+          6456
+        ]
+      },
+      "foreground_s": {
+        "median": 0.89345,
+        "range": [
+          0.891515,
+          0.894861
+        ]
+      },
+      "recovery_wall_s": {
+        "median": 0.0157856,
+        "range": [
+          0.0157428,
+          0.0163127
+        ]
+      },
+      "replayed_points": {
+        "median": 0,
+        "range": [
+          0,
+          0
+        ]
+      },
+      "segment_bytes_written": {
+        "median": 10040480,
+        "range": [
+          10040480,
+          10040480
+        ]
+      },
+      "strategy": "leveled",
+      "total_s": {
+        "median": 0.948323,
+        "range": [
+          0.944123,
+          0.948806
+        ]
+      },
+      "trials": 3,
+      "wal_bytes": {
+        "median": 36,
+        "range": [
+          36,
+          36
+        ]
+      }
+    },
+    {
+      "batch_p50_ms": {
+        "median": 4.11607,
+        "range": [
+          4.08395,
+          4.12965
+        ]
+      },
+      "batch_p95_ms": {
+        "median": 4.32011,
+        "range": [
+          4.23756,
+          4.32076
+        ]
+      },
+      "batch_p99_ms": {
+        "median": 4.39733,
+        "range": [
+          4.29352,
+          4.41584
+        ]
+      },
+      "checkpoint_segment_read_bytes": {
+        "median": 28000000,
+        "range": [
+          28000000,
+          28000000
+        ]
+      },
+      "checkpoint_segment_read_requests": {
+        "median": 190000,
+        "range": [
+          190000,
+          190000
+        ]
+      },
+      "drain_s": {
+        "median": 0.112256,
+        "range": [
+          0.111952,
+          0.112945
+        ]
+      },
+      "engine_peak_rss_kib": {
+        "median": 5552,
+        "range": [
+          5500,
+          5564
+        ]
+      },
+      "foreground_s": {
+        "median": 1.08125,
+        "range": [
+          1.07572,
+          1.09318
+        ]
+      },
+      "recovery_wall_s": {
+        "median": 0.00906823,
+        "range": [
+          0.00904697,
+          0.00924702
+        ]
+      },
+      "replayed_points": {
+        "median": 0,
+        "range": [
+          0,
+          0
+        ]
+      },
+      "segment_bytes_written": {
+        "median": 19000480,
+        "range": [
+          19000480,
+          19000480
+        ]
+      },
+      "strategy": "full_rewrite",
+      "total_s": {
+        "median": 1.19351,
+        "range": [
+          1.18867,
+          1.20514
+        ]
+      },
+      "trials": 3,
+      "wal_bytes": {
+        "median": 36,
+        "range": [
+          36,
+          36
+        ]
+      }
+    }
+  ],
+  "run_count": 6,
+  "successful_runs": 6
+}

@@ -1,0 +1,3 @@
+# Preflight-only attempt for the second 10-minute wide-span run
+
+The guarded runner exited before database startup because available free space was 21,131,350,016 bytes, below its fixed 20 GiB preflight threshold (21,474,836,480 bytes). No database clone, engine process, mixed phase, or query sample was produced. The retained status records the preflight failure; this directory is not a performance trial. After removing a generated clone from a separately successful and fully verified 60-second run, the 10-minute repeat completed successfully: [trial 2 report](../guarded-scan-per-stream-block-wide-span-100m-10m-r8-repeat2-2026-11-16/README.md).

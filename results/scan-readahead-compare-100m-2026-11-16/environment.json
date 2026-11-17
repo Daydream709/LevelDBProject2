@@ -1,0 +1,31 @@
+{
+  "base": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained",
+  "base_source_sha256": "3dc5685d3b7643876b2740e360f97022f8628482512cffba4649d92be2c030b3",
+  "base_metadata_sha256": {
+    "MANIFEST": "0b32dd3ca3927b2bcd224bf197e64ec99de8ce5f623a6c85095515d706ba6fc7",
+    "WAL": "3e691b9721d031feb607a12ef999b65a8a1800e6b105b45a2876d59fa29fb611",
+    "IDENTITY": "06dca0e99927b0532816df477d7a9e925ea17dd474a35f6a0f5258513abab912"
+  },
+  "device_type": "Amazon EBS NVMe on ext4; SSD-equivalent per user direction",
+  "user_reported_iops": 3000,
+  "aws_ebs_telemetry_collected": false,
+  "cpu_affinity": "four CPUs selected by benchmark (0-3 in these runs)",
+  "query_threads": 16,
+  "series_per_query": 1000,
+  "range": [
+    0,
+    10000
+  ],
+  "points_scanned_per_query": 10000000,
+  "run_order": [
+    "32-r1",
+    "64-r1",
+    "128-r1",
+    "128-r2",
+    "64-r2",
+    "32-r2"
+  ],
+  "cache_note": "Sequential order; first run warms the page cache. All runs are warm-cache observations, not cold-device tests.",
+  "python": "3.8.10",
+  "kernel": "5.15.0-1120-aws"
+}

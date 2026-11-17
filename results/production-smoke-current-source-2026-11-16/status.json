@@ -1,0 +1,1 @@
+{"success":true,"script":"scripts/test.sh","exit_code":0,"build_mode":"production, no TSDB_FAULT_INJECTION"}

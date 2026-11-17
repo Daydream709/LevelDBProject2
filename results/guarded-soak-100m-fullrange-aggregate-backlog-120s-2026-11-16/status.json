@@ -1,0 +1,37 @@
+{
+  "checkpoint_backlog_pause": {
+    "buffer_cap_reached_s": 17.552192241011653,
+    "enabled": true,
+    "hold_completed": true,
+    "pause_duration_s": 19.055191213003127,
+    "pause_started_s": 0.5024132340040524,
+    "peak_buffered_points": 32768,
+    "released_s": 19.55760444700718
+  },
+  "course_acceptance": false,
+  "elapsed_wall_s": 172.9770272889873,
+  "events_observed_s": {
+    "BUFFER_CAP_REACHED": 17.552192241011653,
+    "CHECKPOINT_PAUSED": 0.5024132340040524,
+    "CHECKPOINT_RELEASED": 19.55760444700718,
+    "DRAIN_DONE": 125.34551666100742,
+    "ENGINE_READY": 0.5024132340040524,
+    "MIXED_START": 0.5024132340040524,
+    "MIXED_STOP": 120.33275582600618,
+    "RECOVERY_READY": 125.34551666100742,
+    "VERIFY_DONE": 172.9481723580102
+  },
+  "exit_code": 0,
+  "limits": "sampled peaks may miss transients; SIGKILL is not power loss; storage type and full course acceptance require independent verification",
+  "min_free_bytes": 21539188736,
+  "reason": null,
+  "sample_count": 345,
+  "sampled_cpu_sets": [
+    "0-3"
+  ],
+  "sampled_peak_hwm_kib": 66320,
+  "sampled_peak_logical_disk_bytes": 2832472553,
+  "sampled_peak_rss_kib": 66320,
+  "sampled_peak_wal_bytes": 843848,
+  "success": true
+}

@@ -1,0 +1,82 @@
+{
+  "groups": {
+    "baseline_1000_series_count": {
+      "samples": 0
+    },
+    "baseline_1000_series_scan": {
+      "samples": 0
+    },
+    "baseline_100_series_count": {
+      "p50_ms": 2.758933,
+      "p95_ms": 3.389412,
+      "p99_ms": 3.501768,
+      "samples": 20668
+    },
+    "baseline_100_series_scan": {
+      "p50_ms": 2.713536,
+      "p95_ms": 3.334901,
+      "p99_ms": 3.440407,
+      "samples": 21017
+    },
+    "hot_series_count": {
+      "p50_ms": 0.018087000000000002,
+      "p95_ms": 0.023479999999999997,
+      "p99_ms": 0.03895,
+      "samples": 1987744
+    },
+    "hot_series_long_count": {
+      "p50_ms": 0.018087000000000002,
+      "p95_ms": 0.023479999999999997,
+      "p99_ms": 0.03895,
+      "samples": 1987744
+    },
+    "hot_series_long_scan": {
+      "p50_ms": 0.018008,
+      "p95_ms": 0.023223,
+      "p99_ms": 0.038806,
+      "samples": 1973530
+    },
+    "hot_series_scan": {
+      "p50_ms": 0.018008,
+      "p95_ms": 0.023223,
+      "p99_ms": 0.038806,
+      "samples": 1973530
+    },
+    "hot_series_short_count": {
+      "samples": 0
+    },
+    "hot_series_short_scan": {
+      "samples": 0
+    },
+    "write": {
+      "p50_ms": 5.698622,
+      "p95_ms": 11.637774,
+      "p99_ms": 81.334339,
+      "samples": 27999
+    }
+  },
+  "hot_readers": 2,
+  "latency_records_by_thread": [
+    7049,
+    6963,
+    7026,
+    6992,
+    21032,
+    20683,
+    1975096,
+    1989283
+  ],
+  "long_span_ms": 10,
+  "mixed_seconds": 60.0409,
+  "query_counts_by_reader": [
+    21032,
+    20683,
+    1975096,
+    1989283
+  ],
+  "query_start": 9900,
+  "readers": 4,
+  "run": "guarded-scan-high-watermark-skip-100m-60s-r4-buffer4m-shard-budget-2026-11-16",
+  "short_span_ms": 10,
+  "successful_guarded_run": true
+}

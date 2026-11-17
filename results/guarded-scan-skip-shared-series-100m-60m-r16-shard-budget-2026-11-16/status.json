@@ -1,0 +1,45 @@
+{
+  "audit_checks": {
+    "checkpoint_overlap": true,
+    "cpu_affinity": true,
+    "engine_exit_code": true,
+    "engine_memory_guard": true,
+    "four_writers": true,
+    "mixed_duration": true,
+    "query_records": true,
+    "reader_count": true,
+    "recovery_within_limit": true,
+    "required_events": true,
+    "sampled_disk_reserve": true,
+    "samples_present": true,
+    "shared_reader_count": true,
+    "shared_series_work": true,
+    "writer_records": true
+  },
+  "audit_method": "reconstructed from preserved result.jsonl, events.log, and samples.jsonl after the original supervisor was interrupted during latency postprocessing",
+  "course_acceptance": false,
+  "elapsed_wall_s_from_last_sample": 3879.079,
+  "event_elapsed_times_available": false,
+  "events_observed": [
+    "DRAIN_DONE",
+    "ENGINE_READY",
+    "MIXED_START",
+    "MIXED_STOP",
+    "RECOVERY_READY",
+    "VERIFY_DONE"
+  ],
+  "exit_code": 0,
+  "limits": "sampled peaks may miss transients; SIGKILL is not power loss; storage type and full course acceptance require independent verification",
+  "min_free_bytes": 15461044224,
+  "reason": null,
+  "sample_count": 7731,
+  "sampled_cpu_sets": [
+    "0-3"
+  ],
+  "sampled_peak_hwm_kib": 216564,
+  "sampled_peak_logical_disk_bytes": 6849870201,
+  "sampled_peak_rss_kib": 172444,
+  "sampled_peak_wal_bytes": 60534784,
+  "success": true,
+  "supervisor_exit_code": 130
+}

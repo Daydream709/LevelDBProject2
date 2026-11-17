@@ -1,0 +1,18 @@
+/dev/root[/home/ubuntu/LevelDBProject2] ext4
+NAME         TYPE FSTYPE   MOUNTPOINT                          SIZE MODEL
+loop0        loop squashfs /snap/amazon-ssm-agent/11797       27.7M 
+loop1        loop squashfs /snap/canonical-livepatch/414      13.1M 
+loop2        loop squashfs /snap/snapd/28254                  44.7M 
+loop3        loop squashfs /snap/core22/2987                    74M 
+loop4        loop squashfs /snap/canonical-livepatch/418      13.2M 
+loop5        loop squashfs /snap/lxd/40953                    92.2M 
+loop6        loop squashfs /snap/core20/2922                  63.8M 
+loop7        loop squashfs /snap/lxd/41263                    92.2M 
+loop8        loop squashfs /snap/snapd/28332                  32.5M 
+loop9        loop squashfs /snap/core20/2669                  63.8M 
+loop10       loop squashfs /snap/amazon-ssm-agent/13349       28.4M 
+loop11       loop squashfs /snap/core22/2955                    74M 
+nvme0n1      disk                                              150G Amazon Elastic Block Store
+├─nvme0n1p1  part ext4     /home/ubuntu/LevelDBProject2/.git 149.9G 
+├─nvme0n1p14 part                                                4M 
+└─nvme0n1p15 part vfat     /boot/efi                           106M 

@@ -1,0 +1,9 @@
+Failed checkpoint-threshold benchmark attempt
+Date: 2026-11-16
+Command: ./scripts/checkpoint-interval-bench.sh results/checkpoint-interval-bench-shard-budget-2026-11-16.jsonl
+Settings before correction: 1,000,000 points; 10,000 series; batch 1,000; automatic checkpoint thresholds in alternating order 65,536, 131,072, 262,144; max_buffer_points default 262,144; max_memory_bytes default 469,762,048.
+
+Round 1 at 65,536 completed, reopened and verified; its raw row is retained in checkpoint-interval-bench-shard-budget-2026-11-16.failed.jsonl.
+Round 1 at 131,072 failed when the engine rejected a write with: "buffer point limit exceeded; retry after checkpoint or cursor release". The standalone smoke driver does not retry rejected writes, so its pipe read then failed and the driver aborted with exit code 134. Later settings were not run in this attempt.
+
+This is a benchmark configuration/harness failure, not a failed correctness verification. The current source permits this bounded admission rejection; a client must retry after checkpoint progress. The repeat uses a fixed 1,048,576-point buffer ceiling to give each threshold enough headroom while keeping all other settings constant.

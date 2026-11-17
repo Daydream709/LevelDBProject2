@@ -1,0 +1,40 @@
+{
+  "actual_volume_iops_sampled": false,
+  "actual_volume_latency_sampled": false,
+  "base_checkpoint_version": 100000,
+  "base_timestamps": 10000,
+  "checkpoint_points": 131072,
+  "device_evidence_file": "disk-device.txt",
+  "disk_reserve_gib": 10,
+  "disk_type": "Amazon Elastic Block Store NVMe (150 GB), ext4; not local SSD",
+  "driver_affinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "duration_s": 60,
+  "engine_target_cpus": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "free_bytes_at_start": 91825963008,
+  "keep_base_capacity": false,
+  "long_span": 110,
+  "max_buffer_points": 4194304,
+  "mem_total_kib": 16097684,
+  "provisioned_iops_user_reported": 3000,
+  "query_start": 9900,
+  "rss_guard_mib": 512,
+  "shared_series": true,
+  "short_span": 10,
+  "sigkill_not_power_loss": true,
+  "source": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained",
+  "storage_treatment": "SSD-equivalent for continued goal work per user direction; device remains EBS"
+}

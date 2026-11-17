@@ -1,0 +1,5 @@
+exit_code=0
+elapsed_seconds=10.448758
+--- stdout ---
+short-write loops, partial WAL/checkpoint ENOSPC, and WAL fdatasync EIO recovery passed
+--- stderr ---

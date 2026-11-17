@@ -1,0 +1,20 @@
+MAJ:MIN FSROOT                       SOURCE                                  TARGET                       FSTYPE
+259:1   /home/ubuntu/LevelDBProject2 /dev/root[/home/ubuntu/LevelDBProject2] /home/ubuntu/LevelDBProject2 ext4
+
+NAME         MAJ:MIN FSTYPE   MODEL                      TRAN     SIZE MOUNTPOINT
+loop0          7:0   squashfs                                    27.7M /snap/amazon-ssm-agent/11797
+loop1          7:1   squashfs                                    13.1M /snap/canonical-livepatch/414
+loop2          7:2   squashfs                                    44.7M /snap/snapd/28254
+loop3          7:3   squashfs                                      74M /snap/core22/2987
+loop4          7:4   squashfs                                    13.2M /snap/canonical-livepatch/418
+loop5          7:5   squashfs                                    92.2M /snap/lxd/40953
+loop6          7:6   squashfs                                    63.8M /snap/core20/2922
+loop7          7:7   squashfs                                    92.2M /snap/lxd/41263
+loop8          7:8   squashfs                                    32.5M /snap/snapd/28332
+loop9          7:9   squashfs                                    63.8M /snap/core20/2669
+loop10         7:10  squashfs                                    28.4M /snap/amazon-ssm-agent/13349
+loop11         7:11  squashfs                                      74M /snap/core22/2955
+nvme0n1      259:0            Amazon Elastic Block Store nvme     150G 
+├─nvme0n1p1  259:1   ext4                                nvme   149.9G /home/ubuntu/LevelDBProject2/.git
+├─nvme0n1p14 259:2                                       nvme       4M 
+└─nvme0n1p15 259:3   vfat                                nvme     106M /boot/efi

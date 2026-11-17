@@ -1,0 +1,1 @@
+g++ -std=c++17 -O2 -pthread -Iinclude src/db.cpp bench/group_bench.cpp -o /home/ubuntu/LevelDBProject2/results/group-batch-matrix-current-source-2026-11-17/provenance/group_bench

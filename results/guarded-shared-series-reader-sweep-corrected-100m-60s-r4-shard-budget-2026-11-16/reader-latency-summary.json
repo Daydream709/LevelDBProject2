@@ -1,0 +1,82 @@
+{
+  "groups": {
+    "baseline_1000_series_count": {
+      "samples": 0
+    },
+    "baseline_1000_series_scan": {
+      "samples": 0
+    },
+    "baseline_100_series_count": {
+      "p50_ms": 5.9063609999999995,
+      "p95_ms": 6.8792159999999996,
+      "p99_ms": 7.3545679999999996,
+      "samples": 9994
+    },
+    "baseline_100_series_scan": {
+      "p50_ms": 5.863973,
+      "p95_ms": 6.859894,
+      "p99_ms": 7.270213999999999,
+      "samples": 10050
+    },
+    "hot_series_count": {
+      "p50_ms": 0.017869000000000003,
+      "p95_ms": 0.022838,
+      "p99_ms": 0.036119,
+      "samples": 2185462
+    },
+    "hot_series_long_count": {
+      "p50_ms": 0.017869000000000003,
+      "p95_ms": 0.022838,
+      "p99_ms": 0.036119,
+      "samples": 2185462
+    },
+    "hot_series_long_scan": {
+      "p50_ms": 0.017786,
+      "p95_ms": 0.022782999999999998,
+      "p99_ms": 0.036093,
+      "samples": 2172138
+    },
+    "hot_series_scan": {
+      "p50_ms": 0.017786,
+      "p95_ms": 0.022782999999999998,
+      "p99_ms": 0.036093,
+      "samples": 2172138
+    },
+    "hot_series_short_count": {
+      "samples": 0
+    },
+    "hot_series_short_scan": {
+      "samples": 0
+    },
+    "write": {
+      "p50_ms": 5.661524,
+      "p95_ms": 11.495744,
+      "p99_ms": 62.794619999999995,
+      "samples": 28753
+    }
+  },
+  "hot_readers": 2,
+  "latency_records_by_thread": [
+    7163,
+    7239,
+    7163,
+    7211,
+    10058,
+    10001,
+    2173781,
+    2187221
+  ],
+  "long_span_ms": 10,
+  "mixed_seconds": 60.0401,
+  "query_counts_by_reader": [
+    10058,
+    10001,
+    2173781,
+    2187221
+  ],
+  "query_start": 9900,
+  "readers": 4,
+  "run": "guarded-shared-series-reader-sweep-corrected-100m-60s-r4-shard-budget-2026-11-16",
+  "short_span_ms": 10,
+  "successful_guarded_run": true
+}

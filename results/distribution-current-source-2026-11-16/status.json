@@ -1,0 +1,14 @@
+{
+  "all_cases_reopen_and_full_scan_verify": true,
+  "configurations": 2,
+  "course_acceptance": false,
+  "limits": [
+    "400,000 points per run; three repetitions per distribution.",
+    "The four-series case has one writer per series and no same-series write contention.",
+    "No readers or long-running maintenance workload.",
+    "EBS service telemetry was not collected."
+  ],
+  "repetitions_per_configuration": 3,
+  "run_count": 6,
+  "success": true
+}

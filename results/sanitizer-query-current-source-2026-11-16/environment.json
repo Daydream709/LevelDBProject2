@@ -1,0 +1,41 @@
+{
+  "asan_ubsan_flags": "-std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -Iinclude -DTSDB_TEST_TIMEOUT_SECONDS=120",
+  "binary_hashes_sha256": {
+    "flat_index_test_asan_ubsan": "c1c652067d41f174c68ce58265cba2076f27882dc7c222f1cdfdea9bea77c4b3",
+    "model_test_asan_ubsan": "1b71a9eb08156b5d9f5441093a0b52dce33344b04781cd2d04edd9f5d2b9e896",
+    "query_mode_test_asan_ubsan": "00efaeb1060d6e168f062acf35957a1e08d04298d7287a43a1e4a5cf0f153918",
+    "shard_parallel_tsan": "f62e881c12f3f0ca57f4a5aa142cffbe0b05b036adf6792b82477ad89794a6d1",
+    "slow_query_test_asan_ubsan": "8492ab7b2fe6297ed6825de346e97a345bad2a25036e9a24792c3bfdec9c5b06",
+    "test_asan_ubsan": "9fe28c19cd55fe3cff43d3973a6b0566920fd22bc1d90d58da7fb25224ab26fd"
+  },
+  "compiler": "clang++",
+  "compiler_version": "clang version 14.0.6 (https://github.com/OpenCilk/opencilk-project fc90ded2b090672f84c58d12d8d85cd999eb6c1a)",
+  "date_utc": "2026-11-16",
+  "kernel": "5.15.0-1120-aws",
+  "leak_sanitizer_enabled": false,
+  "leak_sanitizer_limit": "ptrace unavailable in this host",
+  "regular_test_log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "run_log_sha256": "9c2bdf28a53256378f50afa4eae7ae94a1142e21bd4cbc7d4933bcf9756160ce",
+  "source_hashes_sha256": {
+    "scripts/sanitizer-query-tests.sh": "58b4c80f2ad2fea4873c287f8be4a969f68e5d9eed65d2c6df0b99d82d96e470",
+    "scripts/tsan-shard-test.sh": "5222e2167e391206043af8fbe1a804b7165ed86406977fbea790a27fa8c50a06",
+    "src/db.cpp": "3dc5685d3b7643876b2740e360f97022f8628482512cffba4649d92be2c030b3",
+    "tests/flat_index_test.cpp": "250dd4e2cc6b6db0046c4a23eede098301fccf3728c28bd89dbc920d24e7e9b7",
+    "tests/model_test.cpp": "686fe66a2a5a8eef6461a5fa41f8d7ed5c26f3b0c5747917bc3716f97d0ff3b8",
+    "tests/query_mode_test.cpp": "0a50162d2d28da447714c0fa83db55222e42bd81792335dcb65aed28ca52a284",
+    "tests/shard_parallel_test.cpp": "7e7ed721e760f5758cb5bff9916f769b560647759f6fb027a20810615886c2fc",
+    "tests/slow_query_test.cpp": "2e43e47a4d90decc0cece8a5e9844306b2986a7cf7f916d03677b055aec79256",
+    "tests/test.cpp": "cb124a044f5a565c52fc76eb8d0524bacb9d20ad2095e8d1efd27d2bae4859c6"
+  },
+  "system": "Linux-5.15.0-1120-aws-x86_64-with-glibc2.29",
+  "tests_passed": [
+    "test (ASan/UBSan)",
+    "model_test (ASan/UBSan)",
+    "flat_index_test (ASan/UBSan)",
+    "query_mode_test (ASan/UBSan)",
+    "slow_query_test (ASan/UBSan, TSDB_FAULT_INJECTION)",
+    "shard_parallel_test (TSan, TSDB_FAULT_INJECTION)"
+  ],
+  "tsan_flags": "-std=c++17 -O1 -g -fsanitize=thread -fno-omit-frame-pointer -pthread -Iinclude -DTSDB_FAULT_INJECTION",
+  "tsan_log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}

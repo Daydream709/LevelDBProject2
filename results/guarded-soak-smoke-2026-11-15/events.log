@@ -1,0 +1,14 @@
+ENGINE_READY pid=6
+MIXED_START pid=5
+engine request: timestamp order or expiration violation
+driver thread 2: non-retryable write error
+engine request: timestamp order or expiration violation
+engine request: timestamp order or expiration violation
+driver thread 1: non-retryable write errorengine request: 
+timestamp order or expiration violation
+driver thread 0: non-retryable write error
+driver thread 3: non-retryable write error
+MIXED_STOP pid=5
+DRAIN_DONE pid=6
+terminate called after throwing an instance of 'std::runtime_error'
+  what():  workload failed

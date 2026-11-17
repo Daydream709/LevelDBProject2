@@ -1,0 +1,6 @@
+exit_code=0
+TSDB_TEST_FDATASYNC_DELAY_US=1000
+ASAN_OPTIONS=detect_leaks=0
+--- stdout ---
+short-write loops, partial WAL/checkpoint ENOSPC, and WAL fdatasync EIO recovery passed
+--- stderr ---

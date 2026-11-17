@@ -1,0 +1,23 @@
+{
+  "course_acceptance": false,
+  "elapsed_wall_s": 929.0130455640028,
+  "events_observed_s": {
+    "DRAIN_DONE": 758.1676109770051,
+    "ENGINE_READY": 0.10134777400526218,
+    "FRONT_DONE": 757.564949585998,
+    "RECOVERY_READY": 758.1676109770051,
+    "VERIFY_DONE": 928.5006707230059
+  },
+  "exit_code": 0,
+  "limits": "periodic samples can miss transient peaks; EBS/local SSD and course mixed workload are not verified",
+  "reason": null,
+  "sample_count": 9241,
+  "sampled_cpu_sets": [
+    "0-3"
+  ],
+  "sampled_peak_hwm_kib": 11736,
+  "sampled_peak_logical_disk_bytes": 2870403465,
+  "sampled_peak_rss_kib": 11736,
+  "sampled_peak_wal_bytes": 2402836,
+  "success": true
+}

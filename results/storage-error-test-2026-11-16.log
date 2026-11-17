@@ -1,0 +1,1 @@
+short-write loops, partial WAL/checkpoint ENOSPC, and WAL fdatasync EIO recovery passed

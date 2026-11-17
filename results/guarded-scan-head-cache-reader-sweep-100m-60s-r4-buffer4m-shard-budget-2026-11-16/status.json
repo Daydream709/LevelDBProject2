@@ -1,0 +1,21 @@
+{
+  "course_acceptance": false,
+  "elapsed_wall_s": 10.530286492983578,
+  "events_observed_s": {
+    "ENGINE_READY": 0.5021726249833591,
+    "MIXED_START": 0.5021726249833591
+  },
+  "exit_code": -9,
+  "limits": "sampled peaks may miss transients; SIGKILL is not power loss; storage type and full course acceptance require independent verification",
+  "min_free_bytes": 21460324352,
+  "reason": "disk free below guard",
+  "sample_count": 22,
+  "sampled_cpu_sets": [
+    "0-3"
+  ],
+  "sampled_peak_hwm_kib": 7876,
+  "sampled_peak_logical_disk_bytes": 3284548689,
+  "sampled_peak_rss_kib": 7324,
+  "sampled_peak_wal_bytes": 2544584,
+  "success": false
+}

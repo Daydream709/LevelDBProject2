@@ -1,0 +1,170 @@
+{
+  "configurations": [
+    {
+      "configuration": "four_series_hot_set",
+      "drain_s": {
+        "median": 0.310402,
+        "range": [
+          0.307687,
+          0.310762
+        ]
+      },
+      "engine_peak_rss_kib": {
+        "median": 11808,
+        "range": [
+          11616,
+          14040
+        ]
+      },
+      "foreground_s": {
+        "median": 5.90678,
+        "range": [
+          5.69503,
+          5.98401
+        ]
+      },
+      "max_group": {
+        "median": 4,
+        "range": [
+          3,
+          4
+        ]
+      },
+      "points_per_second": {
+        "median": 67718.7909487064,
+        "range": [
+          66844.80808020041,
+          70236.68005260728
+        ]
+      },
+      "series_count": 4,
+      "total_s": {
+        "median": 6.21447,
+        "range": [
+          6.00544,
+          6.29477
+        ]
+      },
+      "transaction_p50_ms": {
+        "median": 5.94317,
+        "range": [
+          5.93484,
+          5.96911
+        ]
+      },
+      "transaction_p95_ms": {
+        "median": 6.16067,
+        "range": [
+          6.15314,
+          6.24389
+        ]
+      },
+      "transaction_p99_ms": {
+        "median": 6.73526,
+        "range": [
+          6.60019,
+          6.99364
+        ]
+      },
+      "transactions": {
+        "median": 4000,
+        "range": [
+          4000,
+          4000
+        ]
+      },
+      "trials": 3,
+      "wal_syncs": {
+        "median": 2000,
+        "range": [
+          1999,
+          2000
+        ]
+      }
+    },
+    {
+      "configuration": "ten_thousand_series_uniform",
+      "drain_s": {
+        "median": 0.362432,
+        "range": [
+          0.353539,
+          0.375574
+        ]
+      },
+      "engine_peak_rss_kib": {
+        "median": 11664,
+        "range": [
+          11624,
+          11912
+        ]
+      },
+      "foreground_s": {
+        "median": 6.11228,
+        "range": [
+          6.0608,
+          6.13642
+        ]
+      },
+      "max_group": {
+        "median": 3,
+        "range": [
+          3,
+          3
+        ]
+      },
+      "points_per_second": {
+        "median": 65442.02817933733,
+        "range": [
+          65184.58645268739,
+          65997.88806758184
+        ]
+      },
+      "series_count": 10000,
+      "total_s": {
+        "median": 6.48786,
+        "range": [
+          6.42323,
+          6.48996
+        ]
+      },
+      "transaction_p50_ms": {
+        "median": 6.17394,
+        "range": [
+          6.15937,
+          6.18459
+        ]
+      },
+      "transaction_p95_ms": {
+        "median": 6.39844,
+        "range": [
+          6.39654,
+          6.4035
+        ]
+      },
+      "transaction_p99_ms": {
+        "median": 7.21879,
+        "range": [
+          6.71552,
+          8.121
+        ]
+      },
+      "transactions": {
+        "median": 4000,
+        "range": [
+          4000,
+          4000
+        ]
+      },
+      "trials": 3,
+      "wal_syncs": {
+        "median": 2000,
+        "range": [
+          2000,
+          2001
+        ]
+      }
+    }
+  ],
+  "run_count": 6,
+  "successful_runs": 6
+}

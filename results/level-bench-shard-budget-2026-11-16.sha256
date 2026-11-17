@@ -1,0 +1,7 @@
+e3269f30d109948a1ff590611c3bb7faf07a64381b5e46e8faab3c8d50e7b418  src/db.cpp
+473e472b26482d3d84d296aae4ed49ab5f5049cd4e18ceb6cb43bd48fd91a749  include/tsdb/db.hpp
+eeb852be9049410db98dd9243573268a684677b0fe4a51d62d901e3448606bb8  results/level-bench-shard-budget-2026-11-16/artifacts/smoke.cpp
+4f532952364ba29a524ae7a54ef30de76bf119950d73a5b04770870af8990a6b  results/level-bench-shard-budget-2026-11-16/artifacts/smoke_bench
+81aa474c607560ecaf6a5f394171f2c484865ee5924a712e1cd2d9e263859946  scripts/level-bench.sh
+372d1c8bcac012de530514860f07078259ef9a81b96789407607730cd66d4640  results/level-bench-shard-budget-2026-11-16.jsonl
+30a2691c059cd344f5fd96f4ebdf261bee5977354f6b5144478d482a9e58d441  results/LEVELS.md

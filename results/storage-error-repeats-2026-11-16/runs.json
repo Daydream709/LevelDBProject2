@@ -1,0 +1,31 @@
+{
+  "runs": [
+    {
+      "run": 1,
+      "exit_code": 0,
+      "elapsed_seconds": 10.448758118000114,
+      "stdout": "short-write loops, partial WAL/checkpoint ENOSPC, and WAL fdatasync EIO recovery passed",
+      "stderr": ""
+    },
+    {
+      "run": 2,
+      "exit_code": 0,
+      "elapsed_seconds": 10.549052414979087,
+      "stdout": "short-write loops, partial WAL/checkpoint ENOSPC, and WAL fdatasync EIO recovery passed",
+      "stderr": ""
+    },
+    {
+      "run": 3,
+      "exit_code": 0,
+      "elapsed_seconds": 10.516860267001903,
+      "stdout": "short-write loops, partial WAL/checkpoint ENOSPC, and WAL fdatasync EIO recovery passed",
+      "stderr": ""
+    }
+  ],
+  "database_source_sha256": "7a9f6252757e64fc00098c101462716f64b121b5864cf8eee1cae3d8d4f440af",
+  "test_source_sha256": "57c58aa1c66cc6e200d5ac0ff9fbd57c6ab794c8013fd94d024feeb80099a36c",
+  "runner_sha256": "bef38a26b8546396a9b7284677d3095ab35772c2362db4c2a91512b69e1e1d1d",
+  "test_binary_sha256": "031792e3e903882f7b26812136aecb5ea43612a559a390a0aa2654a968c280e6",
+  "compile_command": "g++ -std=c++17 -g -Wall -Wextra -pthread -O2 -DTSDB_FAULT_INJECTION -Iinclude src/db.cpp tests/storage_error_test.cpp -o build/storage_error_test",
+  "fdatasync_delay_us": 0
+}

@@ -1,0 +1,21 @@
+{
+  "course_acceptance": false,
+  "elapsed_wall_s": 0.503729830001248,
+  "events_observed_s": {
+    "ENGINE_READY": 0.5021508329955395,
+    "MIXED_START": 0.5021508329955395
+  },
+  "exit_code": -9,
+  "limits": "sampled peaks may miss transients; SIGKILL is not power loss; storage type and full course acceptance require independent verification",
+  "min_free_bytes": 122743234560,
+  "reason": "engine VmHWM reached guard",
+  "sample_count": 2,
+  "sampled_cpu_sets": [
+    "0-3"
+  ],
+  "sampled_peak_hwm_kib": 6080,
+  "sampled_peak_logical_disk_bytes": 3160137,
+  "sampled_peak_rss_kib": 6080,
+  "sampled_peak_wal_bytes": 55244,
+  "success": false
+}

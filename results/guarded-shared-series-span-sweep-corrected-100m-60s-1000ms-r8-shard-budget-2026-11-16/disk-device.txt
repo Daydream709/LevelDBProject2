@@ -1,0 +1,27 @@
+findmnt -T /home/ubuntu/LevelDBProject2/results/guarded-shared-series-span-sweep-corrected-100m-60s-1000ms-r8-shard-budget-2026-11-16:
+SOURCE                                  TARGET                       FSTYPE OPTIONS
+/dev/root[/home/ubuntu/LevelDBProject2] /home/ubuntu/LevelDBProject2 ext4   rw,nosuid,nodev,relatime,discard
+
+lsblk:
+NAME         TYPE MODEL                      TRAN     SIZE MOUNTPOINT
+loop0        loop                                    27.7M /snap/amazon-ssm-agent/11797
+loop1        loop                                    13.1M /snap/canonical-livepatch/414
+loop2        loop                                    44.7M /snap/snapd/28254
+loop3        loop                                      74M /snap/core22/2987
+loop4        loop                                    13.2M /snap/canonical-livepatch/418
+loop5        loop                                    92.2M /snap/lxd/40953
+loop6        loop                                    63.8M /snap/core20/2922
+loop7        loop                                    92.2M /snap/lxd/41263
+loop8        loop                                    32.5M /snap/snapd/28332
+loop9        loop                                    63.8M /snap/core20/2669
+loop10       loop                                    28.4M /snap/amazon-ssm-agent/13349
+loop11       loop                                      74M /snap/core22/2955
+nvme0n1      disk Amazon Elastic Block Store nvme     150G 
+├─nvme0n1p1  part                            nvme   149.9G /home/ubuntu/LevelDBProject2/.git
+├─nvme0n1p14 part                            nvme       4M 
+└─nvme0n1p15 part                            nvme     106M /boot/efi
+
+/sys/block/nvme0n1/device/model: Amazon Elastic Block Store
+/sys/block/nvme0n1/queue/rotational: 0
+
+The user reports 3,000 provisioned IOPS. AWS-side IOPS and latency telemetry were not sampled. Per user direction this EBS is treated as SSD-equivalent for continued goal work; the device remains EBS.

@@ -1,0 +1,1 @@
+Removed 2800080137 generated database bytes after status.success=true and full verification. The original base checkpoint is untouched.

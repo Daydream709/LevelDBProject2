@@ -1,0 +1,12 @@
+{
+  "course_acceptance": false,
+  "elapsed_s": 52.48976075698738,
+  "exit_code": 0,
+  "limits": "SIGKILL is not power loss; recovery uses a warm page cache; sampled RSS may miss transients",
+  "observed_target_affinities": [
+    "0-3"
+  ],
+  "reason": null,
+  "sampled_peak_hwm_kib": 89732,
+  "success": true
+}

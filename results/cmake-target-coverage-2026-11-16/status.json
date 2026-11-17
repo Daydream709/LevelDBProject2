@@ -1,0 +1,38 @@
+{
+  "all_14_benchmark_sources_mapped": true,
+  "all_34_test_sources_mapped": true,
+  "cmake_configure_success": false,
+  "concurrent_aggregate_active_merge_heads": [
+    96000,
+    96000,
+    96000
+  ],
+  "concurrent_aggregate_all_rows_verified": true,
+  "concurrent_aggregate_peak_rss_kib": [
+    100828,
+    100752,
+    100864
+  ],
+  "concurrent_aggregate_runs_passed": 3,
+  "course_acceptance": false,
+  "coverage_check_passed": true,
+  "direct_compile_logs": [
+    "aggregate_bench.build.log",
+    "maintenance_backlog.build.log",
+    "make_soak_fixture.build.log",
+    "mixed_io_failure_test.build.log",
+    "concurrent_aggregate_memory_bench.build.log"
+  ],
+  "direct_compiles_passed": [
+    "aggregate_bench",
+    "maintenance_backlog",
+    "make_soak_fixture",
+    "mixed_io_failure_test",
+    "concurrent_aggregate_memory_bench"
+  ],
+  "mixed_io_control_run_passed": true,
+  "mixed_io_control_run_read_errors": 0,
+  "mixed_io_control_run_recovered_points": 212,
+  "mixed_io_control_run_seconds": 60,
+  "reason": "CMake installation is missing its version-matched cmake-data module directory; package download could not resolve the Ubuntu mirror."
+}

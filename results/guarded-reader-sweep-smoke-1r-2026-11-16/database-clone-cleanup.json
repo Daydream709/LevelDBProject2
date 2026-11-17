@@ -1,0 +1,53 @@
+{
+  "database_path": "database/",
+  "estimated_unique_allocated_bytes_reclaimed": 2801020928,
+  "file_count": 6,
+  "files": [
+    {
+      "allocated_bytes": 4096,
+      "link_count": 1,
+      "path": "IDENTITY",
+      "sha256": "06dca0e99927b0532816df477d7a9e925ea17dd474a35f6a0f5258513abab912",
+      "size_bytes": 9
+    },
+    {
+      "allocated_bytes": 0,
+      "link_count": 1,
+      "path": "LOCK",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size_bytes": 0
+    },
+    {
+      "allocated_bytes": 4096,
+      "link_count": 1,
+      "path": "MANIFEST",
+      "sha256": "a7dc6117866fbe0599553ae5056691834c850e85d84fd90fc592f38506d5ddcd",
+      "size_bytes": 56
+    },
+    {
+      "allocated_bytes": 2800087040,
+      "link_count": 1,
+      "path": "SEG-100001",
+      "sha256": "facd896500be0d31d57983decda58b44177f67d1fe76741294294064b2f53f20",
+      "size_bytes": 2800080048
+    },
+    {
+      "allocated_bytes": 921600,
+      "link_count": 1,
+      "path": "SEG-102049",
+      "sha256": "a14af645099a168886c3b4872ca188cddd2fc4425e3063554230a8624b5580aa",
+      "size_bytes": 917588
+    },
+    {
+      "allocated_bytes": 4096,
+      "link_count": 1,
+      "path": "WAL",
+      "sha256": "f0dfed079998a51111b81dddb3a02eb7fa33fc920cf8951e612235595f953b3a",
+      "size_bytes": 36
+    }
+  ],
+  "reason": "reclaimed workspace space for the requested current-source full-span acceptance run; this was a 10-second smoke clone, and logs/status/provenance plus hashes are retained",
+  "removed_after_post_recovery_full_verification": true,
+  "status_success": true,
+  "verify_done_event": true
+}

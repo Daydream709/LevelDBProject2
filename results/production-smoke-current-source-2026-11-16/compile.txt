@@ -1,0 +1,2 @@
+scripts/test.sh
+Default compile command: g++ -std=c++17 -g -Wall -Wextra -pthread -O2 -Iinclude src/db.cpp tests/test.cpp -o build/tsdb_tests

@@ -1,0 +1,1 @@
+Removed generated database clone after status.json success and VERIFY_DONE full retained-point verification. The source base was not modified.

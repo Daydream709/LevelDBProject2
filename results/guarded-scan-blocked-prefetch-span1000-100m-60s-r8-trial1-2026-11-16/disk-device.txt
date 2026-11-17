@@ -1,0 +1,10 @@
+Captured 2026-11-16 from the workspace host.
+
+`lsblk` reports `nvme0n1`, 150G, model `Amazon Elastic Block Store`, with
+`nvme0n1p1` at 149.9G. The workspace filesystem is ext4; `findmnt` reports
+`/dev/root[/home/ubuntu/LevelDBProject2]`, and `df` reports a 146G filesystem.
+The run's environment record identifies the storage as Amazon EBS NVMe on
+ext4 and marks the 3,000-IOPS value as user-reported. AWS-side IOPS and latency
+telemetry were not collected. Per user direction it is treated as
+SSD-equivalent for the goal; the device remains EBS rather than physically
+local storage.

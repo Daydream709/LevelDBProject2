@@ -1,0 +1,1 @@
+The generated database clone was removed after status.success=true and VERIFY_DONE confirmed full retained-point verification. The original 100M-point base was not modified. Raw latency, resource, result/status, source/binary provenance, and EBS device evidence remain.

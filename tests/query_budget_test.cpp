@@ -1,0 +1,57 @@
+#include "tsdb/db.hpp"
+#include <cassert>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+#include <atomic>
+#include <unistd.h>
+using namespace tsdb;
+template<class F> void fails(F f,const std::string& msg){try{f();assert(false);}catch(const std::runtime_error& e){assert(std::string(e.what()).find(msg)!=std::string::npos);}}
+int main(){
+ auto dir=std::filesystem::temp_directory_path()/("tsdb-query-budget-"+std::to_string(getpid()));std::filesystem::remove_all(dir);
+ Options o;o.max_active_queries=2;o.max_query_series=3;o.max_active_query_series=3;auto db=DB::open(dir.string(),o);db->write_batch({{1,1,1},{2,1,2}});
+ fails([&]{db->scan({1,2,3,4},0,2);},"query series limit");
+ auto a=db->aggregate({1,2},0,2,2,Operation::Count);AggregateResult result;assert(a->next(result));
+ // The underlying scan is exhausted, but the outer cursor still owns its output.
+ fails([&]{db->scan({1,2},0,2);},"query capacity");
+ auto b=db->scan({1},0,2);fails([&]{db->scan({},0,0);},"query capacity");
+ assert(db->metrics().active_queries==2&&db->metrics().active_query_series==3);
+ b->close();b->close();a->close();a->close();
+ assert(db->metrics().active_queries==0&&db->metrics().active_query_series==0);
+ auto c=db->scan({1,2,3},0,2);Point p;while(c->next(p)){}auto d=db->scan({1,2,3},0,2);d.reset();
+ // Competing callers cannot exceed the shared admission limit.
+ std::atomic<int> ready{0},success{0},attempted{0};std::atomic<bool> release{false};std::vector<std::thread> threads;
+ for(int i=0;i<8;++i)threads.emplace_back([&]{++ready;while(ready.load()!=8)std::this_thread::yield();try{auto q=db->scan({1},0,2);++success;++attempted;while(!release.load())std::this_thread::yield();}catch(const std::runtime_error&){++attempted;} });
+ while(ready.load()!=8)std::this_thread::yield();
+ while(attempted.load()!=8)std::this_thread::yield();
+ release=true;for(auto& t:threads)t.join();assert(success==2);
+ // Corrupt segment data before opening a cursor; failed construction must
+ // return every partially reserved query byte.
+ db->checkpoint();
+ std::filesystem::path segment;for(const auto& e:std::filesystem::directory_iterator(dir))if(e.path().filename().string().rfind("SEG-",0)==0)segment=e.path();
+ assert(!segment.empty());std::fstream file(segment,std::ios::in|std::ios::out|std::ios::binary);assert(file);file.seekg(48+2*36+8);char ch;file.read(&ch,1);assert(file);ch^=1;file.seekp(48+2*36+8);file.write(&ch,1);file.flush();assert(file);
+ auto corrupt_query_memory_before=db->metrics().memory_used_bytes;fails([&]{db->scan({1},0,2);},"checksum");assert(db->metrics().active_queries==0&&db->metrics().memory_used_bytes==corrupt_query_memory_before);
+ db.reset();std::filesystem::remove_all(dir);
+ auto dir2=std::filesystem::temp_directory_path()/("tsdb-query-heads-"+std::to_string(getpid()));std::filesystem::remove_all(dir2);
+ Options limited;limited.max_active_query_heads=1;auto multi=DB::open(dir2.string(),limited);
+ multi->put({7,1,1});multi->checkpoint();multi->put({7,2,2});
+ // One series in two generations needs two heads, and a partial reservation
+ // from the failed constructor must be returned.
+ auto head_budget_before=multi->metrics().memory_used_bytes;fails([&]{multi->scan({7},0,3);},"merge head capacity");assert(multi->metrics().active_query_heads==0&&multi->metrics().active_queries==0);assert(multi->metrics().memory_used_bytes==head_budget_before);
+ auto one=multi->scan({7},2,3);assert(multi->metrics().active_query_heads==1);
+ fails([&]{multi->scan({7},2,3);},"merge head capacity");one->close();assert(multi->metrics().active_query_heads==0);
+ auto retry=multi->scan({7},2,3);assert(retry->next(p)&&p.timestamp==2);assert(!retry->next(p));assert(multi->metrics().active_query_heads==0);
+ auto agg=multi->aggregate({7},2,3,1,Operation::Count);assert(agg->next(result));
+ assert(multi->metrics().active_query_heads==0&&multi->metrics().active_queries==1);
+ assert(!agg->next(result));assert(multi->metrics().active_queries==0);
+ // Head admission must also remain bounded under concurrent constructors.
+ ready=0;success=0;attempted=0;release=false;threads.clear();
+ for(int i=0;i<8;++i)threads.emplace_back([&]{++ready;while(ready.load()!=8)std::this_thread::yield();try{auto q=multi->scan({7},2,3);++success;++attempted;while(!release.load())std::this_thread::yield();}catch(const std::runtime_error&){++attempted;}});
+ while(attempted.load()!=8)std::this_thread::yield();
+ assert(success==1);assert(multi->metrics().active_query_heads==1);
+ release=true;for(auto& t:threads)t.join();assert(multi->metrics().active_query_heads==0&&multi->metrics().active_queries==0);
+ multi.reset();std::filesystem::remove_all(dir2);
+}

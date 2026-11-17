@@ -1,0 +1,39 @@
+{
+  "active_reads_during_maintenance": true,
+  "active_writes_during_maintenance": true,
+  "actual_volume_iops_sampled": false,
+  "actual_volume_latency_sampled": false,
+  "base_checkpoint_version": 100000,
+  "base_points": 100000000,
+  "base_timestamps": 10000,
+  "clone_seconds": 20.849334533995716,
+  "cursor_count": 4,
+  "deep_copy_segments": true,
+  "disk_reserve_gib": 10,
+  "engine_target_cpus": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "free_bytes_after_clone": 20449697792,
+  "free_bytes_before_clone": 23252049920,
+  "host_cpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "mem_total_kib": 16097684,
+  "preflight_free_gib": 20,
+  "provisioned_iops_user_reported": 3000,
+  "rss_limit_mib": 480,
+  "sigkill_not_power_loss": true,
+  "source": "/home/ubuntu/LevelDBProject2/results/aggregate-bench-100m-shard-budget-2026-11-16/database",
+  "storage_treatment": "SSD-equivalent for continued goal work per user direction; device remains EBS",
+  "timeout_seconds": 1800
+}

@@ -1,0 +1,6 @@
+{
+  "success": false,
+  "classification": "harness_drain_omission",
+  "error": "buffered data did not drain after checkpoint resumed",
+  "tail_points_at_timeout": 4016
+}

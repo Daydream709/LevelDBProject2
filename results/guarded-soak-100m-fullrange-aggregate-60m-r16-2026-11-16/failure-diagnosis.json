@@ -1,0 +1,88 @@
+{
+  "actual_per_series_query_count": 9899,
+  "database_clone_removed_after_diagnostic": true,
+  "expected_query_count_after_cutoff": 9899,
+  "failed_clone_files": {
+    "IDENTITY": {
+      "sha256": "06dca0e99927b0532816df477d7a9e925ea17dd474a35f6a0f5258513abab912",
+      "size": 9
+    },
+    "LOCK": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size": 0
+    },
+    "MANIFEST": {
+      "sha256": "6e0c617ed9e11c62f22296f4e6aa39fc1e02c726ac03724c6ed9cb4b002434b4",
+      "size": 56
+    },
+    "SEG-207779": {
+      "sha256": "86f3aee0aa2c2f9284876439e9747724c08d09c9ecfa4d3cbf5edbb927155b64",
+      "size": 2820399696
+    },
+    "SEG-207955": {
+      "sha256": "d599423ef203f50dc75ddc131ef11590c27bc67418cd5994ef147af8ea0b5b80",
+      "size": 85232
+    },
+    "WAL": {
+      "sha256": "26376f955e0fb03e73e45912ef376ef5710f87e09d8c5b88266874f6ceae48b3",
+      "size": 36
+    }
+  },
+  "failed_clone_manifest": {
+    "cutoff": 101,
+    "has_cutoff": 1,
+    "sha256": "6e0c617ed9e11c62f22296f4e6aa39fc1e02c726ac03724c6ed9cb4b002434b4",
+    "version": 207955
+  },
+  "guard_status": {
+    "checkpoint_backlog_pause": {
+      "buffer_cap_reached_s": null,
+      "enabled": false,
+      "hold_completed": false,
+      "pause_duration_s": null,
+      "pause_started_s": null,
+      "peak_buffered_points": 0,
+      "released_s": null
+    },
+    "course_acceptance": false,
+    "elapsed_wall_s": 1278.3396145649895,
+    "events_observed_s": {
+      "DRAIN_DONE": 1277.838166475005,
+      "ENGINE_READY": 0.5022627940052189,
+      "MIXED_START": 0.5022627940052189,
+      "MIXED_STOP": 1202.1658268639876
+    },
+    "exit_code": -6,
+    "limits": "sampled peaks may miss transients; SIGKILL is not power loss; storage type and full course acceptance require independent verification",
+    "min_free_bytes": 15847260160,
+    "reason": "result validation: Expecting value: line 1 column 1 (char 0)",
+    "sample_count": 2550,
+    "sampled_cpu_sets": [
+      "0-3"
+    ],
+    "sampled_peak_hwm_kib": 116068,
+    "sampled_peak_logical_disk_bytes": 5670804397,
+    "sampled_peak_rss_kib": 116068,
+    "sampled_peak_wal_bytes": 6750280,
+    "success": false
+  },
+  "query_check_by_read_ahead": {
+    "32": {
+      "binary_sha256": "e4d6d1534d0c5f97603a9a2600ca0ceacb7d4176ac8433b9525f2761ea3283d8",
+      "exit_code": 1,
+      "stderr": "mismatch row=0 series=0 count=9899\n",
+      "stdout": ""
+    },
+    "64": {
+      "binary_sha256": "6efb9b834c1b27bb1aeccc9ac9cfe34cfc04ec1a57d8cf28be9415d9d20b9fbf",
+      "exit_code": 1,
+      "stderr": "mismatch row=0 series=0 count=9899\n",
+      "stdout": ""
+    }
+  },
+  "source_base_metadata_sha256": {
+    "IDENTITY": "06dca0e99927b0532816df477d7a9e925ea17dd474a35f6a0f5258513abab912",
+    "MANIFEST": "0b32dd3ca3927b2bcd224bf197e64ec99de8ce5f623a6c85095515d706ba6fc7",
+    "WAL": "3e691b9721d031feb607a12ef999b65a8a1800e6b105b45a2876d59fa29fb611"
+  }
+}

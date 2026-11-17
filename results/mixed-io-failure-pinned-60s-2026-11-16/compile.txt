@@ -1,0 +1,1 @@
+${CXX:-g++} -std=c++17 -g -O2 -Wall -Wextra -pthread -DTSDB_FAULT_INJECTION -Iinclude src/db.cpp tests/mixed_io_failure_test.cpp -o build/mixed_io_failure_test

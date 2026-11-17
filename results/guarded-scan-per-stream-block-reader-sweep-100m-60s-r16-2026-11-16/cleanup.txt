@@ -1,0 +1,1 @@
+Removed generated database clone after status.success=true and VERIFY_DONE; baseline remains in aggregate-bench-100m-shard-budget-2026-11-16/database.

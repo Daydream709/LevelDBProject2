@@ -1,0 +1,6 @@
+CMake Error: Could not find CMAKE_ROOT !!!
+CMake has most likely not been installed correctly.
+Modules directory not found in
+/home/ubuntu/.local/toolroot/usr/share/cmake-3.16
+CMake Error: Error executing cmake::LoadCache(). Aborting.
+

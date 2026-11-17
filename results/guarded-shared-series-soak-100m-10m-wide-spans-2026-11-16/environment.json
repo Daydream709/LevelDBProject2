@@ -1,0 +1,35 @@
+{
+  "base_checkpoint_version": 100000,
+  "base_timestamps": 10000,
+  "checkpoint_points": 131072,
+  "disk_reserve_gib": 20,
+  "disk_type": "unverified by script; inspect device evidence",
+  "driver_affinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "duration_s": 600,
+  "engine_target_cpus": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "free_bytes_at_start": 71078342656,
+  "keep_base_capacity": false,
+  "long_span": 1000,
+  "max_buffer_points": 4194304,
+  "mem_total_kib": 16097684,
+  "query_start": 9000,
+  "rss_guard_mib": 480,
+  "shared_series": true,
+  "short_span": 100,
+  "sigkill_not_power_loss": true,
+  "source": "/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-2026-11-15/database-retained"
+}

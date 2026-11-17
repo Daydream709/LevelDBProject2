@@ -1,0 +1,29 @@
+#include "tsdb/db.hpp"
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <mutex>
+#include <numeric>
+#include <sched.h>
+#include <stdexcept>
+#include <string>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+using namespace tsdb;namespace fs=std::filesystem;using Clock=std::chrono::steady_clock;
+static void wr(int fd,const void* data,size_t n){auto p=(const char*)data;while(n){ssize_t k=write(fd,p,n);if(k<=0)throw std::runtime_error("pipe write");p+=k;n-=size_t(k);}}
+static void rd(int fd,void* data,size_t n){auto p=(char*)data;while(n){ssize_t k=read(fd,p,n);if(k<=0)throw std::runtime_error("pipe read");p+=k;n-=size_t(k);}}
+static double sec(Clock::time_point a,Clock::time_point b){return std::chrono::duration<double>(b-a).count();}
+static void pin(){cpu_set_t allowed,chosen;CPU_ZERO(&allowed);CPU_ZERO(&chosen);if(sched_getaffinity(0,sizeof allowed,&allowed))throw std::runtime_error("affinity");int n=0;for(int i=0;i<CPU_SETSIZE&&n<4;++i)if(CPU_ISSET(i,&allowed)){CPU_SET(i,&chosen);++n;}if(n!=4||sched_setaffinity(0,sizeof chosen,&chosen))throw std::runtime_error("pin");}
+struct Report{uint64_t syncs,transactions,max_group,sync_us,queue_requests,queue_us,max_queue_us;long rss;};
+int main(int argc,char** argv){if(argc<6||argc>8)return 2;auto dir=fs::path(argv[1]);int writers=std::stoi(argv[2]),batch=std::stoi(argv[3]),iterations=std::stoi(argv[4]);bool grouped=std::stoi(argv[5]);size_t series_count=argc>=7?std::stoull(argv[6]):size_t(writers);std::string write_api=argc==8?argv[7]:"batch";bool single_put=write_api=="put";if((write_api!="batch"&&write_api!="put")||(single_put&&batch!=1)||fs::exists(dir)||writers<1||writers>4||batch<1||iterations<1||series_count<size_t(writers)||series_count%size_t(writers)||series_count>1000000)return 2;size_t series_per_writer=series_count/size_t(writers);std::vector<std::array<int,2>> commands(writers),replies(writers);for(int i=0;i<writers;++i)if(pipe(commands[i].data())||pipe(replies[i].data()))return 2;int ctrl[2];if(pipe(ctrl))return 2;pid_t child=fork();if(child<0)return 2;
+ if(child==0){try{close(ctrl[0]);for(int i=0;i<writers;++i){close(commands[i][1]);close(replies[i][0]);}pin();Options opt;opt.group_commit=grouped;auto db=DB::open(dir.string(),opt);std::vector<std::thread> threads;for(int i=0;i<writers;++i)threads.emplace_back([&,i]{std::vector<Point> points(batch);for(int j=0;j<iterations;++j){rd(commands[i][0],points.data(),points.size()*sizeof(Point));if(single_put){for(const auto& point:points)db->put(point);}else db->write_batch(points);char ack='x';wr(replies[i][1],&ack,1);}});char ready='r';wr(ctrl[1],&ready,1);for(auto& t:threads)t.join();db->checkpoint();auto m=db->metrics();rusage u{};getrusage(RUSAGE_SELF,&u);Report report{m.wal_syncs,m.wal_synced_transactions,m.wal_max_group,m.wal_sync_microseconds,m.queued_requests,m.queue_wait_microseconds,m.max_queue_wait_microseconds,u.ru_maxrss};wr(ctrl[1],&report,sizeof report);db.reset();db=DB::open(dir.string(),opt);std::vector<uint64_t> ids(series_count);std::iota(ids.begin(),ids.end(),1);auto c=db->scan(ids,0,int64_t(iterations)*batch);Point p;uint64_t count=0;while(c->next(p)){if(p.series_id<1||p.series_id>series_count||p.value!=double(p.timestamp))throw std::runtime_error("verify value");++count;}if(count!=uint64_t(writers)*batch*iterations)throw std::runtime_error("verify count");c->close();db.reset();_exit(0);}catch(const std::exception& e){std::cerr<<e.what()<<"\n";_exit(1);}}
+ close(ctrl[1]);for(int i=0;i<writers;++i){close(commands[i][0]);close(replies[i][1]);}char ready;rd(ctrl[0],&ready,1);auto begin=Clock::now();std::vector<std::vector<double>> latency(writers);std::vector<std::thread> threads;
+ for(int i=0;i<writers;++i)threads.emplace_back([&,i]{for(int j=0;j<iterations;++j){std::vector<Point> points;points.reserve(batch);for(int k=0;k<batch;++k){uint64_t point=uint64_t(j)*batch+uint64_t(k);int64_t timestamp=int64_t(point/series_per_writer);uint64_t id=uint64_t(i)*series_per_writer+(point%series_per_writer)+1;points.push_back({id,timestamp,double(timestamp)});}auto start=Clock::now();wr(commands[i][1],points.data(),points.size()*sizeof(Point));char ack;rd(replies[i][0],&ack,1);latency[i].push_back(sec(start,Clock::now())*1000);}});
+ for(int i=0;i<writers;++i)threads[i].join();auto foreground=Clock::now();Report report;rd(ctrl[0],&report,sizeof report);auto end=Clock::now();close(ctrl[0]);for(int i=0;i<writers;++i){close(commands[i][1]);close(replies[i][0]);}int status;if(waitpid(child,&status,0)!=child||!WIFEXITED(status)||WEXITSTATUS(status))return 1;std::vector<double> all;for(auto& v:latency)all.insert(all.end(),v.begin(),v.end());auto sorted=all;std::sort(sorted.begin(),sorted.end());auto pct=[&](double q){return sorted[size_t(q*(sorted.size()-1))];};double foreground_seconds=sec(begin,foreground);std::cout<<"{\"writers\":"<<writers<<",\"series_count\":"<<series_count<<",\"batch\":"<<batch<<",\"write_api\":\""<<write_api<<"\",\"iterations_per_writer\":"<<iterations<<",\"grouped\":"<<(grouped?"true":"false")<<",\"foreground_s\":"<<foreground_seconds<<",\"transactions_per_second\":"<<(double(writers)*iterations/foreground_seconds)<<",\"points_per_second\":"<<(double(writers)*iterations*batch/foreground_seconds)<<",\"drain_s\":"<<sec(foreground,end)<<",\"total_s\":"<<sec(begin,end)<<",\"p50_ms\":"<<pct(.5)<<",\"p95_ms\":"<<pct(.95)<<",\"p99_ms\":"<<pct(.99)<<",\"wal_syncs\":"<<report.syncs<<",\"transactions\":"<<report.transactions<<",\"max_group\":"<<report.max_group<<",\"sync_us\":"<<report.sync_us<<",\"queue_requests\":"<<report.queue_requests<<",\"queue_us\":"<<report.queue_us<<",\"max_queue_us\":"<<report.max_queue_us<<",\"engine_peak_rss_kib\":"<<report.rss<<",\"latency_ms\":[";for(size_t i=0;i<all.size();++i){if(i)std::cout<<",";std::cout<<all[i];}std::cout<<"]}\n";fs::remove_all(dir);
+}

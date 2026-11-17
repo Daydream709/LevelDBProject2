@@ -1,0 +1,25 @@
+{
+  "course_acceptance": false,
+  "elapsed_wall_s": 271.4599892430124,
+  "events_observed_s": {
+    "DRAIN_DONE": 96.43443923600717,
+    "ENGINE_READY": 0.5021201510098763,
+    "MIXED_START": 0.5021201510098763,
+    "MIXED_STOP": 60.36536786900251,
+    "RECOVERY_READY": 96.43443923600717,
+    "VERIFY_DONE": 267.25482296201517
+  },
+  "exit_code": 0,
+  "limits": "sampled peaks may miss transients; SIGKILL is not power loss; storage type and full course acceptance require independent verification",
+  "min_free_bytes": 44313370624,
+  "reason": null,
+  "sample_count": 533,
+  "sampled_cpu_sets": [
+    "0-3"
+  ],
+  "sampled_peak_hwm_kib": 18808,
+  "sampled_peak_logical_disk_bytes": 5615719997,
+  "sampled_peak_rss_kib": 18808,
+  "sampled_peak_wal_bytes": 13479064,
+  "success": true
+}

@@ -1,0 +1,9 @@
+Environment: Linux 5.15 AWS, g++ 9.3.0; device identified as Amazon Elastic Block Store.
+Commands and observed results:
+./scripts/test.sh: PASS
+./scripts/model-test.sh: PASS (seed 0x153ea21, 2000 model operations, short 4 writer / 16 reader snapshot exercise)
+./scripts/fault-test.sh: PASS (76 SIGKILL cases: 60 batch WAL phase cases, 10 acknowledged writes, 6 expiration cases; simulated sync error; checksum corruption; missing WAL; bad identity; v1 replay and ambiguous tail)
+ASAN_OPTIONS=detect_leaks=0 LD_LIBRARY_PATH=/home/ubuntu/.local/toolroot/usr/lib/x86_64-linux-gnu CXXFLAGS='-O1 -fsanitize=address,undefined -fno-omit-frame-pointer' ./scripts/model-test.sh: PASS
+LeakSanitizer: unavailable in sandbox (ptrace); not tested.
+LD_LIBRARY_PATH=/home/ubuntu/.local/toolroot/usr/lib/x86_64-linux-gnu CXXFLAGS='-O1 -fsanitize=thread -fno-omit-frame-pointer' ./scripts/model-test.sh: FAILED to link: cannot find libtsan_preinit.o. ThreadSanitizer did not run.
+Fault injections are process SIGKILL or simulated errors, not power loss; checkpoints, flush, compaction and deletion do not exist and are not covered. No capacity or performance claim.

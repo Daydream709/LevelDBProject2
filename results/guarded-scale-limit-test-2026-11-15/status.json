@@ -1,0 +1,19 @@
+{
+  "course_acceptance": false,
+  "elapsed_wall_s": 0.10209686000598595,
+  "events_observed_s": {
+    "ENGINE_READY": 0.10139257000992075
+  },
+  "exit_code": -9,
+  "limits": "periodic samples can miss transient peaks; EBS/local SSD and course mixed workload are not verified",
+  "reason": "engine VmHWM reached guard 1 MiB",
+  "sample_count": 2,
+  "sampled_cpu_sets": [
+    "0-3"
+  ],
+  "sampled_peak_hwm_kib": 4460,
+  "sampled_peak_logical_disk_bytes": 576681,
+  "sampled_peak_rss_kib": 4460,
+  "sampled_peak_wal_bytes": 576672,
+  "success": false
+}

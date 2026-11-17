@@ -1,0 +1,7 @@
+{
+  "benchmark_processes": 9,
+  "benchmark_processes_completed_successfully": true,
+  "summarizer_exit_code": 1,
+  "accepted_as_performance_evidence": false,
+  "reason": "the raw JSONL omitted the compile-time shard-count label"
+}

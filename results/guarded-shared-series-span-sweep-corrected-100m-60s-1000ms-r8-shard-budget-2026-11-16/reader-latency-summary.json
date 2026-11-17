@@ -1,0 +1,102 @@
+{
+  "groups": {
+    "baseline_1000_series_count": {
+      "p50_ms": 2493.951431,
+      "p95_ms": 2736.028179,
+      "p99_ms": 2772.248611,
+      "samples": 23
+    },
+    "baseline_1000_series_scan": {
+      "p50_ms": 2442.845691,
+      "p95_ms": 2742.937375,
+      "p99_ms": 2820.678804,
+      "samples": 24
+    },
+    "baseline_100_series_count": {
+      "p50_ms": 12.297313,
+      "p95_ms": 25.364771,
+      "p99_ms": 34.14396,
+      "samples": 4461
+    },
+    "baseline_100_series_scan": {
+      "p50_ms": 12.009651999999999,
+      "p95_ms": 24.755395999999998,
+      "p99_ms": 32.746328,
+      "samples": 4556
+    },
+    "hot_series_count": {
+      "p50_ms": 0.017622,
+      "p95_ms": 0.14199699999999998,
+      "p99_ms": 0.338262,
+      "samples": 2084138
+    },
+    "hot_series_long_count": {
+      "p50_ms": 0.112506,
+      "p95_ms": 0.370909,
+      "p99_ms": 2.580652,
+      "samples": 269984
+    },
+    "hot_series_long_scan": {
+      "p50_ms": 0.113085,
+      "p95_ms": 0.375877,
+      "p99_ms": 2.435853,
+      "samples": 274320
+    },
+    "hot_series_scan": {
+      "p50_ms": 0.017458,
+      "p95_ms": 0.142223,
+      "p99_ms": 0.343474,
+      "samples": 2118407
+    },
+    "hot_series_short_count": {
+      "p50_ms": 0.017168,
+      "p95_ms": 0.062051999999999996,
+      "p99_ms": 0.12290900000000002,
+      "samples": 1814154
+    },
+    "hot_series_short_scan": {
+      "p50_ms": 0.017051,
+      "p95_ms": 0.060175,
+      "p99_ms": 0.123769,
+      "samples": 1844087
+    },
+    "write": {
+      "p50_ms": 6.013724,
+      "p95_ms": 20.658963,
+      "p99_ms": 30.402099,
+      "samples": 23460
+    }
+  },
+  "hot_readers": 4,
+  "latency_records_by_thread": [
+    5865,
+    5875,
+    5860,
+    5881,
+    4561,
+    4466,
+    25,
+    25,
+    1845770,
+    1815560,
+    274503,
+    270138
+  ],
+  "long_span_ms": 1000,
+  "mixed_seconds": 60.0421,
+  "query_counts_by_reader": [
+    4561,
+    4466,
+    25,
+    25,
+    1845770,
+    1815560,
+    274503,
+    270138
+  ],
+  "query_start": 9000,
+  "readers": 8,
+  "run": "guarded-shared-series-span-sweep-corrected-100m-60s-1000ms-r8-shard-budget-2026-11-16",
+  "short_span_ms": 10,
+  "successful_guarded_run": true
+}

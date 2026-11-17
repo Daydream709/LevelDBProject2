@@ -1,0 +1,85 @@
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <thread>
+#include <cstddef>
+#include <string>
+#include <vector>
+
+namespace tsdb {
+struct Point { uint64_t series_id; int64_t timestamp; double value; };
+using Version = uint64_t;
+struct Options {
+  size_t max_buffer_points = 262144;
+  size_t checkpoint_points = 131072;
+  size_t checkpoint_read_records = 1024;
+  bool full_rewrite_checkpoints = false;
+  bool background_expiration_checkpoint = true;
+  bool group_commit = true;
+  bool serialize_disk_reads = false; // Comparison mode for the old query lock.
+};
+struct RecoveryStats {
+  uint64_t wal_size_bytes = 0;
+  uint64_t wal_read_bytes = 0;
+  uint64_t replayed_transactions = 0;
+  uint64_t replayed_points = 0;
+  uint64_t checkpoint_version = 0;
+  uint64_t checkpoint_load_us = 0;
+  uint64_t wal_replay_us = 0;
+  uint64_t total_us = 0;
+};
+struct Metrics {
+  size_t buffered_points;
+  bool checkpoint_running;
+  uint64_t completed_checkpoints;
+  uint64_t segment_bytes_written;
+  uint64_t checkpoint_segment_read_requests;
+  uint64_t checkpoint_segment_read_bytes;
+  uint64_t expired_points_filtered;
+  uint64_t write_transactions_during_checkpoint;
+  uint64_t queries_started_during_checkpoint;
+  uint64_t wal_syncs;
+  uint64_t wal_synced_transactions;
+  uint64_t wal_max_group;
+  uint64_t wal_sync_microseconds;
+  uint64_t queued_requests;
+  uint64_t queue_wait_microseconds;
+  uint64_t max_queue_wait_microseconds;
+  std::string background_error;
+};
+enum class Operation { Count, Sum, Min, Max, Avg };
+struct AggregateResult { uint64_t series_id; int64_t bucket_start, bucket_end; uint64_t count; double value; };
+class ScanCursor {
+ public:
+  virtual ~ScanCursor() = default;
+  virtual bool next(Point& point) = 0;
+  virtual void close() = 0;
+};
+class AggregateCursor {
+ public:
+  virtual ~AggregateCursor() = default;
+  virtual bool next(AggregateResult& result) = 0;
+  virtual void close() = 0;
+};
+class DB {
+ public:
+  struct State;
+  static std::unique_ptr<DB> open(const std::string& directory);
+  static std::unique_ptr<DB> open(const std::string& directory, const Options& options);
+  ~DB();
+  Version put(Point point);
+  Version write_batch(const std::vector<Point>& points);
+  Version expire_before(int64_t cutoff);
+  // Wait for a global checkpoint; file I/O runs without holding the write mutex.
+  void checkpoint();
+  Metrics metrics() const;
+  size_t pending_writes() const;
+  RecoveryStats recovery_stats() const;
+  std::unique_ptr<ScanCursor> scan(const std::vector<uint64_t>& series, int64_t start, int64_t end);
+  std::unique_ptr<AggregateCursor> aggregate(const std::vector<uint64_t>& series, int64_t start, int64_t end, int64_t window, Operation op);
+ private:
+  explicit DB(std::shared_ptr<State> state);
+  std::shared_ptr<State> state_;
+  std::thread worker_;
+};
+}

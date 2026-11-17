@@ -1,0 +1,44 @@
+{
+  "benchmark_binary_path": "provenance/group_bench",
+  "benchmark_binary_sha256": "ad9531a6015a3a3167169b9b75b370f4057f9ea1fc074891c14ae923eb80259d",
+  "benchmark_matrix": {
+    "group_commit": [
+      false,
+      true
+    ],
+    "iterations_per_writer": 128,
+    "points_per_batch": [
+      1,
+      16
+    ],
+    "repetitions_per_configuration": 3,
+    "writers": [
+      1,
+      4
+    ]
+  },
+  "block_devices": "loop0                              loop 27.7M    0\nloop1                              loop 13.1M    0\nloop2                              loop 44.7M    0\nloop3                              loop   74M    0\nloop4                              loop 13.2M    0\nloop5                              loop 92.2M    0\nloop6                              loop 63.8M    0\nloop7                              loop 92.2M    0\nloop8                              loop 32.5M    0\nloop9                              loop 63.8M    0\nloop10                             loop 28.4M    0\nloop11                             loop   74M    0\nnvme0n1 Amazon Elastic Block Store disk  150G    0",
+  "compile_command": "g++ -std=c++17 -O2 -pthread -Iinclude src/db.cpp bench/group_bench.cpp -o build/group_bench",
+  "compile_flags": "-std=c++17 -O2 -pthread -Iinclude",
+  "compiler": "g++",
+  "compiler_version": "g++-9 (Ubuntu 9.3.0-10ubuntu2) 9.3.0",
+  "date_utc": "2026-11-16",
+  "disk_free_bytes_at_capture": 21699645440,
+  "driver_cpu_policy": "Parent driver affinity is inherited from the shell; it is not pinned by the harness.",
+  "ebs_service_telemetry_collected": false,
+  "engine_cpu_policy": "Engine child pins itself and worker threads to the first four CPUs available to the process.",
+  "filesystem_mount": "/dev/root[/home/ubuntu/LevelDBProject2] ext4   /home/ubuntu/LevelDBProject2",
+  "kernel": "5.15.0-1120-aws",
+  "parent_driver_affinity_policy": "Inherits shell affinity; not pinned by the harness.",
+  "raw_file_sha256": "6f0df92586dbce60c968af4eab229f1ffc44e04b9644fdf6dd7855f29f613eef",
+  "source_hashes_sha256": {
+    "bench/group_bench.cpp": "4bfc3a01d1a21e351e15c47b00e8e0fcd78ab6908f19dbae17cbe6152db0f3c4",
+    "include/tsdb/db.hpp": "473e472b26482d3d84d296aae4ed49ab5f5049cd4e18ceb6cb43bd48fd91a749",
+    "scripts/group-bench.sh": "1422df51115161c468fb8aebbb09667902472995ddf863b5efb6c5906b807777",
+    "src/db.cpp": "3dc5685d3b7643876b2740e360f97022f8628482512cffba4649d92be2c030b3"
+  },
+  "storage_description": "Amazon EBS NVMe on ext4; treated as SSD-equivalent per user direction.",
+  "system": "Linux-5.15.0-1120-aws-x86_64-with-glibc2.29",
+  "timing_scope": "foreground_s covers write calls; drain_s includes final checkpoint, close/reopen and full value/count verification.",
+  "user_reported_iops": 3000
+}

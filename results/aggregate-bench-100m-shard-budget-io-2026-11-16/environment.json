@@ -1,0 +1,37 @@
+{
+  "aggregate_queries_verified": 30,
+  "base": "results/guarded-scale-100m-2026-11-15/database-retained",
+  "baseline_points": 100000000,
+  "cloudwatch_volume_metrics_collected": false,
+  "date": "2026-11-16",
+  "engine_cpus": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "host_allowed_cpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "iostat_command": "iostat -dx -t 1 nvme0n1",
+  "iostat_first_since_boot_report_excluded": true,
+  "iostat_interval_samples": 286,
+  "iostat_interval_seconds": 1,
+  "iostat_is_guest_device_wide": true,
+  "mem_total_kib": 16097684,
+  "page_cache_cleared": false,
+  "provisioned_iops_user_reported": 3000,
+  "series_count": 10000,
+  "source": "current sharded-installation and shared estimated-byte-budget source",
+  "source_sha256": "e3269f30d109948a1ff590611c3bb7faf07a64381b5e46e8faab3c8d50e7b418",
+  "storage_device": "Amazon Elastic Block Store NVMe",
+  "storage_filesystem": "ext4",
+  "storage_treatment": "SSD-equivalent for continued goal work per user direction; device remains EBS, not local SSD"
+}

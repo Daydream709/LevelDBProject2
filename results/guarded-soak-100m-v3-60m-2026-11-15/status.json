@@ -1,0 +1,4 @@
+{
+  "reason": "clone failed: [Errno 2] No such file or directory: '/home/ubuntu/LevelDBProject2/results/guarded-scale-100m-v3-2026-11-15/database/MANIFEST'",
+  "success": false
+}

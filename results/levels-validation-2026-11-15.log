@@ -1,0 +1,7 @@
+Full direct-script regression: PASS (test, model, checkpoint, checkpoint-online, checkpoint-fault, checkpoint-concurrent-crash, WAL-fault, budget, WAL-rotate, levels, levels-fault).
+levels-test: 8 checkpoints in both modes; segment counts, multi-segment scans, long cursor, expiration, missing older segment, restart, and MNF1 upgrade verified.
+levels-fault: 44 SIGKILL cases: 11 stages x 2 repeats for each of append-without-merge and multi-level merge; reopen, full point checks, further write/checkpoint and reopen passed.
+CXX=clang++ CXXFLAGS='-O1 -fsanitize=thread -fno-omit-frame-pointer' ./scripts/model-test.sh: PASS.
+ASAN_OPTIONS=detect_leaks=0 LD_LIBRARY_PATH=/home/ubuntu/.local/toolroot/usr/lib/x86_64-linux-gnu CXXFLAGS='-O1 -fsanitize=address,undefined -fno-omit-frame-pointer' ./scripts/levels-test.sh: PASS. LeakSanitizer disabled due sandbox ptrace limitation.
+Initial levels-test run failed because an intentionally retained old cursor kept the database lock while the test tried reopening. The test was corrected to exercise missing-old-segment recovery in a separate database after cursor closure; it then passed. This was a test lifecycle error, not a production code change.
+SIGKILL is not a power-failure test. See LEVELS.md for small performance comparison and limits; no course-scale acceptance has been run.

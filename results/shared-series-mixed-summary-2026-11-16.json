@@ -1,0 +1,336 @@
+{
+  "aggregates": {
+    "baseline_reader_queries": {
+      "median": 10760,
+      "range": [
+        10740,
+        10913
+      ]
+    },
+    "checkpoints": {
+      "median": 2,
+      "range": [
+        2,
+        2
+      ]
+    },
+    "drain_seconds": {
+      "median": 62.6455,
+      "range": [
+        61.265,
+        69.4319
+      ]
+    },
+    "engine_peak_rss_kib": {
+      "median": 17516,
+      "range": [
+        17312,
+        17632
+      ]
+    },
+    "expired_points_filtered": {
+      "median": 10000,
+      "range": [
+        10000,
+        10000
+      ]
+    },
+    "memory_limit_bytes": {
+      "median": 469762048,
+      "range": [
+        469762048,
+        469762048
+      ]
+    },
+    "memory_used_bytes": {
+      "median": 966352,
+      "range": [
+        966352,
+        966384
+      ]
+    },
+    "mixed_seconds": {
+      "median": 60.0486,
+      "range": [
+        60.0466,
+        60.056
+      ]
+    },
+    "ordering_retries": {
+      "median": 6173,
+      "range": [
+        6066,
+        6217
+      ]
+    },
+    "points_per_second": {
+      "median": 6197.853000836018,
+      "range": [
+        6050.565708442828,
+        6249.900093246304
+      ]
+    },
+    "recovery_wal_bytes": {
+      "median": 36,
+      "range": [
+        36,
+        36
+      ]
+    },
+    "recovery_wall_seconds": {
+      "median": 0.00888621,
+      "range": [
+        0.0087244,
+        0.0109969
+      ]
+    },
+    "replayed_points": {
+      "median": 0,
+      "range": [
+        0,
+        0
+      ]
+    },
+    "replayed_transactions": {
+      "median": 0,
+      "range": [
+        0,
+        0
+      ]
+    },
+    "sampled_peak_hwm_kib": {
+      "median": 17516,
+      "range": [
+        17312,
+        17632
+      ]
+    },
+    "sampled_peak_logical_disk_bytes": {
+      "median": 5611825021,
+      "range": [
+        5611596217,
+        5611905629
+      ]
+    },
+    "sampled_peak_rss_kib": {
+      "median": 15944,
+      "range": [
+        15860,
+        16144
+      ]
+    },
+    "sampled_peak_wal_bytes": {
+      "median": 9583192,
+      "range": [
+        9355768,
+        9665180
+      ]
+    },
+    "segment_bytes_written": {
+      "median": 2810500648,
+      "range": [
+        2810253316,
+        2810589764
+      ]
+    },
+    "shared_series_count_p50_ms": {
+      "median": 0.026723,
+      "range": [
+        0.026259,
+        0.027025999999999998
+      ]
+    },
+    "shared_series_count_p95_ms": {
+      "median": 0.078831,
+      "range": [
+        0.076706,
+        0.081271
+      ]
+    },
+    "shared_series_count_p99_ms": {
+      "median": 0.164208,
+      "range": [
+        0.163911,
+        0.184448
+      ]
+    },
+    "shared_series_queries": {
+      "median": 9230350,
+      "range": [
+        8993777,
+        9299313
+      ]
+    },
+    "shared_series_scan_p50_ms": {
+      "median": 0.026253000000000002,
+      "range": [
+        0.026194000000000002,
+        0.027092
+      ]
+    },
+    "shared_series_scan_p95_ms": {
+      "median": 0.078319,
+      "range": [
+        0.076363,
+        0.082201
+      ]
+    },
+    "shared_series_scan_p99_ms": {
+      "median": 0.16578900000000002,
+      "range": [
+        0.16242399999999999,
+        0.185476
+      ]
+    },
+    "write_p50_ms": {
+      "median": 6.593875,
+      "range": [
+        6.51848,
+        7.340944
+      ]
+    },
+    "write_p95_ms": {
+      "median": 23.852477,
+      "range": [
+        23.562101,
+        23.872635
+      ]
+    },
+    "write_p99_ms": {
+      "median": 36.018998,
+      "range": [
+        34.958239,
+        36.028345
+      ]
+    },
+    "writer_retries": {
+      "median": 6173,
+      "range": [
+        6066,
+        6217
+      ]
+    },
+    "writer_transactions": {
+      "median": 23260,
+      "range": [
+        22708,
+        23459
+      ]
+    }
+  },
+  "all_guarded_runs_passed": true,
+  "date": "2026-11-16",
+  "experiment": "same-series writers with readers and maintenance",
+  "statistic": "median and min/max range across three per-run values; latency values are per-run percentiles for operations completed inside each 60-second window",
+  "trial_count": 3,
+  "trials": [
+    {
+      "baseline_reader_queries": 10740,
+      "checkpoints": 2,
+      "drain_seconds": 62.6455,
+      "engine_peak_rss_kib": 17632,
+      "expired_points_filtered": 10000,
+      "full_verify_logged": true,
+      "guard_success": true,
+      "memory_limit_bytes": 469762048,
+      "memory_used_bytes": 966352,
+      "mixed_seconds": 60.0486,
+      "ordering_retries": 6217,
+      "points_per_second": 6050.565708442828,
+      "recovery_wal_bytes": 36,
+      "recovery_wall_seconds": 0.0087244,
+      "replayed_points": 0,
+      "replayed_transactions": 0,
+      "run": "guarded-shared-series-soak-60s-shard-budget-2026-11-16",
+      "sampled_peak_hwm_kib": 17632,
+      "sampled_peak_logical_disk_bytes": 5611596217,
+      "sampled_peak_rss_kib": 15860,
+      "sampled_peak_wal_bytes": 9355768,
+      "segment_bytes_written": 2810253316,
+      "shared_series_count_p50_ms": 0.027025999999999998,
+      "shared_series_count_p95_ms": 0.078831,
+      "shared_series_count_p99_ms": 0.164208,
+      "shared_series_queries": 9230350,
+      "shared_series_scan_p50_ms": 0.026253000000000002,
+      "shared_series_scan_p95_ms": 0.078319,
+      "shared_series_scan_p99_ms": 0.16578900000000002,
+      "write_p50_ms": 7.340944,
+      "write_p95_ms": 23.872635,
+      "write_p99_ms": 34.958239,
+      "writer_retries": 6217,
+      "writer_transactions": 22708
+    },
+    {
+      "baseline_reader_queries": 10760,
+      "checkpoints": 2,
+      "drain_seconds": 69.4319,
+      "engine_peak_rss_kib": 17516,
+      "expired_points_filtered": 10000,
+      "full_verify_logged": true,
+      "guard_success": true,
+      "memory_limit_bytes": 469762048,
+      "memory_used_bytes": 966352,
+      "mixed_seconds": 60.056,
+      "ordering_retries": 6066,
+      "points_per_second": 6249.900093246304,
+      "recovery_wal_bytes": 36,
+      "recovery_wall_seconds": 0.0109969,
+      "replayed_points": 0,
+      "replayed_transactions": 0,
+      "run": "guarded-shared-series-soak-60s-r2-shard-budget-2026-11-16",
+      "sampled_peak_hwm_kib": 17516,
+      "sampled_peak_logical_disk_bytes": 5611905629,
+      "sampled_peak_rss_kib": 16144,
+      "sampled_peak_wal_bytes": 9665180,
+      "segment_bytes_written": 2810589764,
+      "shared_series_count_p50_ms": 0.026259,
+      "shared_series_count_p95_ms": 0.076706,
+      "shared_series_count_p99_ms": 0.163911,
+      "shared_series_queries": 9299313,
+      "shared_series_scan_p50_ms": 0.026194000000000002,
+      "shared_series_scan_p95_ms": 0.076363,
+      "shared_series_scan_p99_ms": 0.16242399999999999,
+      "write_p50_ms": 6.593875,
+      "write_p95_ms": 23.562101,
+      "write_p99_ms": 36.018998,
+      "writer_retries": 6066,
+      "writer_transactions": 23459
+    },
+    {
+      "baseline_reader_queries": 10913,
+      "checkpoints": 2,
+      "drain_seconds": 61.265,
+      "engine_peak_rss_kib": 17312,
+      "expired_points_filtered": 10000,
+      "full_verify_logged": true,
+      "guard_success": true,
+      "memory_limit_bytes": 469762048,
+      "memory_used_bytes": 966384,
+      "mixed_seconds": 60.0466,
+      "ordering_retries": 6173,
+      "points_per_second": 6197.853000836018,
+      "recovery_wal_bytes": 36,
+      "recovery_wall_seconds": 0.00888621,
+      "replayed_points": 0,
+      "replayed_transactions": 0,
+      "run": "guarded-shared-series-soak-60s-r3-shard-budget-2026-11-16",
+      "sampled_peak_hwm_kib": 17312,
+      "sampled_peak_logical_disk_bytes": 5611825021,
+      "sampled_peak_rss_kib": 15944,
+      "sampled_peak_wal_bytes": 9583192,
+      "segment_bytes_written": 2810500648,
+      "shared_series_count_p50_ms": 0.026723,
+      "shared_series_count_p95_ms": 0.081271,
+      "shared_series_count_p99_ms": 0.184448,
+      "shared_series_queries": 8993777,
+      "shared_series_scan_p50_ms": 0.027092,
+      "shared_series_scan_p95_ms": 0.082201,
+      "shared_series_scan_p99_ms": 0.185476,
+      "write_p50_ms": 6.51848,
+      "write_p95_ms": 23.852477,
+      "write_p99_ms": 36.028345,
+      "writer_retries": 6173,
+      "writer_transactions": 23260
+    }
+  ]
+}

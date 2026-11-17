@@ -1,0 +1,9 @@
+Environment: Linux 5.15 AWS / Amazon EBS, g++ 9.3.0.
+./scripts/checkpoint-test.sh: PASS. Exercises pinned old cursor, repeated checkpoints, post-checkpoint WAL replay, expiration and ordering, missing segment, corrupt manifest, and streaming data corruption.
+./scripts/checkpoint-fault-test.sh: PASS, 60 SIGKILL cases: 55 publication cases (11 phases x 5), each reopening, checking data, writing and checkpointing again; plus 5 interrupted recovery attempts. Two simulated I/O errors check the pre/post-manifest error policy.
+./scripts/fault-test.sh: PASS, 76 SIGKILL WAL/expiration/acknowledged-write cases and simulated I/O/corruption cases.
+./scripts/model-test.sh: PASS, fixed seed 0x153ea21, 2000 model operations with 10 checkpoint/reopen cycles and short 4-writer/16-reader plus checkpoint concurrency.
+ASAN_OPTIONS=detect_leaks=0 LD_LIBRARY_PATH=/home/ubuntu/.local/toolroot/usr/lib/x86_64-linux-gnu CXXFLAGS='-O1 -fsanitize=address,undefined -fno-omit-frame-pointer' ./scripts/checkpoint-test.sh: PASS.
+Same sanitizer settings for ./scripts/model-test.sh: PASS. Leak detection disabled because sandbox does not support its ptrace requirement.
+Process SIGKILL and injected failures are not power failure. No checkpoint WAL deletion or physical compaction exists, so neither was tested. No 100M-point, throughput, long-duration, RSS or recovery-time acceptance was run.
+Initial checkpoint-test run failed because the test incorrectly expected timestamp 0 to violate a series high-watermark of -5 with cutoff 0. The assertion was corrected to test duplicate timestamp 1; the test then passed.

@@ -1,0 +1,1 @@
+The generated database clone was removed after status.success=true and the VERIFY_DONE event confirmed full retained-point verification. The original base database is outside this run directory and was not modified. Raw latencies, resource samples, status, results, source/binary provenance, and EBS device evidence remain.

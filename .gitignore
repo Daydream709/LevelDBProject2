@@ -1,0 +1,15 @@
+/build/
+__pycache__/
+*.py[cod]
+
+# Local benchmark databases, raw latency traces, and copied build artifacts.
+/results/**/database/
+/results/**/database-retained/
+/results/**/*.f64le
+/results/**/provenance/
+/results/**/artifacts/
+/results/**/old/
+/results/**/new/
+/results/**/samples.jsonl
+/results/**/raw.jsonl
+/results/soak-fixture-clean-*/

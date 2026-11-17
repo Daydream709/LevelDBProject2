@@ -1,0 +1,200 @@
+{
+  "all_bench_sources_mapped": true,
+  "all_test_sources_mapped": true,
+  "bench_sources": [
+    {
+      "mapped": true,
+      "source": "bench/aggregate_bench.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "bench/concurrent_aggregate_memory.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "bench/expiration_suffix_bench.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "bench/group_bench.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "bench/index_memory.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "bench/index_reopen.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "bench/maintenance_backlog.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "bench/make_soak_fixture.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "bench/mixed_bench.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "bench/pinned_cursor_bench.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "bench/shared_series_bench.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "bench/smoke.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "bench/soak.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "bench/wal_recovery.cpp"
+    }
+  ],
+  "test_sources": [
+    {
+      "mapped": true,
+      "source": "tests/budget_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/checkpoint_blocks_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/checkpoint_concurrent_crash.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/checkpoint_fault_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/checkpoint_online_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/checkpoint_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/commit_visibility_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/expiration_fault_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/expiration_level_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/expiration_noop_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/expiration_suffix_fault_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/expiration_suffix_matrix_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/expiration_suffix_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/expiration_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/flat_index_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/group_fault_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/group_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/index_budget_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/index_retry_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/levels_fault_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/levels_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/many_series_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/memory_budget_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/mixed_io_failure_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/model_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/query_budget_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/query_mode_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/series_budget_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/shard_parallel_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/slow_query_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/storage_error_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/wal_fault_test.cpp"
+    },
+    {
+      "mapped": true,
+      "source": "tests/wal_rotate_test.cpp"
+    }
+  ]
+}

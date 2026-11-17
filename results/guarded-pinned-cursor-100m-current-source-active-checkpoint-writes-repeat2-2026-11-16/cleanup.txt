@@ -1,0 +1,1 @@
+The generated database clone was removed after status.success=true, exit code 0, complete verification of 400M old-view points, complete verification of all 369,136 new writer points before and after reopen, and successful old-segment release checks. The original base database was not modified.

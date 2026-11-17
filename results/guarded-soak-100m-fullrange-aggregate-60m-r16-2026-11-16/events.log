@@ -1,0 +1,16 @@
+ENGINE_READY pid=12
+MIXED_START pid=11
+engine request: aggregate value mismatch
+driver thread 13: query result failed
+MIXED_STOP pid=11
+driver thread 8: query result failed
+driver thread 4: query result failed
+engine request: aggregate value mismatch
+driver thread 9: query result failed
+driver thread 16: query result failed
+driver thread 12: query result failed
+engine request: aggregate value mismatch
+driver thread 5: query result failed
+DRAIN_DONE pid=12
+terminate called after throwing an instance of 'std::runtime_error'
+  what():  workload failed

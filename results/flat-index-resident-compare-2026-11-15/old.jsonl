@@ -1,0 +1,3 @@
+{"series":200000,"checkpoint_seconds":0.689349,"rss_before_kib":36948,"checkpoint_sampled_peak_kib":46632,"rss_after_kib":44128,"rss_reopened_kib":41524,"segment_bytes":12800048,"verified_points":200000}
+{"series":200000,"checkpoint_seconds":0.684529,"rss_before_kib":37128,"checkpoint_sampled_peak_kib":46692,"rss_after_kib":44184,"rss_reopened_kib":41580,"segment_bytes":12800048,"verified_points":200000}
+{"series":200000,"checkpoint_seconds":0.696594,"rss_before_kib":37128,"checkpoint_sampled_peak_kib":46692,"rss_after_kib":44184,"rss_reopened_kib":41580,"segment_bytes":12800048,"verified_points":200000}

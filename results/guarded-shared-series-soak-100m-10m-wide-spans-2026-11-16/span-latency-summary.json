@@ -1,0 +1,96 @@
+{
+  "groups": {
+    "baseline_long_count": {
+      "completed_calls": 172,
+      "p50_ms": 6861.2163009999995,
+      "p95_ms": 7930.6452070000005,
+      "p99_ms": 8075.095627,
+      "samples_completed_within_window": 170,
+      "threads": [
+        7,
+        11
+      ]
+    },
+    "baseline_long_scan": {
+      "completed_calls": 165,
+      "p50_ms": 7217.0282529999995,
+      "p95_ms": 8160.023379,
+      "p99_ms": 8307.380121,
+      "samples_completed_within_window": 163,
+      "threads": [
+        6,
+        10
+      ]
+    },
+    "baseline_short_count": {
+      "completed_calls": 16241,
+      "p50_ms": 73.50446099999999,
+      "p95_ms": 99.29634499999999,
+      "p99_ms": 116.088583,
+      "samples_completed_within_window": 16236,
+      "threads": [
+        5,
+        9
+      ]
+    },
+    "baseline_short_scan": {
+      "completed_calls": 16302,
+      "p50_ms": 73.14728199999999,
+      "p95_ms": 99.876286,
+      "p99_ms": 117.184196,
+      "samples_completed_within_window": 16297,
+      "threads": [
+        4,
+        8
+      ]
+    },
+    "hot_long_count": {
+      "completed_calls": 1595829,
+      "p50_ms": 0.36026199999999997,
+      "p95_ms": 2.519171,
+      "p99_ms": 7.907878,
+      "samples_completed_within_window": 1595652,
+      "threads": [
+        15,
+        19
+      ]
+    },
+    "hot_long_scan": {
+      "completed_calls": 1544227,
+      "p50_ms": 0.372658,
+      "p95_ms": 2.635222,
+      "p99_ms": 8.088555000000001,
+      "samples_completed_within_window": 1543943,
+      "threads": [
+        14,
+        18
+      ]
+    },
+    "hot_short_count": {
+      "completed_calls": 9933954,
+      "p50_ms": 0.052564,
+      "p95_ms": 0.254478,
+      "p99_ms": 1.069591,
+      "samples_completed_within_window": 9933291,
+      "threads": [
+        13,
+        17
+      ]
+    },
+    "hot_short_scan": {
+      "completed_calls": 9877260,
+      "p50_ms": 0.052841,
+      "p95_ms": 0.255036,
+      "p99_ms": 1.1130120000000001,
+      "samples_completed_within_window": 9876710,
+      "threads": [
+        12,
+        16
+      ]
+    }
+  },
+  "long_span_ms": 1000,
+  "mixed_seconds": 600.092,
+  "requested_duration_s": 600,
+  "short_span_ms": 100
+}

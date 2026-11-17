@@ -1,0 +1,88 @@
+# Commit ordering and group sync
+
+All Put, WriteBatch and ExpireBefore calls enter one FIFO coordinator. A caller
+becomes leader when it reaches the head; it immediately takes the available queue
+prefix, up to 64 requests and 65,536 points per group. There is no fixed delay to
+wait for more work. `Options::group_commit=false` limits each group to one
+request for comparison. At most 64 additional requests and 262,144 points may
+wait in the queue; exceeding either returns an error before WAL append. Each
+request reserves estimated bytes for its input, encoded payload, per-series
+summary and preparation map. The selected group's WAL frame buffer and
+per-shard install vectors reserve additional bytes before WAL append.
+
+`Options::max_series` (default 1,000,000) separately limits the number of
+distinct series ever committed in the database. This includes series whose
+points have all expired, since their ordering watermarks remain necessary.
+An entire batch that would cross the limit is rejected before WAL append; the
+leader reserves new series for earlier accepted members of the same group.
+Existing series remain writable at the limit. `metrics().historical_series`
+reports the current count. Reopening with a lower limit than the database's
+historical series count fails, including during WAL replay; reopen with a
+sufficient limit to use the database. The option is not persisted in the file
+format and changing it does not delete data.
+
+This is a cardinality limit. The shared byte budget separately charges the
+historical watermark map and every pinned segment index. A separate loaded-index
+entry limit is described in CHECKPOINT.md. Each loaded segment is checked
+against the series limit before its index is allocated, but several segments
+may each contain the same series. Test cardinality semantics with
+`./scripts/series-budget-test.sh` and byte admission with
+`./scripts/memory-budget-test.sh`.
+
+Each caller reserves its FIFO queue slot, then encodes its input and builds a
+per-series first/last timestamp summary before marking the request ready. This
+preparation can run concurrently across callers and is bounded by the existing
+queue admission limits. The coordinator validates ready requests in FIFO order
+against published state plus tentative high-watermarks and expiration from
+earlier accepted group members. A rejected batch contributes no tentative
+changes or log record. Empty batches and repeated cutoffs return the version at
+their position in the order without a WAL record. Each accepted transaction
+gets a distinct contiguous version and individual checksummed WAL frame.
+`Version` is an unsigned 64-bit value. If the current version is already
+`UINT64_MAX`, a new write or new expiration fails with `commit version
+exhausted` before WAL append; an empty batch still returns the current version.
+The `scripts/test.sh` regression opens a checksum-valid checkpoint and WAL at
+`UINT64_MAX`, checks both rejected operations and verifies that the prior point
+survives another reopen without increasing the WAL.
+
+The coordinator holds the state mutex for ordered validation and WAL-frame
+assembly, partitions accepted points into 64 stable in-memory shards, then marks
+a commit pending and releases the mutex for serialized WAL append and
+`fdatasync`. Queries can run during this I/O and see the last published version.
+After sync, up to four workers append disjoint shards concurrently. Each shard
+has its own mutex, so a query takes a shard lock only while finding or copying
+one item. Every item carries its transaction version. The coordinator publishes
+the batch's final version, high-watermarks and expiration boundary under the
+state mutex only after all shard workers finish. A query that starts during
+installation captures the old version and filters every new item, even if some
+shards have already been appended. Per-series order and global version order
+remain assigned by the FIFO coordinator; validation is still serial.
+
+A checkpoint waits for any pending commit before freezing a new view. A
+checkpoint already doing file work takes the WAL mutex while holding the state
+mutex at rotation, then copies the exact post-freeze WAL suffix before replacing
+the WAL descriptor. WAL append/sync and rotation cannot operate on the descriptor
+at the same time. This barrier lets the checkpoint retain a commit that arrived
+after its snapshot while keeping queries available during ordinary WAL sync.
+
+Validation errors occur before the WAL write. On a WAL append, sync or
+installation error, the engine rejects further writes until reopened. Any
+accepted transaction in the failed group can have an uncertain recovery outcome;
+the group as a whole is not one atomic transaction. Recovery accepts complete,
+checksummed frames in version order and rejects or truncates a damaged tail under
+the documented WAL rules. A successful synchronous response follows both sync
+and publication. Retrying an uncertain transaction may encounter a timestamp
+conflict if it was recovered.
+
+`metrics()` exposes successful WAL sync calls, transactions in synced groups,
+maximum accepted group size and cumulative `fdatasync` microseconds. Queue
+request count, cumulative and maximum queue-wait microseconds are also reported.
+Queue wait is measured from submission to selection, including queue-mutex
+acquisition and input preparation, but excludes subsequent state-mutex wait,
+WAL append, sync and installation. These process-lifetime counters exclude
+failed syncs, WAL-rotation fsyncs and other file I/O. `pending_writes()` counts
+waiting requests, excluding the group currently being processed. See
+`results/GROUP.md` for repeated comparisons and their constraints. The
+`scripts/commit-visibility-test.sh` regression pauses WAL sync to verify that
+queries see the old state and a checkpoint waits until the new transaction can
+be installed and recovered.

@@ -1,0 +1,3 @@
+Retry attempt before the final successful matrix
+Date: 2026-11-16
+The first 65,536-point-threshold run completed and produced one retained row in checkpoint-interval-bench-shard-budget-2026-11-16.retry-partial.jsonl. The next invocation stopped before opening the database because a stale build/checkpoint-interval-2-1-131072 directory from the prior failed run collided with the reused shell PID. Exit code was 2. This was a benchmark-directory naming collision, not an engine result. The script now uses a nanosecond run tag; the stale generated directory is removed before rerun.

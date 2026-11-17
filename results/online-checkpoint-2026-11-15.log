@@ -1,0 +1,13 @@
+Environment: Linux 5.15 AWS / Amazon EBS, g++ 9.3.0, clang 14.
+./scripts/test.sh && ./scripts/model-test.sh && ./scripts/checkpoint-test.sh && ./scripts/checkpoint-online-test.sh && ./scripts/checkpoint-fault-test.sh && ./scripts/checkpoint-concurrent-crash.sh && ./scripts/fault-test.sh && ./scripts/budget-test.sh: PASS.
+Online checkpoint test pauses I/O and verifies writes, expiration and three snapshot views continue while frozen generations are merged; reopens and checkpoints again.
+Concurrent crash: 10 SIGKILL cases, with writes acknowledged after freezing; five before segment publication, five after manifest rename. Each checks recovery, then writes and checkpoints again.
+Checkpoint fault test: 55 publication SIGKILL, 5 interrupted recovery SIGKILL and 2 simulated I/O failures; WAL fault test: 76 SIGKILL cases and injected errors.
+Budget test: cursor-pinned generation counts, rejection before WAL, release on close, background checkpoint, error exposure and retry.
+ASAN_OPTIONS=detect_leaks=0 LD_LIBRARY_PATH=/home/ubuntu/.local/toolroot/usr/lib/x86_64-linux-gnu CXXFLAGS='-O1 -fsanitize=address,undefined -fno-omit-frame-pointer' ./scripts/model-test.sh and ./scripts/budget-test.sh: PASS. LeakSanitizer is disabled due to sandbox ptrace limitation.
+CXX=clang++ CXXFLAGS='-O1 -fsanitize=thread -fno-omit-frame-pointer' ./scripts/model-test.sh and ./scripts/budget-test.sh: PASS. These tests cover exercised paths only, not all possible races.
+No power failure, 100M point, long-duration, peak RSS or performance acceptance was performed.
+Subsequent WAL rotation revision: full regression scripts including wal-rotate-test.sh passed. Rotation test covers 50 SIGKILL cases across seven WAL replacement and three segment unlink phases, five repeats each, with an acknowledged concurrent suffix, followed by reopen, new write and checkpoint. It also checks missing manifest, truncated or empty WAL marker, recovery counters and two injected I/O failures. A pinned old-segment cursor remained readable after unlink in checkpoint-test.sh.
+CXX=clang++ CXXFLAGS='-O1 -fsanitize=thread -fno-omit-frame-pointer' ./scripts/model-test.sh: PASS after rotation revision.
+ASAN_OPTIONS=detect_leaks=0 LD_LIBRARY_PATH=/home/ubuntu/.local/toolroot/usr/lib/x86_64-linux-gnu CXXFLAGS='-O1 -fsanitize=address,undefined -fno-omit-frame-pointer' ./scripts/wal-rotate-test.sh: PASS after rotation revision.
+Independent-driver small benchmark and limits are recorded in SMOKE.md and raw JSONL.

@@ -1,0 +1,165 @@
+{
+  "base_database": {
+    "base_path": "results/guarded-scale-100m-2026-11-15/database-retained",
+    "base_point_count": 100000000,
+    "files": [
+      {
+        "bytes": 9,
+        "name": "IDENTITY"
+      },
+      {
+        "bytes": 0,
+        "name": "LOCK"
+      },
+      {
+        "bytes": 104,
+        "name": "MANIFEST"
+      },
+      {
+        "bytes": 22760048,
+        "name": "SEG-100000"
+      },
+      {
+        "bytes": 1433960048,
+        "name": "SEG-51200"
+      },
+      {
+        "bytes": 717160048,
+        "name": "SEG-76800"
+      },
+      {
+        "bytes": 358760048,
+        "name": "SEG-89600"
+      },
+      {
+        "bytes": 179560048,
+        "name": "SEG-96000"
+      },
+      {
+        "bytes": 89960048,
+        "name": "SEG-99200"
+      },
+      {
+        "bytes": 36,
+        "name": "WAL"
+      }
+    ],
+    "identity_sha256": "06dca0e99927b0532816df477d7a9e925ea17dd474a35f6a0f5258513abab912",
+    "immutable_segment_count": 6,
+    "manifest_sha256": "0b32dd3ca3927b2bcd224bf197e64ec99de8ce5f623a6c85095515d706ba6fc7",
+    "series_count": 10000,
+    "wal_bytes_after_open": 36
+  },
+  "binary_sha256": "48066c28fd46912bd3a46f6fd50bee22720a8cf141d0594e2d7fa90d741a28e9",
+  "build_command": "g++ -std=c++17 -O2 -pthread -Iinclude src/db.cpp bench/concurrent_aggregate_memory.cpp -o <binary>",
+  "build_exit_code": 0,
+  "build_log": "provenance-build.log",
+  "compiler": "g++-9 (Ubuntu 9.3.0-10ubuntu2) 9.3.0",
+  "date_utc": "2026-11-16",
+  "device": {
+    "aws_side_iops_latency_telemetry_collected": false,
+    "evidence_file": "results/guarded-scale-scan-head-cache-100m-2026-11-16/disk-device.txt",
+    "filesystem": "ext4",
+    "model": "Amazon Elastic Block Store",
+    "mount_source": "/dev/root",
+    "nvme_device": "nvme0n1",
+    "user_directed_ssd_equivalent": true,
+    "user_reported_iops": 3000
+  },
+  "engine_process_cpu_affinity": "0-3",
+  "kernel": {
+    "machine": "x86_64",
+    "node": "ip-172-31-10-169",
+    "processor": "x86_64",
+    "release": "5.15.0-1120-aws",
+    "system": "Linux",
+    "version": "#127~20.04.1-Ubuntu SMP Tue Oct 27 16:46:43 UTC 2026"
+  },
+  "machine_memory_total_bytes": 16484028416,
+  "provenance_hashes_sha256": {
+    "CMakeLists.txt": "3590d835b2ceac09c73451cc68a5f83b2e201acdb833c84d394649984476a8d6",
+    "concurrent_aggregate_memory.cpp": "8388b5cd709c39c2d40cd70a28f9108c276dd978dfc9b661332110fdafc07e45",
+    "db.cpp": "3dc5685d3b7643876b2740e360f97022f8628482512cffba4649d92be2c030b3",
+    "db.hpp": "473e472b26482d3d84d296aae4ed49ab5f5049cd4e18ceb6cb43bd48fd91a749",
+    "runner.sh": "c55cf420dbf6dd92e3cf911a96a3ebdabdbf25136d3b536e1945b9337d31a300"
+  },
+  "query_cache_policy": "No cache drop; the same base had been read by earlier aggregate probes. These are not cold-cache measurements.",
+  "runner_script": "scripts/concurrent-aggregate-memory-bench.sh",
+  "runs": [
+    {
+      "accounted_memory_at_peak_bytes": 106766448,
+      "active_queries_at_peak": 16,
+      "active_query_heads_at_peak": 96000,
+      "active_query_series_at_peak": 16000,
+      "active_segment_files_in_directory": 6,
+      "all_rows_verified": true,
+      "elapsed_ms": 18307.1,
+      "file": "repeat-1.json",
+      "process_peak_rss_at_active_barrier_kib": 100828,
+      "process_peak_rss_kib": 100828,
+      "verified_rows": 160000
+    },
+    {
+      "accounted_memory_at_peak_bytes": 106766448,
+      "active_queries_at_peak": 16,
+      "active_query_heads_at_peak": 96000,
+      "active_query_series_at_peak": 16000,
+      "active_segment_files_in_directory": 6,
+      "all_rows_verified": true,
+      "elapsed_ms": 18282.1,
+      "file": "repeat-2.json",
+      "process_peak_rss_at_active_barrier_kib": 100752,
+      "process_peak_rss_kib": 100752,
+      "verified_rows": 160000
+    },
+    {
+      "accounted_memory_at_peak_bytes": 106766448,
+      "active_queries_at_peak": 16,
+      "active_query_heads_at_peak": 96000,
+      "active_query_series_at_peak": 16000,
+      "active_segment_files_in_directory": 6,
+      "all_rows_verified": true,
+      "elapsed_ms": 18239.2,
+      "file": "repeat-3.json",
+      "process_peak_rss_at_active_barrier_kib": 100864,
+      "process_peak_rss_kib": 100864,
+      "verified_rows": 160000
+    }
+  ],
+  "source_hashes_sha256": {
+    "CMakeLists.txt": "3590d835b2ceac09c73451cc68a5f83b2e201acdb833c84d394649984476a8d6",
+    "bench/concurrent_aggregate_memory.cpp": "8388b5cd709c39c2d40cd70a28f9108c276dd978dfc9b661332110fdafc07e45",
+    "include/tsdb/db.hpp": "473e472b26482d3d84d296aae4ed49ab5f5049cd4e18ceb6cb43bd48fd91a749",
+    "scripts/concurrent-aggregate-memory-bench.sh": "c55cf420dbf6dd92e3cf911a96a3ebdabdbf25136d3b536e1945b9337d31a300",
+    "src/db.cpp": "3dc5685d3b7643876b2740e360f97022f8628482512cffba4649d92be2c030b3"
+  },
+  "summary": {
+    "accounted_memory_at_peak_bytes": 106766448,
+    "configured_memory_budget_bytes": 469762048,
+    "elapsed_ms_max": 18307.1,
+    "elapsed_ms_median": 18282.1,
+    "elapsed_ms_min": 18239.2,
+    "maximum_process_rss_bytes": 103284736,
+    "merge_heads_at_barrier": 96000,
+    "process_peak_rss_kib_max": 100864,
+    "process_peak_rss_kib_median": 100828,
+    "process_peak_rss_kib_min": 100752,
+    "repeats": 3,
+    "rss_limit_bytes": 536870912,
+    "verified_rows_per_run": 160000
+  },
+  "workload": {
+    "aggregate": "COUNT",
+    "base_series_count": 10000,
+    "points_scanned_per_query": 10000000,
+    "query_threads": 16,
+    "segments_in_range": 6,
+    "series_per_query": 1000,
+    "synchronization": "Hold each cursor after its first window until all 16 cursors reach the barrier; then drain and verify all rows.",
+    "time_range_end_exclusive": 10000,
+    "time_range_start_inclusive": 0,
+    "total_points_scanned_per_run": 160000000,
+    "window_ms": 1000,
+    "writes_or_maintenance": false
+  }
+}

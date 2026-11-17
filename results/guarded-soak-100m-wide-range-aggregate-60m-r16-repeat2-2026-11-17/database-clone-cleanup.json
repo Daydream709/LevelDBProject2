@@ -1,0 +1,11 @@
+{
+  "database_clone": "database",
+  "removed_after": "successful full-value verification",
+  "run_success": true,
+  "run_exit_code": 0,
+  "verified_points": 100186176,
+  "file_count": 6,
+  "logical_bytes_before_removal": 2805649221,
+  "per_file_hash_manifest": "database-files.sha256",
+  "removed_utc": "2026-11-17T05:00:47.316159+00:00"
+}

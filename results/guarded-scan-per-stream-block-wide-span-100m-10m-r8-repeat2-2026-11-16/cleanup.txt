@@ -1,0 +1,1 @@
+The generated database clone was removed after status.success=true, exit code 0, and the VERIFY_DONE event confirmed full retained-point verification. The original 100M-point base at environment.json source was not modified. Raw latency files, resource samples, result/status, source/binary provenance, report, and EBS device evidence remain.

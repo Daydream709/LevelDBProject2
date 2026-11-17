@@ -1,0 +1,17 @@
+{
+  "asan_ubsan_tests_passed": [
+    "test",
+    "model_test",
+    "flat_index_test",
+    "query_mode_test",
+    "slow_query_test"
+  ],
+  "course_acceptance": false,
+  "diagnostics": 0,
+  "leak_sanitizer_enabled": false,
+  "regular_test_passed": true,
+  "success": true,
+  "tsan_tests_passed": [
+    "shard_parallel_test"
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "all_cases_reopen_and_full_scan_verify": true,
+  "configurations": 8,
+  "course_acceptance": false,
+  "limits": [
+    "Short microbenchmark with 128 transactions per writer per run.",
+    "EBS service-side IOPS/latency telemetry was not collected.",
+    "Parent driver is not pinned; only engine child and its threads are pinned to four CPUs.",
+    "Warm-cache and no concurrent readers/maintenance load."
+  ],
+  "repetitions_per_configuration": 3,
+  "run_count": 24,
+  "success": true
+}

@@ -1,0 +1,27 @@
+{
+  "aws_service_telemetry_collected": false,
+  "block_devices": "NAME         TYPE MODEL                      TRAN     SIZE MOUNTPOINT\nloop0        loop                                    27.7M /snap/amazon-ssm-agent/11797\nloop1        loop                                    13.1M /snap/canonical-livepatch/414\nloop2        loop                                    44.7M /snap/snapd/28254\nloop3        loop                                      74M /snap/core22/2987\nloop4        loop                                    13.2M /snap/canonical-livepatch/418\nloop5        loop                                    92.2M /snap/lxd/40953\nloop6        loop                                    63.8M /snap/core20/2922\nloop7        loop                                    92.2M /snap/lxd/41263\nloop8        loop                                    32.5M /snap/snapd/28332\nloop9        loop                                    63.8M /snap/core20/2669\nloop10       loop                                    28.4M /snap/amazon-ssm-agent/13349\nloop11       loop                                      74M /snap/core22/2955\nnvme0n1      disk Amazon Elastic Block Store nvme     150G \n\u251c\u2500nvme0n1p1  part                            nvme   149.9G /home/ubuntu/LevelDBProject2/.git\n\u251c\u2500nvme0n1p14 part                            nvme       4M \n\u2514\u2500nvme0n1p15 part                            nvme     106M /boot/efi",
+  "database_temp_mount": "SOURCE          TARGET FSTYPE\n/dev/root[/tmp] /tmp   ext4",
+  "disk_type": "Amazon EBS NVMe on ext4; SSD-equivalent per user direction",
+  "driver_allowed_cpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "engine_affinity_is_reported_by_benchmark": true,
+  "engine_target_cpus": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "free_disk_bytes_before_run": 21776101376,
+  "mem_total_kib": 16097684,
+  "results_mount": "SOURCE                                  TARGET                       FSTYPE\n/dev/root[/home/ubuntu/LevelDBProject2] /home/ubuntu/LevelDBProject2 ext4",
+  "user_reported_iops": 3000
+}

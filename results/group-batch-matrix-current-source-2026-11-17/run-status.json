@@ -1,0 +1,9 @@
+{
+  "all_reopens_and_full_value_scans_passed": true,
+  "configuration_count": 24,
+  "repetitions_per_configuration": 3,
+  "run_script_exit_code": 0,
+  "runs": 72,
+  "status": "success",
+  "verification_basis": "The benchmark process exits nonzero if its post-timing reopen and point/value scan fails; the matrix script completed all 72 records and exited zero."
+}

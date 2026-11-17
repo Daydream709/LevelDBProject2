@@ -1,0 +1,9 @@
+2026-11-15T09:12:24Z
+Linux ip-172-31-10-169 5.15.0-1120-aws #127~20.04.1-Ubuntu SMP Tue Oct 27 16:46:43 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+g++-9 (Ubuntu 9.3.0-10ubuntu2) 9.3.0
+direct build and functional test: PASS
+./build/tsdb_tests: error while loading shared libraries: libasan.so.5: cannot open shared object file: No such file or directory
+ASan/UBSan first attempt: FAILED (missing runtime library; previous PASS marker was incorrect)
+Sanitizer retry with library path: LeakSanitizer unavailable under ptrace sandbox.
+ASan/UBSan run with ASAN_OPTIONS=detect_leaks=0 and LD_LIBRARY_PATH set: PASS (prior to cursor resource fix).
+Functional test rerun after cursor resource fix: PASS.

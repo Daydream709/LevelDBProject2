@@ -1,0 +1,10 @@
+{
+  "sanitizers": [
+    "address",
+    "undefined"
+  ],
+  "fault_injection_build": true,
+  "fdatasync_delay_injection_us": 1000,
+  "leak_detection": "disabled (host ptrace restriction)",
+  "device": "Amazon EBS NVMe on ext4; SSD-equivalent per user direction"
+}

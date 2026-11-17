@@ -1,0 +1,18 @@
+Captured from the workspace mount after this run.
+
+findmnt -T results/guarded-shared-series-soak-100m-60m-shard-budget-2026-11-16:
+SOURCE                                  TARGET                       FSTYPE OPTIONS
+/dev/root[/home/ubuntu/LevelDBProject2] /home/ubuntu/LevelDBProject2 ext4   rw,nosuid,nodev,relatime,discard
+
+lsblk -o NAME,TYPE,SIZE,MODEL,ROTA:
+nvme0n1      disk   150G Amazon Elastic Block Store    0
+├─nvme0n1p1  part 149.9G
+├─nvme0n1p14 part     4M
+└─nvme0n1p15 part   106M
+
+/sys/block/nvme0n1/device/model: Amazon Elastic Block Store
+/sys/block/nvme0n1/queue/rotational: 0
+
+The provisioned 3,000 IOPS is user-reported. This run did not collect AWS-side
+IOPS or latency telemetry. Per user direction, the EBS volume is treated as
+SSD-equivalent for continued goal work; the device remains EBS.

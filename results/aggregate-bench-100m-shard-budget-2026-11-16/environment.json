@@ -1,0 +1,55 @@
+{
+  "actual_volume_iops_sampled": false,
+  "actual_volume_latency_sampled": false,
+  "base": "results/guarded-scale-100m-2026-11-15/database-retained",
+  "baseline_points": 100000000,
+  "date": "2026-11-16",
+  "engine_cpus": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "host_allowed_cpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "mem_total_kib": 16097684,
+  "operations": [
+    "COUNT",
+    "SUM",
+    "AVG",
+    "MIN",
+    "MAX"
+  ],
+  "page_cache_cleared": false,
+  "provisioned_iops_user_reported": 3000,
+  "query_shapes": [
+    {
+      "name": "few_series_long_range",
+      "points": 1000000,
+      "series_count": 100,
+      "timestamps_per_series": 10000
+    },
+    {
+      "name": "many_series_short_range",
+      "points": 10000000,
+      "series_count": 10000,
+      "timestamps_per_series": 1000
+    }
+  ],
+  "repeats_per_case": 3,
+  "series_count": 10000,
+  "source": "current sharded-installation and shared estimated-byte-budget source",
+  "source_sha256": "e3269f30d109948a1ff590611c3bb7faf07a64381b5e46e8faab3c8d50e7b418",
+  "storage_device": "Amazon Elastic Block Store NVMe",
+  "storage_filesystem": "ext4",
+  "storage_treatment": "SSD-equivalent for goal work per user direction; device remains EBS, not local SSD",
+  "warm_cache_note": "Page cache not cleared"
+}

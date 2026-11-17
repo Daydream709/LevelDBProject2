@@ -1,0 +1,17 @@
+{
+  "course_acceptance": false,
+  "elapsed_wall_s": 204.01055919198552,
+  "exit_code": 0,
+  "limits": "sampled peaks may miss transients; EBS device telemetry not sampled",
+  "reason": "completion audit did not pass; inspect result and event files",
+  "sample_count": 1012,
+  "sampled_cpu_sets": [
+    "0-3"
+  ],
+  "sampled_min_free_bytes": 17638494208,
+  "sampled_peak_directory_bytes": 5612631217,
+  "sampled_peak_hwm_kib": 249616,
+  "sampled_peak_rss_kib": 247524,
+  "sampled_peak_wal_bytes": 10521692,
+  "success": false
+}

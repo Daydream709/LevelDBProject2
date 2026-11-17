@@ -1,0 +1,2 @@
+g++ -std=c++17 -O2 -pthread -Iinclude src/db.cpp bench/smoke.cpp -o build/smoke_bench
+scripts/checkpoint-interval-bench.sh results/checkpoint-interval-current-source-2026-11-16/runs.jsonl

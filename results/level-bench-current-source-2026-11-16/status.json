@@ -1,0 +1,13 @@
+{
+  "all_cases_reopen_and_full_scan_verify": true,
+  "course_acceptance": false,
+  "limits": [
+    "100,000-point workload; three repetitions per strategy.",
+    "Single writer and small database; this does not establish a course-scale compaction winner.",
+    "EBS service telemetry was not collected."
+  ],
+  "repetitions_per_strategy": 3,
+  "run_count": 6,
+  "strategies": 2,
+  "success": true
+}

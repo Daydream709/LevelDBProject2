@@ -1,0 +1,6 @@
+Full direct-script regression passed after disk reads moved outside the state mutex and checkpoint-overlap counters were added. The 16 x 10,000-series same-process cursor test passed with VmHWM 23,172 KiB in that run; its process includes test code and is not target-scale RSS evidence.
+slow-query-test: disk initialization and Next were each stopped at a test-only barrier; while stopped, a write, expiration, checkpoint and unlink completed. The old view and post-reopen view were verified.
+After adding the comparison mode, query-mode-test, slow-query-test, many-series-test, model-test, group-test, checkpoint-fault-test and expiration-fault-test all passed. The comparison mode preserves query semantics but approximates rather than reproduces every instruction of the old implementation.
+CXX=clang++ CXXFLAGS='-O1 -fsanitize=thread -fno-omit-frame-pointer' ./scripts/slow-query-test.sh: PASS.
+ASAN_OPTIONS=detect_leaks=0 LD_LIBRARY_PATH=/home/ubuntu/.local/toolroot/usr/lib/x86_64-linux-gnu CXXFLAGS='-O1 -fsanitize=address,undefined -fno-omit-frame-pointer' ./scripts/query-mode-test.sh: PASS. LeakSanitizer was disabled because of sandbox ptrace restrictions.
+See MIXED.md and raw JSONL for independent-process short mixed workload measurements. No 100M-point or hour-long run was performed.

@@ -1,0 +1,102 @@
+{
+  "groups": {
+    "baseline_1000_series_count": {
+      "p50_ms": 98.752578,
+      "p95_ms": 145.723254,
+      "p99_ms": 162.454781,
+      "samples": 592
+    },
+    "baseline_1000_series_scan": {
+      "p50_ms": 98.898752,
+      "p95_ms": 148.090946,
+      "p99_ms": 169.03315899999998,
+      "samples": 585
+    },
+    "baseline_100_series_count": {
+      "p50_ms": 12.482507,
+      "p95_ms": 24.063397000000002,
+      "p99_ms": 30.891541,
+      "samples": 4568
+    },
+    "baseline_100_series_scan": {
+      "p50_ms": 12.421847,
+      "p95_ms": 24.00628,
+      "p99_ms": 30.687072,
+      "samples": 4552
+    },
+    "hot_series_count": {
+      "p50_ms": 0.017063,
+      "p95_ms": 0.031004999999999998,
+      "p99_ms": 0.055496,
+      "samples": 4174676
+    },
+    "hot_series_long_count": {
+      "p50_ms": 0.017029,
+      "p95_ms": 0.03087,
+      "p99_ms": 0.056423,
+      "samples": 2073709
+    },
+    "hot_series_long_scan": {
+      "p50_ms": 0.017027,
+      "p95_ms": 0.030639999999999997,
+      "p99_ms": 0.054095000000000004,
+      "samples": 2107779
+    },
+    "hot_series_scan": {
+      "p50_ms": 0.017071,
+      "p95_ms": 0.030736,
+      "p99_ms": 0.053473,
+      "samples": 4214008
+    },
+    "hot_series_short_count": {
+      "p50_ms": 0.017099,
+      "p95_ms": 0.031127999999999996,
+      "p99_ms": 0.054771999999999994,
+      "samples": 2100967
+    },
+    "hot_series_short_scan": {
+      "p50_ms": 0.017113,
+      "p95_ms": 0.03082,
+      "p99_ms": 0.052832,
+      "samples": 2106229
+    },
+    "write": {
+      "p50_ms": 5.745593,
+      "p95_ms": 16.966330000000003,
+      "p99_ms": 25.238017000000003,
+      "samples": 26987
+    }
+  },
+  "hot_readers": 4,
+  "latency_records_by_thread": [
+    6753,
+    6746,
+    6746,
+    6765,
+    4556,
+    4572,
+    586,
+    594,
+    2107973,
+    2102553,
+    2109629,
+    2075548
+  ],
+  "long_span_ms": 10,
+  "mixed_seconds": 60.0469,
+  "query_counts_by_reader": [
+    4556,
+    4572,
+    586,
+    594,
+    2107973,
+    2102553,
+    2109629,
+    2075548
+  ],
+  "query_start": 9900,
+  "readers": 8,
+  "run": "guarded-shared-series-reader-sweep-corrected-100m-60s-r8-shard-budget-2026-11-16",
+  "short_span_ms": 10,
+  "successful_guarded_run": true
+}

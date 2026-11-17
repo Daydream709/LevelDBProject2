@@ -1,0 +1,7 @@
+e3269f30d109948a1ff590611c3bb7faf07a64381b5e46e8faab3c8d50e7b418  src/db.cpp
+473e472b26482d3d84d296aae4ed49ab5f5049cd4e18ceb6cb43bd48fd91a749  include/tsdb/db.hpp
+eeb852be9049410db98dd9243573268a684677b0fe4a51d62d901e3448606bb8  results/shard-budget-perf-2026-11-15/artifacts/smoke.cpp
+4f532952364ba29a524ae7a54ef30de76bf119950d73a5b04770870af8990a6b  results/shard-budget-perf-2026-11-15/artifacts/smoke_bench
+be49a71980cae9dd87a2756f1af81539dd93db733ee757c13866f64cfd8d1d20  scripts/checkpoint-blocks-bench.sh
+5505ed46af35010ef938f157e58935919ccdc03d8a1a0ec5d588ccf790d35c8b  results/checkpoint-blocks-bench-shard-budget-2026-11-16.jsonl
+6423919dfea1d3228c39a82e50b66fbe53bd7948fe364e26a36381a584da7d3d  results/CHECKPOINT_BLOCKS.md
