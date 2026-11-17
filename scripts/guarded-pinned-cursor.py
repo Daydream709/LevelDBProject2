@@ -153,14 +153,14 @@ def main():
         return 1
 
     helper_path = Path(__file__).with_name('guarded-soak.py')
-    sources = [Path('src/db.cpp'), Path('include/tsdb/db.hpp'),
+    sources = [*sorted(Path('src').glob('*.cpp')), *sorted(Path('src').glob('*.hpp')), Path('include/tsdb/db.hpp'),
                Path('bench/pinned_cursor_bench.cpp'), Path(__file__), helper_path]
     for source_file in sources:
         shutil.copyfile(source_file, provenance / source_file.name)
     build = Path('build/pinned_cursor_bench')
     build.parent.mkdir(exist_ok=True)
     compile_command = ['g++', '-std=c++17', '-O2', '-pthread', '-Iinclude',
-                       'src/db.cpp', 'bench/pinned_cursor_bench.cpp', '-o', str(build)]
+                       *map(str, sorted(Path('src').glob('*.cpp'))), 'bench/pinned_cursor_bench.cpp', '-o', str(build)]
     compiled = subprocess.run(compile_command, text=True, capture_output=True)
     (output / 'compile.stdout').write_text(compiled.stdout)
     (output / 'compile.stderr').write_text(compiled.stderr)
@@ -168,6 +168,8 @@ def main():
         atomic_json(output / 'status.json', {'success': False, 'reason': 'compile failed',
                                              'compile_exit_code': compiled.returncode})
         return 1
+    shutil.copytree(Path("src"), provenance / "repro" / "src")
+    shutil.copytree(Path("include"), provenance / "repro" / "include")
     hashes = {}
     for source_file in sources:
         hashes[str(source_file)] = hashlib.sha256(source_file.read_bytes()).hexdigest()

@@ -10,7 +10,7 @@ fi
 mkdir -p "$out/provenance/variants" "$out/provenance/bench" \
   "$out/provenance/include/tsdb" "$out/provenance/scripts" "$out/work"
 out=$(cd "$out" && pwd)
-cp src/db.cpp "$out/provenance/src-db.cpp"
+cp -a src "$out/provenance/src"
 cp include/tsdb/db.hpp "$out/provenance/include/tsdb/db.hpp"
 cp bench/mixed_bench.cpp "$out/provenance/bench/mixed_bench.cpp"
 cp scripts/shard-count-matrix.sh "$out/provenance/scripts/shard-count-matrix.sh"
@@ -21,21 +21,24 @@ import pathlib
 import sys
 
 out = pathlib.Path(sys.argv[1])
-source = pathlib.Path("src/db.cpp").read_text()
+import shutil
+source = pathlib.Path("src/memory.hpp").read_text()
 needle = "constexpr size_t series_shards=64;"
 if source.count(needle) != 1:
     raise SystemExit("expected exactly one fixed series shard-count declaration")
 for count in (16, 64, 256):
-    variant = source.replace(needle, f"constexpr size_t series_shards={count};")
-    (out / f"provenance/variants/db-{count}.cpp").write_text(variant)
+    variant = out / f"provenance/variants/{count}"
+    shutil.copytree("src", variant)
+    (variant / "memory.hpp").write_text(source.replace(needle, f"constexpr size_t series_shards={count};"))
+
 PY
 
 : > "$out/compile.txt"
 for shards in 16 64 256; do
   binary="$out/provenance/mixed_bench-$shards"
-  printf '%s\n' "${CXX:-g++} -O3 -DNDEBUG -std=c++17 -Wall -Wextra -pthread -Iinclude provenance/variants/db-$shards.cpp bench/mixed_bench.cpp -o provenance/mixed_bench-$shards" >> "$out/compile.txt"
+  printf '%s\n' "${CXX:-g++} -O3 -DNDEBUG -std=c++17 -Wall -Wextra -pthread -Iinclude provenance/variants/$shards/*.cpp bench/mixed_bench.cpp -o provenance/mixed_bench-$shards" >> "$out/compile.txt"
   ${CXX:-g++} -O3 -DNDEBUG -std=c++17 -Wall -Wextra -pthread -Iinclude \
-    "$out/provenance/variants/db-$shards.cpp" bench/mixed_bench.cpp \
+    "$out/provenance/variants/$shards/"*.cpp bench/mixed_bench.cpp \
     -o "$binary" > "$out/compile-$shards.stdout" 2> "$out/compile-$shards.stderr"
 done
 : > "$out/raw.jsonl"
@@ -89,12 +92,13 @@ compiler = os.environ.get("CXX", "g++")
 version = command([compiler, "--version"])
 source_hashes = {
     name: digest(root / name) for name in [
-        "src/db.cpp", "include/tsdb/db.hpp", "bench/mixed_bench.cpp",
+        *[str(p.relative_to(root)) for p in sorted((root / "src").glob("*")) if p.suffix in (".cpp", ".hpp")], "include/tsdb/db.hpp", "bench/mixed_bench.cpp",
         "scripts/shard-count-matrix.sh", "scripts/summarize-shard-count-matrix.py",
     ]
 }
 variant_hashes = {
-    str(count): digest(out / f"provenance/variants/db-{count}.cpp")
+    str(count): {path.name: digest(path) for path in sorted((out / f"provenance/variants/{count}").iterdir())
+                 if path.is_file() and path.suffix in (".cpp", ".hpp")}
     for count in (16, 64, 256)
 }
 environment = {

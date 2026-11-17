@@ -62,14 +62,15 @@ def main():
     compiler_version = command([compiler, "--version"])
     source_hashes = {
         name: digest(root / name) for name in (
-            "src/db.cpp", "include/tsdb/db.hpp", "bench/soak.cpp",
+            *[str(p.relative_to(root)) for p in sorted((root / "src").glob("*")) if p.suffix in (".cpp", ".hpp")], "include/tsdb/db.hpp", "bench/soak.cpp",
             "scripts/guarded-soak.py", "scripts/soak-latency-summary.cpp",
             "scripts/shard-count-100m-soak.sh", "scripts/summarize-100m-shard-soak.py",
             "scripts/finalize-100m-shard-soak.py",
         )
     }
     variant_hashes = {
-        str(count): digest(out / f"provenance/variants/db-{count}.cpp")
+        str(count): {path.name: digest(path) for path in sorted((out / f"provenance/variants/{count}").iterdir())
+                     if path.is_file() and path.suffix in (".cpp", ".hpp")}
         for count in (16, 64, 256)
     }
     configuration = {
@@ -93,7 +94,7 @@ def main():
         "production_db_source_sha256": source_hashes["src/db.cpp"],
         "source_hashes_sha256": source_hashes,
         "variant_source_hashes_sha256": variant_hashes,
-        "variant_64_matches_production": variant_hashes["64"] == source_hashes["src/db.cpp"],
+        "variant_64_matches_production": variant_hashes["64"] == {Path(name).name: value for name, value in source_hashes.items() if name.startswith("src/")},
         "benchmark_binary_sha256": {
             str(count): digest(out / f"provenance/soak_bench-{count}")
             for count in (16, 64, 256)

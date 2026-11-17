@@ -19,6 +19,6 @@ BIN="${TMPDIR:-/tmp}/tsdb-concurrent-aggregate-memory-$$"
 trap 'rm -f "$BIN"' EXIT
 
 "$CXX" -std=c++17 -O2 -pthread -I"$ROOT/include" \
-  "$ROOT/src/db.cpp" "$ROOT/bench/concurrent_aggregate_memory.cpp" \
+  "$ROOT"/src/*.cpp "$ROOT/bench/concurrent_aggregate_memory.cpp" \
   -o "$BIN"
 "$BIN" "$DATABASE" "$OUTPUT_JSON"

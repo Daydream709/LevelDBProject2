@@ -30,7 +30,9 @@ def main():
     base, out = a.base.resolve(), a.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     provenance = out / 'provenance'; provenance.mkdir()
-    inputs = [Path('src/db.cpp'), Path('include/tsdb/db.hpp'), Path('bench/wal_recovery.cpp'), Path(__file__), Path('scripts/guarded-soak.py'), Path('build/wal_recovery')]
+    inputs = [*sorted(Path('src').glob('*.cpp')), *sorted(Path('src').glob('*.hpp')), Path('include/tsdb/db.hpp'), Path('bench/wal_recovery.cpp'), Path(__file__), Path('scripts/guarded-soak.py'), Path('build/wal_recovery')]
+    shutil.copytree(Path("src"), provenance / "repro" / "src")
+    shutil.copytree(Path("include"), provenance / "repro" / "include")
     hashes = {}
     for path in inputs:
         hashes[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()

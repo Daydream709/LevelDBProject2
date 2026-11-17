@@ -117,7 +117,7 @@ def main():
     binary = Path('build/mixed_io_failure_100m').resolve()
     test_source = Path('tests/mixed_io_failure_test.cpp')
     compile_command = ['g++', '-std=c++17', '-g', '-O2', '-Wall', '-Wextra', '-pthread',
-                       '-DTSDB_FAULT_INJECTION', '-Iinclude', 'src/db.cpp', str(test_source),
+                       '-DTSDB_FAULT_INJECTION', '-Iinclude', *map(str, sorted(Path('src').glob('*.cpp'))), str(test_source),
                        '-o', str(binary)]
     (output / 'compile.txt').write_text(' '.join(compile_command) + '\n')
     compiled = subprocess.run(compile_command, text=True, capture_output=True)
@@ -128,9 +128,11 @@ def main():
                                               'phase': 'compile', 'exit_code': compiled.returncode})
         return 1
 
-    copied_sources = [Path('src/db.cpp'), Path('include/tsdb/db.hpp'), test_source,
+    copied_sources = [*sorted(Path('src').glob('*.cpp')), *sorted(Path('src').glob('*.hpp')), Path('include/tsdb/db.hpp'), test_source,
                       Path(__file__), Path('scripts/guarded-soak.py'),
                       Path('scripts/injection-test-env.py')]
+    shutil.copytree(Path("src"), provenance / "repro" / "src")
+    shutil.copytree(Path("include"), provenance / "repro" / "include")
     source_hashes = {}
     for path in copied_sources:
         source_hashes[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()

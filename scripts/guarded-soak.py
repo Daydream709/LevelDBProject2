@@ -244,7 +244,10 @@ def main():
     benchmark_binary = Path(args.benchmark_binary)
     if not benchmark_binary.is_absolute():
         benchmark_binary = Path.cwd() / benchmark_binary
-    sources = [db_source, Path('include/tsdb/db.hpp'), Path('bench/soak.cpp'), Path(__file__),
+    source_dir = db_source.parent
+    shutil.copytree(source_dir, provenance / "repro" / "src")
+    shutil.copytree(Path("include"), provenance / "repro" / "include")
+    sources = [db_source, *[p for p in sorted(source_dir.glob('*.cpp')) if p.resolve() != db_source], *sorted(source_dir.glob('*.hpp')), Path('include/tsdb/db.hpp'), Path('bench/soak.cpp'), Path(__file__),
                benchmark_binary, Path('scripts/soak-latency-summary.cpp')]
     summary_binary = Path(args.latency_summary_binary)
     if summary_binary.is_file():
@@ -260,7 +263,7 @@ def main():
             shutil.copyfile(source_file, provenance / source_file.name)
     atomic_json(provenance / 'sha256.json', hashes)
     (provenance / 'compile.txt').write_text(
-        f'g++ -O3 -DNDEBUG -std=c++17 -Wall -Wextra -pthread {"-DTSDB_FAULT_INJECTION " if args.pause_checkpoint_for_backlog else ""}-Iinclude {db_source} bench/soak.cpp -o {benchmark_binary}\n'
+        f'g++ -O3 -DNDEBUG -std=c++17 -Wall -Wextra -pthread {"-DTSDB_FAULT_INJECTION " if args.pause_checkpoint_for_backlog else ""}-Iinclude {db_source} {" ".join(str(p) for p in sorted(source_dir.glob("*.cpp")) if p.resolve() != db_source)} bench/soak.cpp -o {benchmark_binary}\n'
         'g++ -O3 -DNDEBUG -std=c++17 -Wall -Wextra scripts/soak-latency-summary.cpp -o build/soak-latency-summary\n')
     allowed = sorted(os.sched_getaffinity(0))
     mem = int(next(x.split()[1] for x in Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemTotal:')))

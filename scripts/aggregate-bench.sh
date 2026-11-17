@@ -43,13 +43,15 @@ for entry in source.iterdir():
 PY
 
 mkdir -p build
-${CXX:-g++} -std=c++17 -O2 -pthread -Iinclude src/db.cpp bench/aggregate_bench.cpp -o build/aggregate_bench
-cp src/db.cpp "$out/provenance/db.cpp"
+${CXX:-g++} -std=c++17 -O2 -pthread -Iinclude src/*.cpp bench/aggregate_bench.cpp -o build/aggregate_bench
+mkdir -p "$out/provenance/repro"
+cp -a src include "$out/provenance/repro/"
+cp src/*.cpp src/*.hpp "$out/provenance/"
 cp include/tsdb/db.hpp "$out/provenance/db.hpp"
 cp bench/aggregate_bench.cpp "$out/provenance/aggregate_bench.cpp"
 cp scripts/aggregate-bench.sh "$out/provenance/aggregate-bench.sh"
 cp build/aggregate_bench "$out/provenance/aggregate_bench"
-sha256sum src/db.cpp include/tsdb/db.hpp bench/aggregate_bench.cpp scripts/aggregate-bench.sh build/aggregate_bench > "$out/provenance/sha256.txt"
+sha256sum src/*.cpp src/*.hpp include/tsdb/db.hpp bench/aggregate_bench.cpp scripts/aggregate-bench.sh build/aggregate_bench > "$out/provenance/sha256.txt"
 
 raw="$out/results.jsonl"
 if [[ -e "$raw" ]]; then

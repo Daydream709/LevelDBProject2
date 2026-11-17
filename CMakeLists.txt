@@ -2,7 +2,16 @@ cmake_minimum_required(VERSION 3.16)
 project(project2_tsdb LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-add_library(tsdb src/db.cpp)
+set(TSDB_CORE_SOURCES
+  src/db.cpp
+  src/io.cpp
+  src/query.cpp
+  src/wal.cpp
+  src/checkpoint.cpp
+  src/segment.cpp
+  src/recovery.cpp
+)
+add_library(tsdb ${TSDB_CORE_SOURCES})
 target_include_directories(tsdb PUBLIC include)
 target_compile_options(tsdb PRIVATE -Wall -Wextra)
 target_link_libraries(tsdb PUBLIC pthread)
@@ -13,34 +22,24 @@ foreach(test_name IN ITEMS test model_test checkpoint_test levels_test expiratio
   target_link_libraries(tsdb_${test_name} PRIVATE tsdb)
   add_test(NAME tsdb_${test_name} COMMAND tsdb_${test_name})
 endforeach()
-# Fault hooks exist only in this executable, not the engine library.
-add_executable(tsdb_wal_fault_test src/db.cpp tests/wal_fault_test.cpp)
-target_include_directories(tsdb_wal_fault_test PRIVATE include)
-target_compile_definitions(tsdb_wal_fault_test PRIVATE TSDB_FAULT_INJECTION)
-target_compile_options(tsdb_wal_fault_test PRIVATE -UNDEBUG)
-target_link_libraries(tsdb_wal_fault_test PRIVATE pthread)
-add_test(NAME tsdb_wal_fault_test COMMAND tsdb_wal_fault_test)
-
-add_executable(tsdb_checkpoint_fault_test src/db.cpp tests/checkpoint_fault_test.cpp)
-target_include_directories(tsdb_checkpoint_fault_test PRIVATE include)
-target_compile_definitions(tsdb_checkpoint_fault_test PRIVATE TSDB_FAULT_INJECTION)
-target_compile_options(tsdb_checkpoint_fault_test PRIVATE -UNDEBUG)
-target_link_libraries(tsdb_checkpoint_fault_test PRIVATE pthread)
-add_test(NAME tsdb_checkpoint_fault_test COMMAND tsdb_checkpoint_fault_test)
-foreach(fault_test IN ITEMS checkpoint_online_test checkpoint_concurrent_crash budget_test series_budget_test index_budget_test index_retry_test wal_rotate_test levels_fault_test expiration_fault_test expiration_suffix_fault_test group_test group_fault_test slow_query_test commit_visibility_test shard_parallel_test storage_error_test)
-  add_executable(tsdb_${fault_test} src/db.cpp tests/${fault_test}.cpp)
-  target_include_directories(tsdb_${fault_test} PRIVATE include)
+# Build fault hooks separately so the public library never contains them.
+add_library(tsdb_fault STATIC ${TSDB_CORE_SOURCES})
+target_include_directories(tsdb_fault PUBLIC include)
+target_compile_definitions(tsdb_fault PRIVATE TSDB_FAULT_INJECTION)
+target_compile_options(tsdb_fault PRIVATE -Wall -Wextra)
+target_link_libraries(tsdb_fault PUBLIC pthread)
+foreach(fault_test IN ITEMS wal_fault_test checkpoint_fault_test checkpoint_online_test checkpoint_concurrent_crash budget_test series_budget_test index_budget_test index_retry_test wal_rotate_test levels_fault_test expiration_fault_test expiration_suffix_fault_test group_test group_fault_test slow_query_test commit_visibility_test shard_parallel_test storage_error_test)
+  add_executable(tsdb_${fault_test} tests/${fault_test}.cpp)
   target_compile_definitions(tsdb_${fault_test} PRIVATE TSDB_FAULT_INJECTION)
   target_compile_options(tsdb_${fault_test} PRIVATE -UNDEBUG)
-  target_link_libraries(tsdb_${fault_test} PRIVATE pthread)
+  target_link_libraries(tsdb_${fault_test} PRIVATE tsdb_fault)
   add_test(NAME tsdb_${fault_test} COMMAND tsdb_${fault_test})
 endforeach()
 
-add_executable(tsdb_mixed_io_failure_test src/db.cpp tests/mixed_io_failure_test.cpp)
-target_include_directories(tsdb_mixed_io_failure_test PRIVATE include)
+add_executable(tsdb_mixed_io_failure_test tests/mixed_io_failure_test.cpp)
 target_compile_definitions(tsdb_mixed_io_failure_test PRIVATE TSDB_FAULT_INJECTION)
 target_compile_options(tsdb_mixed_io_failure_test PRIVATE -UNDEBUG)
-target_link_libraries(tsdb_mixed_io_failure_test PRIVATE pthread)
+target_link_libraries(tsdb_mixed_io_failure_test PRIVATE tsdb_fault)
 add_test(NAME tsdb_mixed_io_failure_test
   COMMAND tsdb_mixed_io_failure_test "${CMAKE_CURRENT_BINARY_DIR}/mixed-io-failure-ctest")
 set_tests_properties(tsdb_mixed_io_failure_test PROPERTIES TIMEOUT 120)
@@ -83,7 +82,7 @@ target_link_libraries(tsdb_concurrent_aggregate_memory_bench PRIVATE tsdb)
 add_executable(tsdb_make_soak_fixture bench/make_soak_fixture.cpp)
 target_link_libraries(tsdb_make_soak_fixture PRIVATE tsdb)
 
-add_executable(tsdb_maintenance_backlog_bench src/db.cpp bench/maintenance_backlog.cpp)
+add_executable(tsdb_maintenance_backlog_bench bench/maintenance_backlog.cpp)
 target_include_directories(tsdb_maintenance_backlog_bench PRIVATE include)
 target_compile_definitions(tsdb_maintenance_backlog_bench PRIVATE TSDB_FAULT_INJECTION)
-target_link_libraries(tsdb_maintenance_backlog_bench PRIVATE pthread)
+target_link_libraries(tsdb_maintenance_backlog_bench PRIVATE tsdb_fault)

@@ -1,0 +1,149 @@
+#include "io.hpp"
+#include "memory.hpp"
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace tsdb::internal {
+void sysfail(const char* s) { fail(std::string(s) + ": " + std::strerror(errno)); }
+#ifdef TSDB_FAULT_INJECTION
+struct TestWriteState { std::string enospc_after;uint64_t bytes=0;bool enospc_active=false; };
+thread_local TestWriteState test_write_state;
+std::atomic<uint64_t> test_fdatasync_calls{0};
+std::atomic<bool> test_checkpoint_pause_used{false};
+uint64_t test_write_number(const char* name,const char* value){char* end=nullptr;errno=0;unsigned long long parsed=std::strtoull(value,&end,10);if(errno||end==value||*end)fail(std::string("invalid ")+name);return uint64_t(parsed);}
+size_t test_write_size(size_t requested){
+ const char* short_limit=std::getenv("TSDB_TEST_SHORT_WRITE_MAX");
+ if(short_limit){uint64_t limit=test_write_number("short-write limit",short_limit);if(!limit)fail("short-write limit must be positive");requested=std::min<uint64_t>(requested,limit);}
+ const char* enospc=std::getenv("TSDB_TEST_ENOSPC_AFTER");
+ if(!enospc){test_write_state.enospc_after.clear();test_write_state.bytes=0;test_write_state.enospc_active=false;return requested;}
+ if(test_write_state.enospc_after!=enospc){test_write_state.enospc_after=enospc;test_write_state.bytes=0;}
+ test_write_state.enospc_active=true;uint64_t limit=test_write_number("ENOSPC byte limit",enospc);
+ if(test_write_state.bytes>=limit){errno=ENOSPC;return 0;}
+ return size_t(std::min<uint64_t>(requested,limit-test_write_state.bytes));
+}
+void test_write_account(ssize_t written){if(written>0&&test_write_state.enospc_active)test_write_state.bytes+=uint64_t(written);}
+ssize_t write_once(int fd,const void* p,size_t n){size_t allowed=test_write_size(n);if(!allowed){errno=ENOSPC;return -1;}ssize_t written=::write(fd,p,allowed);test_write_account(written);return written;}
+ssize_t pwrite_once(int fd,const void* p,size_t n,off_t offset){size_t allowed=test_write_size(n);if(!allowed){errno=ENOSPC;return -1;}ssize_t written=::pwrite(fd,p,allowed,offset);test_write_account(written);return written;}
+#else
+ssize_t write_once(int fd,const void* p,size_t n){return ::write(fd,p,n);}
+ssize_t pwrite_once(int fd,const void* p,size_t n,off_t offset){return ::pwrite(fd,p,n,offset);}
+#endif
+void write_all(int fd,const uint8_t* p,size_t n) { while(n) { ssize_t k=write_once(fd,p,n); if(k<0 && errno==EINTR) continue; if(k<=0) sysfail("WAL write"); p+=k;n-=size_t(k); } }
+void pwrite_all(int fd,const uint8_t* p,size_t n,off_t offset){while(n){ssize_t k=pwrite_once(fd,p,n,offset);if(k<0&&errno==EINTR)continue;if(k<=0)sysfail("segment header write");p+=k;n-=size_t(k);offset+=k;}}
+int fdatasync_once(int fd){
+#ifdef TSDB_FAULT_INJECTION
+ if(const char* delay=std::getenv("TSDB_TEST_FDATASYNC_DELAY_US")){
+  uint64_t microseconds=test_write_number("fdatasync delay",delay);
+  if(microseconds>60000000)fail("fdatasync test delay exceeds 60 seconds");
+  std::this_thread::sleep_for(std::chrono::microseconds(microseconds));
+ }
+ if(const char* fail_after=std::getenv("TSDB_TEST_FDATASYNC_ERROR_AFTER")){
+  uint64_t limit=test_write_number("fdatasync error call",fail_after);
+  if(!limit)fail("fdatasync error call must be positive");
+  if(test_fdatasync_calls.fetch_add(1,std::memory_order_relaxed)+1>=limit){errno=EIO;return -1;}
+ }
+ if(std::getenv("TSDB_TEST_FDATASYNC_ERROR")){errno=EIO;return -1;}
+#endif
+ return ::fdatasync(fd);
+}
+size_t read_at(int fd, uint8_t* p, size_t n, off_t pos) { size_t done=0; while(done<n) { ssize_t k=pread(fd,p+done,n-done,pos+done); if(k<0 && errno==EINTR) continue; if(k<0) sysfail("WAL read"); if(k==0) break; done+=size_t(k); } return done; }
+// Fault points are compiled only into the dedicated test binary.
+void fault(const char* point) {
+#ifdef TSDB_FAULT_INJECTION
+ const char* selected=std::getenv("TSDB_TEST_FAULT");
+ if (selected && std::strcmp(selected,point)==0) {
+   if (std::getenv("TSDB_TEST_IO_ERROR")) fail(std::string("injected I/O error: ")+point);
+   ::kill(::getpid(), SIGKILL);
+   _exit(127);
+ }
+#else
+ (void)point;
+#endif
+}
+void multi_group_fault(const char* point,size_t count) {
+#ifdef TSDB_FAULT_INJECTION
+ const char* selected=std::getenv("TSDB_TEST_MULTI_FAULT");
+ if(count>1&&selected&&std::strcmp(selected,point)==0){::kill(::getpid(),SIGKILL);_exit(127);}
+#else
+ (void)point;(void)count;
+#endif
+}
+void pause_checkpoint_for_test() {
+#ifdef TSDB_FAULT_INJECTION
+ const char* once=std::getenv("TSDB_TEST_CHECKPOINT_PAUSE_ONCE");
+ if(once&&std::strcmp(once,"1")==0&&test_checkpoint_pause_used.exchange(true,std::memory_order_relaxed))return;
+ const char* notify=std::getenv("TSDB_TEST_CHECKPOINT_NOTIFY_FD");
+ const char* resume=std::getenv("TSDB_TEST_CHECKPOINT_RESUME_FD");
+ if(notify&&resume){char byte='x';ssize_t n;do{n=::write(std::atoi(notify),&byte,1);}while(n<0&&errno==EINTR);if(n!=1)fail("test pause notify failed");do{n=::read(std::atoi(resume),&byte,1);}while(n<0&&errno==EINTR);if(n!=1)fail("test pause resume failed");}
+#endif
+}
+void pause_query_for_test(const char* stage) {
+#ifdef TSDB_FAULT_INJECTION
+ const char* selected=std::getenv("TSDB_TEST_QUERY_STAGE");const char* notify=std::getenv("TSDB_TEST_QUERY_NOTIFY_FD");const char* resume=std::getenv("TSDB_TEST_QUERY_RESUME_FD");
+ if(selected&&notify&&resume&&std::strcmp(stage,selected)==0){char c='x';ssize_t n;do{n=::write(std::atoi(notify),&c,1);}while(n<0&&errno==EINTR);if(n!=1)fail("test query notify failed");do{n=::read(std::atoi(resume),&c,1);}while(n<0&&errno==EINTR);if(n!=1)fail("test query resume failed");}
+#else
+ (void)stage;
+#endif
+}
+void pause_index_failure_for_test() {
+#ifdef TSDB_FAULT_INJECTION
+ const char* notify=std::getenv("TSDB_TEST_INDEX_NOTIFY_FD");const char* resume=std::getenv("TSDB_TEST_INDEX_RESUME_FD");
+ if(notify&&resume){char c='x';ssize_t n;do{n=::write(std::atoi(notify),&c,1);}while(n<0&&errno==EINTR);if(n!=1)fail("test index notify failed");do{n=::read(std::atoi(resume),&c,1);}while(n<0&&errno==EINTR);if(n!=1)fail("test index resume failed");}
+#endif
+}
+void pause_wal_sync_for_test() {
+#ifdef TSDB_FAULT_INJECTION
+ const char* notify=std::getenv("TSDB_TEST_WAL_SYNC_NOTIFY_FD");const char* resume=std::getenv("TSDB_TEST_WAL_SYNC_RESUME_FD");
+ if(notify&&resume){char c='x';ssize_t n;do{n=::write(std::atoi(notify),&c,1);}while(n<0&&errno==EINTR);if(n!=1)fail("WAL sync pause notify failed");do{n=::read(std::atoi(resume),&c,1);}while(n<0&&errno==EINTR);if(n!=1)fail("WAL sync pause resume failed");}
+#endif
+}
+void pause_shard_publish_for_test() {
+#ifdef TSDB_FAULT_INJECTION
+ const char* notify=std::getenv("TSDB_TEST_SHARD_PUBLISH_NOTIFY_FD");const char* resume=std::getenv("TSDB_TEST_SHARD_PUBLISH_RESUME_FD");
+ if(notify&&resume){char c='x';ssize_t n;do{n=::write(std::atoi(notify),&c,1);}while(n<0&&errno==EINTR);if(n!=1)fail("shard publication pause notify failed");do{n=::read(std::atoi(resume),&c,1);}while(n<0&&errno==EINTR);if(n!=1)fail("shard publication pause resume failed");}
+#endif
+}
+void sync_directory(const std::filesystem::path& path) {
+ int fd=::open(path.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+ if(fd<0) sysfail("open directory");
+ if(fsync(fd)<0) { int e=errno;::close(fd);errno=e;sysfail("sync directory"); }
+ ::close(fd);
+}
+void ensure_directory(const std::filesystem::path& directory) {
+ auto path=std::filesystem::absolute(directory).lexically_normal();
+ std::vector<std::filesystem::path> missing;
+ for(auto p=path;!std::filesystem::exists(p);p=p.parent_path()) missing.push_back(p);
+ for(auto i=missing.rbegin();i!=missing.rend();++i) {
+   std::filesystem::create_directory(*i);
+   sync_directory(i->parent_path());
+ }
+}
+constexpr char root_signature[] = "TSDBROOT1";
+bool root_exists(const std::string& dir) {
+ auto root=dir+"/IDENTITY";
+ int fd=::open(root.c_str(),O_RDONLY|O_CLOEXEC);
+ if(fd<0) {if(errno==ENOENT)return false;sysfail("open identity");}
+ char bytes[sizeof(root_signature)];size_t n=read_at(fd,reinterpret_cast<uint8_t*>(bytes),sizeof bytes,0);::close(fd);
+ if(n!=sizeof(root_signature)-1||std::memcmp(bytes,root_signature,n)!=0) fail("invalid database identity");
+ return true;
+}
+void install_root(const std::string& dir) {
+ auto temp=dir+"/IDENTITY.tmp", root=dir+"/IDENTITY";
+ int fd=::open(temp.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0644);
+ if(fd<0) sysfail("create identity");
+ try {write_all(fd,reinterpret_cast<const uint8_t*>(root_signature),sizeof(root_signature)-1);if(fsync(fd)<0)sysfail("sync identity");}
+ catch(...) {::close(fd);throw;}
+ if(::close(fd)<0) sysfail("close identity");
+ if(::rename(temp.c_str(),root.c_str())<0) sysfail("install identity");
+ sync_directory(dir);
+}
+} // namespace tsdb::internal

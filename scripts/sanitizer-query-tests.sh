@@ -10,7 +10,7 @@ for test_name in test model_test flat_index_test query_mode_test slow_query_test
     if [[ "$test_name" == slow_query_test ]]; then
         EXTRA_FLAGS=(-DTSDB_FAULT_INJECTION)
     fi
-    "$CXX" "${SAN_FLAGS[@]}" "${EXTRA_FLAGS[@]}" src/db.cpp "tests/${test_name}.cpp" -o "build/${test_name}_asan_ubsan"
+    "$CXX" "${SAN_FLAGS[@]}" "${EXTRA_FLAGS[@]}" src/*.cpp "tests/${test_name}.cpp" -o "build/${test_name}_asan_ubsan"
     ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
         "build/${test_name}_asan_ubsan"
 done

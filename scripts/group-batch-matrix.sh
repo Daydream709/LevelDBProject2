@@ -12,14 +12,14 @@ mkdir -p "$out/provenance/src" "$out/provenance/include/tsdb" \
 out=$(cd "$out" && pwd)
 binary="$out/provenance/group_bench"
 
-cp src/db.cpp "$out/provenance/src/db.cpp"
+cp src/*.cpp src/*.hpp "$out/provenance/src/"
 cp include/tsdb/db.hpp "$out/provenance/include/tsdb/db.hpp"
 cp bench/group_bench.cpp "$out/provenance/bench/group_bench.cpp"
 cp scripts/group-batch-matrix.sh "$out/provenance/scripts/group-batch-matrix.sh"
 
-compile_command="${CXX:-g++} -std=c++17 -O2 -pthread -Iinclude src/db.cpp bench/group_bench.cpp -o $binary"
+compile_command="${CXX:-g++} -std=c++17 -O2 -pthread -Iinclude src/*.cpp bench/group_bench.cpp -o $binary"
 printf '%s\n' "$compile_command" > "$out/compile.txt"
-${CXX:-g++} -std=c++17 -O2 -pthread -Iinclude src/db.cpp bench/group_bench.cpp \
+${CXX:-g++} -std=c++17 -O2 -pthread -Iinclude src/*.cpp bench/group_bench.cpp \
   -o "$binary" > "$out/compile.stdout" 2> "$out/compile.stderr"
 : > "$out/raw.jsonl"
 
@@ -82,7 +82,7 @@ environment = {
     "compile_flags": "-std=c++17 -O2 -pthread -Iinclude",
     "source_hashes_sha256": {
         name: digest(root / name) for name in [
-            "src/db.cpp", "include/tsdb/db.hpp", "bench/group_bench.cpp",
+            *[str(p.relative_to(root)) for p in sorted((root / "src").glob("*")) if p.suffix in (".cpp", ".hpp")], "include/tsdb/db.hpp", "bench/group_bench.cpp",
             "scripts/group-batch-matrix.sh",
         ]
     },
@@ -113,7 +113,7 @@ environment = {
 
 files = [
     "compile.txt", "compile.stdout", "compile.stderr", "environment.json", "raw.jsonl",
-    "provenance/group_bench", "provenance/src/db.cpp",
+    "provenance/group_bench", *[p.relative_to(out).as_posix() for p in sorted((out / "provenance/src").iterdir()) if p.is_file()],
     "provenance/include/tsdb/db.hpp", "provenance/bench/group_bench.cpp",
     "provenance/scripts/group-batch-matrix.sh",
 ]
