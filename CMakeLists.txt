@@ -82,6 +82,15 @@ target_link_libraries(tsdb_concurrent_aggregate_memory_bench PRIVATE tsdb)
 add_executable(tsdb_make_soak_fixture bench/make_soak_fixture.cpp)
 target_link_libraries(tsdb_make_soak_fixture PRIVATE tsdb)
 
+add_executable(tsdb_tsbs_adapter bench/tsbs_adapter.cpp)
+target_link_libraries(tsdb_tsbs_adapter PRIVATE tsdb)
+
+add_executable(tsdb_tsbs_recovery bench/tsbs_recovery.cpp)
+target_link_libraries(tsdb_tsbs_recovery PRIVATE tsdb)
+
+add_executable(tsdb_native_suite_bench bench/native_suite.cpp)
+target_link_libraries(tsdb_native_suite_bench PRIVATE tsdb)
+
 add_executable(tsdb_maintenance_backlog_bench bench/maintenance_backlog.cpp)
 target_include_directories(tsdb_maintenance_backlog_bench PRIVATE include)
 target_compile_definitions(tsdb_maintenance_backlog_bench PRIVATE TSDB_FAULT_INJECTION)

@@ -1,0 +1,520 @@
+diff --git a/cmd/tsbs_load_questdb/creator.go b/cmd/tsbs_load_questdb/creator.go
+index fc0df76..4867f38 100644
+--- a/cmd/tsbs_load_questdb/creator.go
++++ b/cmd/tsbs_load_questdb/creator.go
+@@ -13,6 +13,7 @@ import (
+ 
+ type dbCreator struct {
+ 	questdbRESTEndPoint string
++	allowExisting       bool
+ }
+ 
+ func (d *dbCreator) Init() {
+@@ -25,8 +26,11 @@ func (d *dbCreator) DBExists(dbName string) bool {
+ 		panic(fmt.Errorf("fatal error, failed to query questdb: %s", err))
+ 	}
+ 	for i, v := range r.Dataset {
+-		if i >= 0 && v[0] == "cpu" {
+-			panic(fmt.Errorf("fatal error, cpu table already exists"))
++		if i >= 0 && len(v) > 0 && v[0] == "cpu" {
++			if d.allowExisting {
++				return true
++			}
++			panic(fmt.Errorf("fatal error, cpu table already exists; use --do-create-db=false to append"))
+ 		}
+ 	}
+ 	// Create minimal table with o3 params
+diff --git a/cmd/tsbs_load_questdb/main.go b/cmd/tsbs_load_questdb/main.go
+index 8527009..2d29727 100644
+--- a/cmd/tsbs_load_questdb/main.go
++++ b/cmd/tsbs_load_questdb/main.go
+@@ -9,6 +9,7 @@ import (
+ 	"bytes"
+ 	"fmt"
+ 	"log"
++	"strconv"
+ 	"sync"
+ 	"time"
+ 
+@@ -16,6 +17,7 @@ import (
+ 	"github.com/spf13/pflag"
+ 	"github.com/timescale/tsbs/internal/utils"
+ 	"github.com/timescale/tsbs/load"
++	"github.com/timescale/tsbs/pkg/data"
+ 	"github.com/timescale/tsbs/pkg/targets"
+ 	"github.com/timescale/tsbs/pkg/targets/constants"
+ 	"github.com/timescale/tsbs/pkg/targets/initializers"
+@@ -26,6 +28,7 @@ var (
+ 	questdbRESTEndPoint string
+ 	questdbILPBindTo    string
+ 	doAbortOnExist      bool
++	doCreateDB          bool
+ )
+ 
+ // Global vars
+@@ -48,12 +51,15 @@ func init() {
+ 	pflag.CommandLine.Uint("batch-size", 10000, "Number of items to batch together in a single insert")
+ 	pflag.CommandLine.Uint("workers", 1, "Number of parallel clients inserting")
+ 	pflag.CommandLine.Uint64("limit", 0, "Number of items to insert (0 = all of them).")
++	pflag.CommandLine.Duration("duration", 0, "Stop reading input after this duration and flush in-flight batches.")
+ 	pflag.CommandLine.Bool("do-load", true, "Whether to write data. Set this flag to false to check input read speed.")
++	pflag.CommandLine.BoolVar(&doCreateDB, "do-create-db", true, "Whether to create the target table. Set false to append to an existing QuestDB table.")
+ 	pflag.CommandLine.Duration("reporting-period", 10*time.Second, "Period to report write stats")
+ 	pflag.CommandLine.String("file", "", "File name to read data from")
+ 	pflag.CommandLine.Int64("seed", 0, "PRNG seed (default: 0, which uses the current timestamp)")
+ 	pflag.CommandLine.String("insert-intervals", "", "Time to wait between each insert, default '' => all workers insert ASAP. '1,2' = worker 1 waits 1s between inserts, worker 2 and others wait 2s")
+ 	pflag.CommandLine.Bool("hash-workers", false, "Whether to consistently hash insert data to the same workers (i.e., the data for a particular host always goes to the same worker)")
++	pflag.CommandLine.String("batch-latencies-file", "", "Write one row per completed write batch to this CSV file")
+ 	target.TargetSpecificFlags("", pflag.CommandLine)
+ 	pflag.Parse()
+ 
+@@ -69,7 +75,6 @@ func init() {
+ 
+ 	questdbRESTEndPoint = viper.GetString("url")
+ 	questdbILPBindTo = viper.GetString("ilp-bind-to")
+-	config.HashWorkers = false
+ 	loader = load.GetBenchmarkRunner(config)
+ }
+ 
+@@ -83,16 +88,55 @@ func (b *benchmark) GetBatchFactory() targets.BatchFactory {
+ 	return &factory{}
+ }
+ 
+-func (b *benchmark) GetPointIndexer(_ uint) targets.PointIndexer {
++func (b *benchmark) GetPointIndexer(partitions uint) targets.PointIndexer {
++	if config.HashWorkers && partitions > 1 {
++		return &hostnameIndexer{partitions: partitions}
++	}
+ 	return &targets.ConstantIndexer{}
+ }
+ 
++// hostnameIndexer keeps every host's monotonically increasing rows on one
++// QuestDB ILP connection. Concurrent connections may otherwise deliver batches
++// for the same designated timestamp column out of order.
++type hostnameIndexer struct {
++	partitions uint
++}
++
++func (i *hostnameIndexer) GetIndex(item data.LoadedPoint) uint {
++	line, ok := item.Data.([]byte)
++	if !ok {
++		fatal("unexpected QuestDB input item type %T", item.Data)
++		return 0
++	}
++	const marker = "hostname=host_"
++	start := bytes.Index(line, []byte(marker))
++	if start < 0 {
++		fatal("QuestDB input line is missing hostname tag")
++		return 0
++	}
++	start += len(marker)
++	end := start
++	for end < len(line) && line[end] >= '0' && line[end] <= '9' {
++		end++
++	}
++	if end == start {
++		fatal("QuestDB input line has invalid hostname tag")
++		return 0
++	}
++	host, err := strconv.ParseUint(string(line[start:end]), 10, 64)
++	if err != nil {
++		fatal("QuestDB input line has invalid hostname tag: %v", err)
++		return 0
++	}
++	return uint(host % uint64(i.partitions))
++}
++
+ func (b *benchmark) GetProcessor() targets.Processor {
+ 	return &processor{}
+ }
+ 
+ func (b *benchmark) GetDBCreator() targets.DBCreator {
+-	return &dbCreator{}
++	return &dbCreator{allowExisting: !doCreateDB}
+ }
+ 
+ func main() {
+diff --git a/go.sum b/go.sum
+index 6b3ac40..9e09456 100644
+--- a/go.sum
++++ b/go.sum
+@@ -902,6 +902,7 @@ github.com/timescale/promscale v0.0.0-20201006153045-6a66a36f5c84/go.mod h1:rkhy
+ github.com/tinylib/msgp v1.0.2/go.mod h1:+d+yLhGm8mzTaHzB+wgMYrodPfmZrzkirds8fDWklFE=
+ github.com/tklauser/go-sysconf v0.3.5 h1:uu3Xl4nkLzQfXNsWn15rPc/HQCJKObbt1dKJeWp3vU4=
+ github.com/tklauser/go-sysconf v0.3.5/go.mod h1:MkWzOF4RMCshBAMXuhXJs64Rte09mITnppBXY/rYEFI=
++github.com/tklauser/numcpus v0.2.2 h1:oyhllyrScuYI6g+h/zUvNXNp1wy7x8qQy3t/piefldA=
+ github.com/tklauser/numcpus v0.2.2/go.mod h1:x3qojaO3uyYt0i56EW/VUYs7uBvdl2fkfZFu0T9wgjM=
+ github.com/tmc/grpc-websocket-proxy v0.0.0-20170815181823-89b8d40f7ca8/go.mod h1:ncp9v5uamzpCO7NfCPTXjqaC+bZgJeR0sMTm6dMHP7U=
+ github.com/tmc/grpc-websocket-proxy v0.0.0-20190109142713-0ad062ec5ee5/go.mod h1:ncp9v5uamzpCO7NfCPTXjqaC+bZgJeR0sMTm6dMHP7U=
+diff --git a/load/loader.go b/load/loader.go
+index 154ad0c..b14d861 100644
+--- a/load/loader.go
++++ b/load/loader.go
+@@ -1,12 +1,15 @@
+ package load
+ 
+ import (
++	"encoding/csv"
+ 	"encoding/json"
+ 	"fmt"
+ 	"github.com/timescale/tsbs/pkg/targets"
+ 	"io/ioutil"
+ 	"log"
+ 	"math/rand"
++	"os"
++	"strconv"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+@@ -31,19 +34,21 @@ var (
+ 
+ // BenchmarkRunnerConfig contains all the configuration information required for running BenchmarkRunner.
+ type BenchmarkRunnerConfig struct {
+-	DBName          string        `yaml:"db-name" mapstructure:"db-name" json:"db-name"`
+-	BatchSize       uint          `yaml:"batch-size" mapstructure:"batch-size" json:"batch-size"`
+-	Workers         uint          `yaml:"workers" mapstructure:"workers" json:"workers"`
+-	Limit           uint64        `yaml:"limit" mapstructure:"limit" json:"limit"`
+-	DoLoad          bool          `yaml:"do-load" mapstructure:"do-load" json:"do-load"`
+-	DoCreateDB      bool          `yaml:"do-create-db" mapstructure:"do-create-db" json:"do-create-db"`
+-	DoAbortOnExist  bool          `yaml:"do-abort-on-exist" mapstructure:"do-abort-on-exist" json:"do-abort-on-exist"`
+-	ReportingPeriod time.Duration `yaml:"reporting-period" mapstructure:"reporting-period" json:"reporting-period"`
+-	HashWorkers     bool          `yaml:"hash-workers" mapstructure:"hash-workers" json:"hash-workers"`
+-	NoFlowControl   bool          `yaml:"no-flow-control" mapstructure:"no-flow-control" json:"no-flow-control"`
+-	ChannelCapacity uint          `yaml:"channel-capacity" mapstructure:"channel-capacity" json:"channel-capacity"`
+-	InsertIntervals string        `yaml:"insert-intervals" mapstructure:"insert-intervals" json:"insert-intervals"`
+-	ResultsFile     string        `yaml:"results-file" mapstructure:"results-file" json:"results-file"`
++	DBName             string        `yaml:"db-name" mapstructure:"db-name" json:"db-name"`
++	BatchSize          uint          `yaml:"batch-size" mapstructure:"batch-size" json:"batch-size"`
++	Workers            uint          `yaml:"workers" mapstructure:"workers" json:"workers"`
++	Limit              uint64        `yaml:"limit" mapstructure:"limit" json:"limit"`
++	Duration           time.Duration `yaml:"duration" mapstructure:"duration" json:"duration"`
++	DoLoad             bool          `yaml:"do-load" mapstructure:"do-load" json:"do-load"`
++	DoCreateDB         bool          `yaml:"do-create-db" mapstructure:"do-create-db" json:"do-create-db"`
++	DoAbortOnExist     bool          `yaml:"do-abort-on-exist" mapstructure:"do-abort-on-exist" json:"do-abort-on-exist"`
++	ReportingPeriod    time.Duration `yaml:"reporting-period" mapstructure:"reporting-period" json:"reporting-period"`
++	HashWorkers        bool          `yaml:"hash-workers" mapstructure:"hash-workers" json:"hash-workers"`
++	NoFlowControl      bool          `yaml:"no-flow-control" mapstructure:"no-flow-control" json:"no-flow-control"`
++	ChannelCapacity    uint          `yaml:"channel-capacity" mapstructure:"channel-capacity" json:"channel-capacity"`
++	InsertIntervals    string        `yaml:"insert-intervals" mapstructure:"insert-intervals" json:"insert-intervals"`
++	ResultsFile        string        `yaml:"results-file" mapstructure:"results-file" json:"results-file"`
++	BatchLatenciesFile string        `yaml:"batch-latencies-file" mapstructure:"batch-latencies-file" json:"batch-latencies-file"`
+ 	// deprecated, should not be used in other places other than tsbs_load_xx commands
+ 	FileName string `yaml:"file" mapstructure:"file" json:"file"`
+ 	Seed     int64  `yaml:"seed" mapstructure:"seed" json:"seed"`
+@@ -55,6 +60,7 @@ func (c BenchmarkRunnerConfig) AddToFlagSet(fs *pflag.FlagSet) {
+ 	fs.Uint("batch-size", defaultBatchSize, "Number of items to batch together in a single insert")
+ 	fs.Uint("workers", 1, "Number of parallel clients inserting")
+ 	fs.Uint64("limit", 0, "Number of items to insert (0 = all of them).")
++	fs.Duration("duration", 0, "Stop reading input after this duration and flush in-flight batches.")
+ 	fs.Bool("do-load", true, "Whether to write data. Set this flag to false to check input read speed.")
+ 	fs.Bool("do-create-db", true, "Whether to create the database. Disable on all but one client if running on a multi client setup.")
+ 	fs.Bool("do-abort-on-exist", false, "Whether to abort if a database with the given name already exists.")
+@@ -64,6 +70,7 @@ func (c BenchmarkRunnerConfig) AddToFlagSet(fs *pflag.FlagSet) {
+ 	fs.String("insert-intervals", "", "Time to wait between each insert, default '' => all workers insert ASAP. '1,2' = worker 1 waits 1s between inserts, worker 2 and others wait 2s")
+ 	fs.Bool("hash-workers", false, "Whether to consistently hash insert data to the same workers (i.e., the data for a particular host always goes to the same worker)")
+ 	fs.String("results-file", "", "Write the test results summary json to this file")
++	fs.String("batch-latencies-file", "", "Write one row per completed write batch to this CSV file")
+ }
+ 
+ type BenchmarkRunner interface {
+@@ -79,6 +86,15 @@ type CommonBenchmarkRunner struct {
+ 	rowCnt         uint64
+ 	initialRand    *rand.Rand
+ 	sleepRegulator insertstrategy.SleepRegulator
++	batchLatencies [][]batchLatency
++}
++
++type batchLatency struct {
++	worker    uint
++	sequence  uint64
++	metrics   uint64
++	rows      uint64
++	latencyNS int64
+ }
+ 
+ // GetBenchmarkRunnerWithBatchSize returns the singleton CommonBenchmarkRunner for use in a benchmark program
+@@ -149,6 +165,39 @@ func (l *CommonBenchmarkRunner) postRun(wg *sync.WaitGroup, start *time.Time) {
+ 		rowRate := float64(l.rowCnt) / took.Seconds()
+ 		l.saveTestResult(took, *start, end, metricRate, rowRate)
+ 	}
++	if l.BatchLatenciesFile != "" && l.DoLoad {
++		l.saveBatchLatencies()
++	}
++}
++
++func (l *CommonBenchmarkRunner) saveBatchLatencies() {
++	file, err := os.Create(l.BatchLatenciesFile)
++	if err != nil {
++		log.Fatal(err)
++	}
++	defer file.Close()
++	writer := csv.NewWriter(file)
++	if err := writer.Write([]string{"worker", "sequence", "metrics", "rows", "latency_ns"}); err != nil {
++		log.Fatal(err)
++	}
++	for _, workerSamples := range l.batchLatencies {
++		for _, sample := range workerSamples {
++			row := []string{
++				strconv.FormatUint(uint64(sample.worker), 10),
++				strconv.FormatUint(sample.sequence, 10),
++				strconv.FormatUint(sample.metrics, 10),
++				strconv.FormatUint(sample.rows, 10),
++				strconv.FormatInt(sample.latencyNS, 10),
++			}
++			if err := writer.Write(row); err != nil {
++				log.Fatal(err)
++			}
++		}
++	}
++	writer.Flush()
++	if err := writer.Error(); err != nil {
++		log.Fatal(err)
++	}
+ }
+ 
+ func (l *CommonBenchmarkRunner) saveTestResult(took time.Duration, start time.Time, end time.Time, metricRate, rowRate float64) {
+@@ -182,6 +231,9 @@ func (l *CommonBenchmarkRunner) saveTestResult(took time.Duration, start time.Ti
+ // RunBenchmark takes in a Benchmark b and uses it to run the load benchmark
+ func (l *CommonBenchmarkRunner) RunBenchmark(b targets.Benchmark) {
+ 	wg, start := l.preRun(b)
++	if l.BatchLatenciesFile != "" && l.DoLoad {
++		l.batchLatencies = make([][]batchLatency, l.Workers)
++	}
+ 	var numChannels, capacity uint
+ 	if l.HashWorkers {
+ 		numChannels = l.Workers
+@@ -199,7 +251,14 @@ func (l *CommonBenchmarkRunner) RunBenchmark(b targets.Benchmark) {
+ 	}
+ 
+ 	// Start scan process - actual data read process
+-	scanWithFlowControl(channels, l.BatchSize, l.Limit, b.GetDataSource(), b.GetBatchFactory(), b.GetPointIndexer(uint(len(channels))))
++	var stop <-chan time.Time
++	var timer *time.Timer
++	if l.Duration > 0 {
++		timer = time.NewTimer(l.Duration)
++		stop = timer.C
++		defer timer.Stop()
++	}
++	scanWithFlowControlUntil(channels, l.BatchSize, l.Limit, b.GetDataSource(), b.GetBatchFactory(), b.GetPointIndexer(uint(len(channels))), stop)
+ 	// After scan process completed (no more data to come) - begin shutdown process
+ 
+ 	// Close all communication channels to/from workers
+@@ -292,12 +351,22 @@ func (l *CommonBenchmarkRunner) work(b targets.Benchmark, wg *sync.WaitGroup, c
+ 	// Prepare processor
+ 	proc := b.GetProcessor()
+ 	proc.Init(int(workerNum), l.DoLoad, l.HashWorkers)
++	var batchSequence uint64
++	var latencies []batchLatency
+ 
+ 	// Process batches coming from duplexChannel.toWorker queue
+ 	// and send ACKs into duplexChannel.toScanner queue
+ 	for batch := range c.toWorker {
+ 		startedWorkAt := time.Now()
+ 		metricCnt, rowCnt := proc.ProcessBatch(batch, l.DoLoad)
++		if l.BatchLatenciesFile != "" && l.DoLoad {
++			latencyNS := time.Since(startedWorkAt).Nanoseconds()
++			latencies = append(latencies, batchLatency{
++				worker: workerNum, sequence: batchSequence, metrics: metricCnt,
++				rows: rowCnt, latencyNS: latencyNS,
++			})
++		}
++		batchSequence++
+ 		atomic.AddUint64(&l.metricCnt, metricCnt)
+ 		atomic.AddUint64(&l.rowCnt, rowCnt)
+ 		c.sendToScanner()
+@@ -310,6 +379,9 @@ func (l *CommonBenchmarkRunner) work(b targets.Benchmark, wg *sync.WaitGroup, c
+ 		c.Close(l.DoLoad)
+ 	}
+ 
++	if l.BatchLatenciesFile != "" && l.DoLoad {
++		l.batchLatencies[workerNum] = latencies
++	}
+ 	wg.Done()
+ }
+ 
+diff --git a/load/scan_with_flow_control.go b/load/scan_with_flow_control.go
+index 7684506..dfa8015 100644
+--- a/load/scan_with_flow_control.go
++++ b/load/scan_with_flow_control.go
+@@ -2,6 +2,7 @@ package load
+ 
+ import (
+ 	"reflect"
++	"time"
+ 
+ 	"github.com/timescale/tsbs/pkg/targets"
+ )
+@@ -45,6 +46,17 @@ func sendOrQueueBatch(ch *duplexChannel, count *int, batch targets.Batch, unsent
+ func scanWithFlowControl(
+ 	channels []*duplexChannel, batchSize uint, limit uint64,
+ 	ds targets.DataSource, factory targets.BatchFactory, indexer targets.PointIndexer,
++) uint64 {
++	return scanWithFlowControlUntil(channels, batchSize, limit, ds, factory, indexer, nil)
++}
++
++// scanWithFlowControlUntil also stops reading once stop is signaled. It still
++// dispatches partial batches, waits for acknowledgements, and closes processors
++// through RunBenchmark so time-limited mixed loads finish on batch boundaries.
++func scanWithFlowControlUntil(
++	channels []*duplexChannel, batchSize uint, limit uint64,
++	ds targets.DataSource, factory targets.BatchFactory, indexer targets.PointIndexer,
++	stop <-chan time.Time,
+ ) uint64 {
+ 	var itemsRead uint64
+ 	numChannels := len(channels)
+@@ -77,21 +89,36 @@ func scanWithFlowControl(
+ 	// we also want to block until one worker is done, so as not to starve the workers.
+ 	// Using an array with Select via reflection gives us this flexibility (i.e.,
+ 	// we can either pass the whole array of cases, or the array less the last item).
+-	cases := make([]reflect.SelectCase, numChannels+1)
++	caseCount := numChannels + 1
++	if stop != nil {
++		caseCount++
++	}
++	cases := make([]reflect.SelectCase, caseCount)
+ 	for i, ch := range channels {
+ 		cases[i] = reflect.SelectCase{
+ 			Dir:  reflect.SelectRecv,
+ 			Chan: reflect.ValueOf(ch.toScanner),
+ 		}
+ 	}
+-	cases[numChannels] = reflect.SelectCase{
+-		Dir: reflect.SelectDefault,
++	if stop != nil {
++		cases[numChannels+1] = reflect.SelectCase{
++			Dir: reflect.SelectDefault,
++		}
++		cases[numChannels] = reflect.SelectCase{
++			Dir:  reflect.SelectRecv,
++			Chan: reflect.ValueOf(stop),
++		}
++	} else {
++		cases[numChannels] = reflect.SelectCase{
++			Dir: reflect.SelectDefault,
++		}
+ 	}
+ 
+ 	// Keep track of how many batches are outstanding (ocnt),
+ 	// so we don't go over a limit (olimit), in order to slow down the scanner so it doesn't starve the workers
+ 	ocnt := 0
+ 	olimit := numChannels * cap(channels[0].toWorker) * 3
++scanLoop:
+ 	for {
+ 
+ 		// Check whether incoming items limit reached.
+@@ -108,6 +135,9 @@ func scanWithFlowControl(
+ 
+ 		// Only receive an 'ok' when it's from a channel, default does not return 'ok'
+ 		chosen, _, ok := reflect.Select(cases[:caseLimit])
++		if stop != nil && chosen == numChannels {
++			break scanLoop
++		}
+ 		if ok {
+ 			unsentBatches[chosen] = ackAndMaybeSend(channels[chosen], &ocnt, unsentBatches[chosen])
+ 		}
+diff --git a/pkg/query/benchmarker.go b/pkg/query/benchmarker.go
+index 8c659bc..cc11781 100644
+--- a/pkg/query/benchmarker.go
++++ b/pkg/query/benchmarker.go
+@@ -25,19 +25,20 @@ const (
+ 
+ // BenchmarkRunnerConfig is the configuration of the benchmark runner.
+ type BenchmarkRunnerConfig struct {
+-	DBName           string `mapstructure:"db-name"`
+-	Limit            uint64 `mapstructure:"max-queries"`
+-	LimitRPS         uint64 `mapstructure:"max-rps"`
+-	MemProfile       string `mapstructure:"memprofile"`
+-	HDRLatenciesFile string `mapstructure:"hdr-latencies"`
+-	Workers          uint   `mapstructure:"workers"`
+-	PrintResponses   bool   `mapstructure:"print-responses"`
+-	Debug            int    `mapstructure:"debug"`
+-	FileName         string `mapstructure:"file"`
+-	BurnIn           uint64 `mapstructure:"burn-in"`
+-	PrintInterval    uint64 `mapstructure:"print-interval"`
+-	PrewarmQueries   bool   `mapstructure:"prewarm-queries"`
+-	ResultsFile      string `mapstructure:"results-file"`
++	DBName           string        `mapstructure:"db-name"`
++	Limit            uint64        `mapstructure:"max-queries"`
++	Duration         time.Duration `mapstructure:"duration"`
++	LimitRPS         uint64        `mapstructure:"max-rps"`
++	MemProfile       string        `mapstructure:"memprofile"`
++	HDRLatenciesFile string        `mapstructure:"hdr-latencies"`
++	Workers          uint          `mapstructure:"workers"`
++	PrintResponses   bool          `mapstructure:"print-responses"`
++	Debug            int           `mapstructure:"debug"`
++	FileName         string        `mapstructure:"file"`
++	BurnIn           uint64        `mapstructure:"burn-in"`
++	PrintInterval    uint64        `mapstructure:"print-interval"`
++	PrewarmQueries   bool          `mapstructure:"prewarm-queries"`
++	ResultsFile      string        `mapstructure:"results-file"`
+ }
+ 
+ // AddToFlagSet adds command line flags needed by the BenchmarkRunnerConfig to the flag set.
+@@ -45,6 +46,7 @@ func (c BenchmarkRunnerConfig) AddToFlagSet(fs *pflag.FlagSet) {
+ 	fs.String("db-name", "benchmark", "Name of database to use for queries")
+ 	fs.Uint64("burn-in", 0, "Number of queries to ignore before collecting statistics.")
+ 	fs.Uint64("max-queries", 0, "Limit the number of queries to send, 0 = no limit")
++	fs.Duration("duration", 0, "Repeat the query file until this duration elapses")
+ 	fs.Uint64("max-rps", 0, "Limit the rate of queries per second, 0 = no limit")
+ 	fs.Uint64("print-interval", 100, "Print timing stats to stderr after this many queries (0 to disable)")
+ 	fs.String("memprofile", "", "Write a memory profile to this file.")
+@@ -163,7 +165,25 @@ func (b *BenchmarkRunner) Run(queryPool *sync.Pool, processorCreateFn ProcessorC
+ 	// Read in jobs, closing the job channel when done:
+ 	// Wall clock start time
+ 	wallStart := time.Now()
+-	b.scanner.setReader(b.GetBufferedReader()).scan(queryPool, b.ch)
++	if b.Duration > 0 {
++		if b.FileName == "" {
++			panic("duration mode requires --file so the query stream can be repeated")
++		}
++		deadline := wallStart.Add(b.Duration)
++		for time.Now().Before(deadline) {
++			file, err := os.Open(b.FileName)
++			if err != nil {
++				panic(fmt.Sprintf("cannot open query file %s: %v", b.FileName, err))
++			}
++			reader := bufio.NewReaderSize(file, defaultReadSize)
++			b.scanner.setReader(reader).scanUntil(queryPool, b.ch, deadline)
++			if err := file.Close(); err != nil {
++				panic(err)
++			}
++		}
++	} else {
++		b.scanner.setReader(b.GetBufferedReader()).scan(queryPool, b.ch)
++	}
+ 	close(b.ch)
+ 
+ 	// Block for workers to finish sending requests, closing the stats channel when done:
+diff --git a/pkg/query/scanner.go b/pkg/query/scanner.go
+index 84a384f..3474ecc 100644
+--- a/pkg/query/scanner.go
++++ b/pkg/query/scanner.go
+@@ -5,6 +5,7 @@ import (
+ 	"io"
+ 	"log"
+ 	"sync"
++	"time"
+ )
+ 
+ // scanner is used to read in Queries from a Reader where they are
+@@ -27,10 +28,20 @@ func (s *scanner) setReader(r io.Reader) *scanner {
+ 
+ // scan reads encoded Queries and places them into a channel
+ func (s *scanner) scan(pool *sync.Pool, c chan Query) {
++	s.scanUntil(pool, c, time.Time{})
++}
++
++// scanUntil reads until the stream ends, its query limit is reached, or the
++// duration-mode deadline is reached. Queries already dispatched are drained by
++// BenchmarkRunner before workers and database sessions close.
++func (s *scanner) scanUntil(pool *sync.Pool, c chan Query, deadline time.Time) {
+ 	decoder := gob.NewDecoder(s.r)
+ 
+ 	n := uint64(0)
+ 	for {
++		if !deadline.IsZero() && !time.Now().Before(deadline) {
++			break
++		}
+ 		if *s.limit > 0 && n >= *s.limit {
+ 			// request queries limit reached, time to quit
+ 			break
