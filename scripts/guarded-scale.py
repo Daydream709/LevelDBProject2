@@ -109,9 +109,7 @@ def main():
         return 1
     work = output / 'database'
     env = os.environ.copy()
-    for name in ('TSDB_BENCH_FULL_REWRITE', 'TSDB_BENCH_SERIALIZE_DISK'):
-        env.pop(name, None)
-    env.update(TSDB_BENCH_CHECKPOINT_EVERY='100', TSDB_BENCH_BLOCK_RECORDS='1024',
+    env.update(TSDB_BENCH_CHECKPOINT_EVERY='100', TSDB_BENCH_FLUSH_POINTS='1024',
                TSDB_BENCH_EVENTS='1', TSDB_BENCH_CRASH_AFTER_DRAIN='1')
     command = [str(Path('build/smoke_bench').resolve()), str(work), str(args.points), '10000', '1000']
     start = time.monotonic()

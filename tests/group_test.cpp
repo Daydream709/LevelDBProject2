@@ -12,7 +12,7 @@ using namespace tsdb;namespace fs=std::filesystem;
 static void wait_depth(DB& db,size_t n){auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(db.pending_writes()<n){assert(std::chrono::steady_clock::now()<until);std::this_thread::yield();}}
 static int count(DB& db){auto c=db.scan({1,2,3,4,5,6,7,8,9},-100,100);Point p;int n=0;while(c->next(p))++n;return n;}
 int main(){alarm(90);auto base=fs::temp_directory_path()/("tsdb-group-"+std::to_string(getpid()));fs::remove_all(base);fs::create_directory(base);
- for(int scenario=0;scenario<2;++scenario){auto dir=base/std::to_string(scenario);Options options;options.background_expiration_checkpoint=false;auto db=DB::open(dir.string(),options);int notify[2],resume[2];assert(pipe(notify)==0&&pipe(resume)==0);auto a=std::to_string(notify[1]),b=std::to_string(resume[0]);setenv("TSDB_TEST_GROUP_NOTIFY_FD",a.c_str(),1);setenv("TSDB_TEST_GROUP_RESUME_FD",b.c_str(),1);if(scenario)setenv("TSDB_TEST_FAIL_MULTI_SYNC","1",1);
+ for(int scenario=0;scenario<2;++scenario){auto dir=base/std::to_string(scenario);Options options;options.background_maintenance=false;auto db=DB::open(dir.string(),options);int notify[2],resume[2];assert(pipe(notify)==0&&pipe(resume)==0);auto a=std::to_string(notify[1]),b=std::to_string(resume[0]);setenv("TSDB_TEST_GROUP_NOTIFY_FD",a.c_str(),1);setenv("TSDB_TEST_GROUP_RESUME_FD",b.c_str(),1);if(scenario)setenv("TSDB_TEST_FAIL_MULTI_SYNC","1",1);
   Version first=0;std::thread leader([&]{first=db->put({1,0,1});});char c;assert(read(notify[0],&c,1)==1);std::array<Version,5> versions{};std::array<bool,5> errors{};std::vector<std::thread> waiters;
   if(!scenario){
    waiters.emplace_back([&]{try{versions[0]=db->put({2,1,2});}catch(...){errors[0]=true;}});wait_depth(*db,1);

@@ -1,45 +1,16 @@
-# Shared memory admission budget
+# 内存准入预算
 
-`Options::max_memory_bytes` sets one engine-wide admission budget. It defaults
-to 448 MiB, leaving 64 MiB between accounted allocations and the 512 MiB RSS
-target for process state and estimate error. `metrics().memory_used_bytes` and
-`memory_limit_bytes` report current reservations and the configured limit. The
-legacy point, series, index-entry, query-count and query-head limits remain in
-place; a request must fit both its relevant count limit and the shared byte
-budget.
+`Options::max_memory_bytes` 设置数据库共享内存估算预算，默认 448 MiB。benchmark 在 512 MiB cgroup 总限制内把数据库预算设为 384 MiB，为进程栈、runtime 和估算误差留余量。`metrics().memory_used_bytes` 和 `memory_limit_bytes` 报告当前估算占用和上限。
 
-The budget charges these long-lived allocations:
+当前预算主要计入：
 
-- Each active or frozen memory generation's shard maps, each buffered point and
-  each per-generation series entry. Estimates are `sizeof(Series) + 64` bytes
-  per generation, 64 bytes per point and 128 bytes per series entry.
-- The historical series watermark map: 64 bytes per ID.
-- Each loaded segment index entry: 32 bytes. Old indexes remain charged while
-  queries pin their segments, and a candidate checkpoint index is charged
-  before its vector is allocated.
-- Query state: a fixed 512-byte allowance and 128 bytes per requested ID. Each
-  memory-generation merge head is charged 96 bytes. A disk-backed stream is
-  charged `128 + sizeof(DiskStream)` bytes, including its fixed 32-record
-  read-ahead block. The per-ID allowance covers the copied ID list and
-  aggregate accumulators/results.
+- 每个活动／冻结内存代的固定基础开销、每点 64 字节、每个代内序列 128 字节；
+- 每个历史序列水位 64 字节；过期后仍保留该水位以拒绝时间戳倒退；
+- 每个 segment 序列索引和块索引条目 48 字节；索引条目同时计入 `max_segment_index_entries` 数量限制。被旧查询固定的文件索引在最后一个引用释放前仍占预算；
+- 查询的输入 ID、归并 head、磁盘流及当前块；
+- 共享解码块缓存，`Options::segment_block_cache_bytes` 默认 16 MiB，按 LRU 淘汰并计入此预算。设为 0 可关闭；单块无法准入时查询会退回游标本地缓冲；
+- 排队请求、WAL／安装缓冲区、recovery 帧、manifest、flush 和 compaction workspace。
 
-Temporary reservations cover queued request input and preparation (256 bytes
-plus 128 per input point), grouped WAL frames, per-shard install vectors, the
-checkpoint merge/ID workspace and I/O buffers, and one recovery frame. A charge
-is held for as long as the corresponding generation, segment, request or cursor
-is reachable. Closing cursors, completing checkpoints and finishing requests
-release their reservations. A failed reservation reports a runtime error
-before WAL append, query admission or checkpoint candidate creation; callers
-can close cursors or wait for a checkpoint and retry.
+这是预留和准入估值，不是自定义 allocator，亦不保证实际 RSS 不超过设置。标准容器的额外容量、allocator 元数据、线程栈和系统库状态可能与估值不同。超限请求会在 WAL 持久化或查询／维护资源分配前失败；释放游标或维护工作区后可重试。窗口级 segment 字节积压还有独立上限，详见 [CHECKPOINT.md](CHECKPOINT.md)。
 
-This is a conservative accounting limit, not a custom allocator and not a hard
-RSS cap. The fixed estimates cover standard-container payloads and common
-capacity overhead, but allocator metadata, thread stacks, library state and
-kernel accounting are not exactly charged. The 448 MiB default leaves margin,
-and the guarded scale and soak scripts separately monitor process RSS against
-512 MiB. Re-run those measurements for a new workload or platform. The focused
-admission/release test is `./scripts/memory-budget-test.sh`.
-
-
-A current multi-segment, aggregate-heavy measurement is recorded in
-[the 100M aggregate memory report](../results/aggregate-memory-budget-100m-2026-11-16/README.md). It sampled the account after cursor initialization, after the first row, and after close for 100-series and 10,000-series aggregates across six segment files. The observed reservation returned to the database-open baseline after cursor close; this workload sample does not establish a hard RSS limit for allocator fragmentation or other segment overlap patterns.
+正式测试在 cgroup 中施加 512 MiB 总内存限制，并独立采样进程 RSS、cgroup 总内存和文件缓存；发生 OOM 或 memory event 的轮次标记失败。短时小数据测试不能证明所有高基数、重叠 segment 和长游标模式都符合该限制。

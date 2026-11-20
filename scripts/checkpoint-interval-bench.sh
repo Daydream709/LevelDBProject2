@@ -10,9 +10,9 @@ for round in 1 2 3; do
   if (( round == 1 )); then intervals=(65536 131072 262144)
   elif (( round == 2 )); then intervals=(131072 262144 65536)
   else intervals=(262144 65536 131072); fi
-  for checkpoint_points in "${intervals[@]}"; do
-    TSDB_BENCH_CHECKPOINT_EVERY=0 TSDB_BENCH_CHECKPOINT_POINTS="$checkpoint_points" \
+  for flush_points in "${intervals[@]}"; do
+    TSDB_BENCH_CHECKPOINT_EVERY=0 TSDB_BENCH_FLUSH_POINTS="$flush_points" \
       TSDB_BENCH_MAX_BUFFER_POINTS=1048576 \
-      ./build/smoke_bench "build/checkpoint-interval-$run_tag-$round-$checkpoint_points" 1000000 10000 1000 >> "$out"
+      ./build/smoke_bench "build/checkpoint-interval-$run_tag-$round-$flush_points" 1000000 10000 1000 >> "$out"
   done
 done

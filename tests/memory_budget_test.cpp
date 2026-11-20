@@ -10,7 +10,7 @@ template<class F> static std::string error(F&& f){try{f();}catch(const std::runt
 int main(){
  auto root=fs::temp_directory_path()/("tsdb-memory-budget-"+std::to_string(getpid()));fs::remove_all(root);
  {
-  Options o;o.max_memory_bytes=16*1024;o.checkpoint_points=1000;
+  Options o;o.max_memory_bytes=16*1024;o.flush_points=1000;
   auto db=DB::open((root/"admission").string(),o);
   std::vector<Point> too_many;for(int i=0;i<100;++i)too_many.push_back({1,i,double(i)});
   auto e=error([&]{db->write_batch(too_many);});assert(e.find("memory byte budget")!=std::string::npos);
@@ -22,12 +22,12 @@ int main(){
   auto m=db->metrics();assert(m.memory_used_bytes<=m.memory_limit_bytes&&m.active_queries==0);
  }
  {
-  Options o;o.max_memory_bytes=512*1024;o.max_buffer_points=100;o.checkpoint_points=100;
+  Options o;o.max_memory_bytes=512*1024;o.max_buffer_points=100;o.flush_points=100;
   auto dir=root/"index";auto db=DB::open(dir.string(),o);db->put({7,1,1});db->checkpoint();
-  auto m=db->metrics();assert(m.segment_index_entries==1&&m.memory_used_bytes>sizeof(Point));assert(m.memory_used_bytes<=o.max_memory_bytes);
+  auto m=db->metrics();assert(m.segment_index_entries==2&&m.memory_used_bytes>sizeof(Point));assert(m.memory_used_bytes<=o.max_memory_bytes);
   auto pinned=db->scan({7},0,10);db->put({7,2,2});db->checkpoint();
-  m=db->metrics();assert(m.segment_index_entries==2&&m.memory_used_bytes<=o.max_memory_bytes);
-  pinned->close();db.reset();db=DB::open(dir.string(),o);m=db->metrics();assert(m.segment_index_entries==1&&m.memory_used_bytes<=o.max_memory_bytes);
+  m=db->metrics();assert(m.segment_index_entries==4&&m.memory_used_bytes<=o.max_memory_bytes);
+  pinned->close();db.reset();db=DB::open(dir.string(),o);m=db->metrics();assert(m.segment_index_entries==4&&m.memory_used_bytes<=o.max_memory_bytes);
  }
  fs::remove_all(root);
 }

@@ -34,18 +34,136 @@
       "fixture_batch": 4096,
       "soak_seconds": 21600,
       "fault_repetitions": 0
+    },
+    "long": {
+      "repetitions": 1,
+      "series": 10000,
+      "timestamps": 1000,
+      "fixture_batch": 4096,
+      "soak_seconds": 1800,
+      "import_points": 10000000,
+      "import_writers": 4,
+      "import_checkpoint_points": 131072,
+      "import_buffer_points": 262144,
+      "fault_repetitions": 0
     }
   },
   "write_matrix": {
-    "quick": {"series_counts": [100], "single_point_apis": ["put", "batch"], "batches": [1, 32], "writers": [1, 4], "iterations_points": 2000, "group_commit": [true]},
-    "formal": {"series_counts": [100, 1000], "single_point_apis": ["put", "batch"], "batches": [16, 256], "writers": [1, 4], "iterations_points": 10000, "group_commit": [true, false]},
-    "soak": {"series_counts": [10000], "single_point_apis": ["put"], "batches": [16], "writers": [4], "iterations_points": 100000, "group_commit": [true]}
+    "quick": {
+      "series_counts": [
+        100
+      ],
+      "single_point_apis": [
+        "put",
+        "batch"
+      ],
+      "batches": [
+        1,
+        32
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "iterations_points": 2000,
+      "group_commit": [
+        true
+      ]
+    },
+    "formal": {
+      "series_counts": [
+        100,
+        1000
+      ],
+      "single_point_apis": [
+        "put",
+        "batch"
+      ],
+      "batches": [
+        16,
+        256
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "iterations_points": 10000,
+      "group_commit": [
+        true,
+        false
+      ]
+    },
+    "soak": {
+      "series_counts": [
+        10000
+      ],
+      "single_point_apis": [
+        "put"
+      ],
+      "batches": [
+        16
+      ],
+      "writers": [
+        4
+      ],
+      "iterations_points": 100000,
+      "group_commit": [
+        true
+      ]
+    }
   },
   "matrix": {
-    "quick": {"scan_iterations": 2, "aggregate_iterations": 1, "checkpoint_rounds": 2, "mixed_repetitions": 1, "mixed_readers": [16], "maintenance_repetitions": 1},
-    "formal": {"scan_iterations": 5, "aggregate_iterations": 3, "checkpoint_rounds": 3, "mixed_repetitions": 3, "mixed_readers": [4, 16], "maintenance_repetitions": 3},
-    "soak": {"scan_iterations": 1, "aggregate_iterations": 1, "checkpoint_rounds": 1, "mixed_repetitions": 0, "maintenance_repetitions": 0}
+    "quick": {
+      "scan_iterations": 2,
+      "aggregate_iterations": 1,
+      "checkpoint_rounds": 2,
+      "mixed_repetitions": 1,
+      "mixed_readers": [
+        16
+      ],
+      "maintenance_repetitions": 1
+    },
+    "formal": {
+      "scan_iterations": 5,
+      "aggregate_iterations": 3,
+      "checkpoint_rounds": 3,
+      "mixed_repetitions": 3,
+      "mixed_readers": [
+        16
+      ],
+      "maintenance_repetitions": 3
+    },
+    "soak": {
+      "scan_iterations": 1,
+      "aggregate_iterations": 1,
+      "checkpoint_rounds": 1,
+      "mixed_repetitions": 0,
+      "maintenance_repetitions": 0
+    },
+    "long": {
+      "mixed_repetitions": 1,
+      "mixed_readers": [
+        16
+      ],
+      "maintenance_repetitions": 0
+    }
   },
-  "expiration_ratios": {"quick": [0.0, 0.5, 0.9], "formal": [0.0, 0.5, 0.9], "soak": [0.5]},
-  "checkpoint_modes": {"quick": [false], "formal": [false, true], "soak": [false]}
+  "expiration_ratios": {
+    "quick": [
+      0.0,
+      0.5,
+      0.9
+    ],
+    "formal": [
+      0.0,
+      0.5,
+      0.9
+    ],
+    "soak": [
+      0.5
+    ],
+    "long": [
+      0.5
+    ]
+  }
 }

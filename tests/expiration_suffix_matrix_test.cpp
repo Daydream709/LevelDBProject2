@@ -24,7 +24,7 @@ int main() {
   auto root = fs::temp_directory_path() / ("tsdb-expire-matrix-" + std::to_string(getpid()));
   fs::remove_all(root);
   Options options;
-  options.background_expiration_checkpoint = false;
+  options.background_maintenance = false;
   for (int n = 1; n <= 9; ++n) {
     // The last case puts the expired point in the frozen generation instead.
     for (int expired = 0; expired <= n; ++expired) {
@@ -46,10 +46,6 @@ int main() {
       auto old = db->scan(ids, 0, 300);
       db->expire_before(50);
       db->checkpoint();
-      if (n == 6) {
-        // Four oldest checkpoints form SEG-4; SEG-6 is a newer level.
-        assert(fs::exists(dir / "SEG-4") == (expired >= 4));
-      }
       std::set<std::pair<uint64_t, int64_t>> old_points;
       Point p;
       while (old->next(p)) assert(old_points.emplace(p.series_id, p.timestamp).second);

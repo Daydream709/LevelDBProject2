@@ -22,7 +22,7 @@ static void emit(const char* name){std::cerr<<name<<" pid="<<getpid()<<std::endl
 struct ChildGuard {pid_t pid;~ChildGuard(){if(pid>0){kill(pid,SIGKILL);int status;while(waitpid(pid,&status,0)<0&&errno==EINTR){}}}};
 int main(int argc,char** argv){try{
  if(argc!=3)throw std::runtime_error("usage: wal_recovery DB TRANSACTIONS");int count=std::stoi(argv[2]);if(count<=0||count>4000)throw std::runtime_error("transactions must be 1..4000");
- Options o;o.max_buffer_points=size_t(count)*1000+1000;o.checkpoint_points=o.max_buffer_points;
+ Options o;o.max_buffer_points=size_t(count)*1000+1000;o.flush_points=o.max_buffer_points;
  int pipefd[2];if(pipe(pipefd))throw std::runtime_error("pipe failed");auto pid=fork();if(pid<0)throw std::runtime_error("fork failed");
  if(pid==0){close(pipefd[0]);try{pin();auto db=DB::open(argv[1],o);emit("WRITE_READY");std::vector<Point> points;points.reserve(1000);for(int t=0;t<count;++t){points.clear();for(uint64_t id=10000;id<11000;++id)points.push_back({id,t,double(t*1000+(id-10000))});db->write_batch(points);}emit("WRITES_ACKNOWLEDGED");char ready=1;if(write(pipefd[1],&ready,1)!=1)throw std::runtime_error("ready pipe failed");for(;;)pause();}catch(const std::exception& e){std::cerr<<"writer error: "<<e.what()<<std::endl;_exit(1);}}
  ChildGuard child{pid};

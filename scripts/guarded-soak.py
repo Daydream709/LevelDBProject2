@@ -32,10 +32,21 @@ def fsync_dir(path):
 
 def validate_base(source, base_timestamps):
     manifest=(source/'MANIFEST').read_bytes()
-    if len(manifest)<32 or manifest[:4]!=b'MNF2' or zlib.crc32(manifest[:-4])!=struct.unpack_from('<I',manifest,len(manifest)-4)[0]:
+    identity=(source/'IDENTITY').read_bytes()
+    if (len(identity)!=25 or identity[:9]!=b'TSDBROOT2' or
+            struct.unpack_from('<I',identity,9)[0]!=1 or
+            zlib.crc32(identity[:21])!=struct.unpack_from('<I',identity,21)[0] or
+            struct.unpack_from('<Q',identity,13)[0]!=1_000_000):
+        raise RuntimeError('base identity is invalid or uses a different time window')
+    if len(manifest)<64 or manifest[:4]!=b'MNF4' or struct.unpack_from('<I',manifest,4)[0]!=1 or zlib.crc32(manifest[:-4])!=struct.unpack_from('<I',manifest,len(manifest)-4)[0]:
         raise RuntimeError('base manifest is invalid or unsupported')
-    version=struct.unpack_from('<Q',manifest,4)[0]
-    cutoff_flag=struct.unpack_from('<I',manifest,12)[0]
+    version=struct.unpack_from('<Q',manifest,8)[0]
+    cutoff_flag=struct.unpack_from('<I',manifest,16)[0]
+    window_ticks=struct.unpack_from('<q',manifest,28)[0]
+    next_file_id,segment_count,high_count=struct.unpack_from('<QQQ',manifest,36)
+    expected_size=60+segment_count*64+high_count*24+4
+    if window_ticks!=1_000_000 or not next_file_id or expected_size!=len(manifest):
+        raise RuntimeError('base manifest dimensions or time window are invalid')
     expected=base_timestamps*10000//1000
     if version!=expected or cutoff_flag!=0:
         raise RuntimeError(f'base is not the expected unexpired checkpoint: version={version}, cutoff_flag={cutoff_flag}')
@@ -48,7 +59,7 @@ def validate_base(source, base_timestamps):
 def clone_db(source, target):
     target.mkdir()
     names = {p.name for p in source.iterdir()}
-    if not {'IDENTITY', 'MANIFEST', 'WAL'} <= names or not any(n.startswith('SEG-') for n in names):
+    if not {'IDENTITY', 'MANIFEST', 'WAL'} <= names or not any(n.startswith('SEG4-') for n in names):
         raise RuntimeError('source missing DB files')
     for entry in source.iterdir():
         name = entry.name
@@ -56,7 +67,7 @@ def clone_db(source, target):
             continue
         if entry.is_symlink() or not entry.is_file():
             raise RuntimeError('source contains unexpected non-file entry: ' + name)
-        if name.startswith('SEG-') and name[4:].isdigit():
+        if name.startswith('SEG4-') and name[5:].isdigit():
             os.link(entry, target / name)
         elif name in ('IDENTITY', 'MANIFEST', 'WAL'):
             shutil.copyfile(entry, target / name)
@@ -202,7 +213,7 @@ def main():
     ap.add_argument('--short-span', type=int, default=10)
     ap.add_argument('--long-span', type=int, default=100)
     ap.add_argument('--max-buffer-points', type=int, default=262144)
-    ap.add_argument('--checkpoint-points', type=int, default=131072)
+    ap.add_argument('--flush-points', type=int, default=131072)
     ap.add_argument('--pause-checkpoint-for-backlog', action='store_true',
                     help='pause the first checkpoint and release it after the active buffer reaches its cap; requires a fault-injection benchmark and --keep-base-capacity')
     ap.add_argument('--backlog-hold-seconds', type=float, default=2.0)
@@ -223,8 +234,8 @@ def main():
     hot_readers = default_hot_readers if args.hot_readers is None else args.hot_readers
     if not 0 <= hot_readers <= args.readers or (args.shared_series and hot_readers == 0):
         ap.error('--hot-readers must be between 1 and --readers for shared-series runs')
-    if not 0 < args.checkpoint_points <= args.max_buffer_points <= 2**64 - 1:
-        ap.error('buffer limits must satisfy 0 < checkpoint-points <= max-buffer-points <= 2^64-1')
+    if not 0 < args.flush_points <= args.max_buffer_points <= 2**64 - 1:
+        ap.error('buffer limits must satisfy 0 < flush-points <= max-buffer-points <= 2^64-1')
     if args.pause_checkpoint_for_backlog and not args.keep_base_capacity:
         ap.error('--pause-checkpoint-for-backlog requires --keep-base-capacity for the large retained base')
     if args.disable_expiration and args.keep_base_capacity:
@@ -279,7 +290,7 @@ def main():
                 'shared_reader_count': hot_readers if args.shared_series else 0,
                 'keep_base_capacity': args.keep_base_capacity, 'disable_expiration': args.disable_expiration,
                 'max_buffer_points': args.max_buffer_points,
-                'checkpoint_points': args.checkpoint_points,
+                'flush_points': args.flush_points,
                 'checkpoint_backlog_pause': args.pause_checkpoint_for_backlog,
                 'backlog_hold_seconds': args.backlog_hold_seconds if args.pause_checkpoint_for_backlog else None,
                 'backlog_timeout_seconds': args.backlog_timeout_seconds if args.pause_checkpoint_for_backlog else None,
@@ -312,7 +323,7 @@ def main():
     with (output/'result.jsonl').open('w') as stdout, (output/'events.log').open('w') as stderr, (output/'samples.jsonl').open('w') as sample_file:
         env=os.environ.copy()
         env['TSDB_SOAK_MAX_BUFFER_POINTS']=str(args.max_buffer_points)
-        env['TSDB_SOAK_CHECKPOINT_POINTS']=str(args.checkpoint_points)
+        env['TSDB_SOAK_FLUSH_POINTS']=str(args.flush_points)
         env['TSDB_SOAK_READERS']=str(args.readers)
         env['TSDB_SOAK_HOT_READERS']=str(hot_readers if args.shared_series else 0)
         if args.keep_base_capacity:env['TSDB_SOAK_KEEP_BASE_CAPACITY']='1'

@@ -18,7 +18,7 @@ int main() {
   alarm(90);
   auto root = fs::temp_directory_path() / ("tsdb-series-budget-" + std::to_string(getpid()));
   fs::remove_all(root);
-  Options o; o.max_series = 2; o.background_expiration_checkpoint = false;
+  Options o; o.max_series = 2; o.background_maintenance = false;
   auto db = DB::open(root.string(), o);
   assert(db->write_batch({{1,1,1},{1,2,2}}) == 1);
   assert(fails([&]{db->write_batch({{1,3,3},{2,1,1},{3,1,1}});}));

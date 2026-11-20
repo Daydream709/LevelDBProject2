@@ -64,9 +64,8 @@ int main(){
  dir=std::filesystem::temp_directory_path()/("project2-version-overflow-"+std::to_string(getpid()));std::filesystem::remove_all(dir);
  db=DB::open(dir.string());assert(db->put({42,1,42})==1);db->checkpoint();db.reset();
  const uint64_t version_max=std::numeric_limits<uint64_t>::max();
- auto segment=read_bytes(dir/"SEG-1");assert(segment.size()>=48);set_le64(segment,8,version_max);set_le32(segment,44,test_crc32(segment.data(),44));
- auto segment_max=dir/("SEG-"+std::to_string(version_max));write_bytes(segment_max,segment);std::filesystem::remove(dir/"SEG-1");
- auto manifest=read_bytes(dir/"MANIFEST");assert(manifest.size()==44);set_le64(manifest,4,version_max);set_le64(manifest,28,version_max);set_le32(manifest,40,test_crc32(manifest.data(),40));write_bytes(dir/"MANIFEST",manifest);
+ auto segment=read_bytes(dir/"SEG4-1");assert(segment.size()>=120);set_le64(segment,32,version_max);set_le32(segment,116,test_crc32(segment.data(),116));write_bytes(dir/"SEG4-1",segment);
+ auto manifest=read_bytes(dir/"MANIFEST");assert(manifest.size()>=152);set_le64(manifest,8,version_max);size_t segment_row=60;set_le64(manifest,segment_row+32,version_max);set_le32(manifest,segment_row+60,test_crc32(manifest.data()+segment_row,60));set_le32(manifest,manifest.size()-4,test_crc32(manifest.data(),manifest.size()-4));write_bytes(dir/"MANIFEST",manifest);
  auto wal=read_bytes(dir/"WAL");assert(wal.size()==36);set_le64(wal,8,version_max);set_le64(wal,24,version_max);set_le32(wal,20,test_crc32(wal.data(),20));set_le32(wal,32,test_crc32(wal.data(),32));write_bytes(dir/"WAL",wal);
  db=DB::open(dir.string());assert(db->write_batch({})==version_max);fails_with([&]{db->put({42,2,43});},"commit version exhausted");fails_with([&]{db->expire_before(2);},"commit version exhausted");assert(std::filesystem::file_size(dir/"WAL")==36);
  s=db->scan({42},0,3);count=0;while(s->next(p)){assert(p.series_id==42&&p.timestamp==1&&p.value==42);++count;}assert(count==1);s->close();db.reset();

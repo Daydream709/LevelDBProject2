@@ -1,36 +1,139 @@
 #include "tsdb/db.hpp"
 #include <cassert>
-#include <cmath>
+#include <cstdio>
 #include <filesystem>
-#include <fstream>
-#include <iterator>
 #include <string>
 #include <unistd.h>
 #include <vector>
-using namespace tsdb;namespace fs=std::filesystem;
-template<class F>void must_fail(F f){bool failed=false;try{f();}catch(...){failed=true;}assert(failed);}
-static size_t files(const fs::path& dir){size_t count=0;for(auto& f:fs::directory_iterator(dir))if(f.path().filename().string().rfind("SEG-",0)==0)++count;return count;}
-static void verify(DB& db,int min,int max){auto c=db.scan({2,1},min,max+1);Point p;int n=0;while(c->next(p)){assert(p.timestamp==min+n/2);assert(p.series_id==uint64_t(1+n%2));assert(p.value==double(p.timestamp*10+p.series_id));++n;}assert(n==(max-min+1)*2);}
-static void u32(std::vector<unsigned char>& v,uint32_t n){for(int i=0;i<4;++i)v.push_back(n>>(8*i));}static void u64(std::vector<unsigned char>& v,uint64_t n){for(int i=0;i<8;++i)v.push_back(n>>(8*i));}static uint32_t crc(const std::vector<unsigned char>& v){uint32_t c=~0u;for(auto b:v){c^=b;for(int i=0;i<8;++i)c=(c>>1)^(0xedb88320u&(0u-(c&1)));}return ~c;}
-static void set32(std::vector<unsigned char>& v,size_t at,uint32_t n){for(int i=0;i<4;++i)v[at+i]=n>>(8*i);}static void set64(std::vector<unsigned char>& v,size_t at,uint64_t n){for(int i=0;i<8;++i)v[at+i]=n>>(8*i);}
-int main(){auto base=fs::temp_directory_path()/("tsdb-levels-"+std::to_string(getpid()));fs::remove_all(base);
- for(int mode=0;mode<2;++mode){auto dir=base/std::to_string(mode);Options options;options.full_rewrite_checkpoints=mode;auto db=DB::open(dir.string(),options);std::unique_ptr<ScanCursor> old;const size_t expected[]={1,1,2,1,2,2,3,1};
-  for(int i=1;i<=8;++i){assert(db->write_batch({{1,i,double(i*10+1)},{2,i,double(i*10+2)}})==uint64_t(i));db->checkpoint();assert(files(dir)==(mode?1:expected[i-1]));verify(*db,1,i);if(i==3)old=db->scan({1,2},0,100);
 
+using namespace tsdb;
+namespace fs = std::filesystem;
+
+static size_t segment_count(const fs::path& dir) {
+  size_t count = 0;
+  for (const auto& entry : fs::directory_iterator(dir))
+    if (entry.path().filename().string().rfind("SEG4-", 0) == 0) ++count;
+  return count;
+}
+
+static size_t read_count(ScanCursor& cursor) {
+  Point point;
+  size_t count = 0;
+  while (cursor.next(point)) ++count;
+  return count;
+}
+
+int main() {
+  auto root = fs::temp_directory_path() / ("tsdb-window-compaction-" + std::to_string(getpid()));
+  fs::remove_all(root);
+  Options options;
+  options.background_maintenance = false;
+  options.time_window_ticks = 3;
+  options.compaction_trigger_files = 4;
+  options.compaction_backpressure_files = 8;
+
+  // Checkpoints publish independent fixed-time-window files and do not wait
+  // for a compaction pass.
+  auto dir = root / "windows";
+  auto db = DB::open(dir.string(), options);
+  for (int64_t timestamp = -1; timestamp <= 7; ++timestamp) {
+    db->put({uint64_t(timestamp + 2), timestamp, double(timestamp)});
+    db->checkpoint();
   }
-  Point p;int n=0;while(old->next(p)){assert(p.timestamp==1+n/2&&p.series_id==uint64_t(1+n%2));++n;}assert(n==6);old->close();
-  assert(db->expire_before(4)==9);db->checkpoint();db.reset();db=DB::open(dir.string(),options);verify(*db,4,8);must_fail([&]{db->put({1,8,1});});assert(db->put({1,9,91})==10);db.reset();
- }
- // An older referenced segment is required even when the newest segment exists.
- {auto dir=base/"missing-old";auto db=DB::open(dir.string());for(int i=1;i<=5;++i){db->write_batch({{1,i,double(i*10+1)},{2,i,double(i*10+2)}});db->checkpoint();}db.reset();fs::rename(dir/"SEG-4",dir/"saved");must_fail([&]{auto bad=DB::open(dir.string());});fs::rename(dir/"saved",dir/"SEG-4");db=DB::open(dir.string());verify(*db,1,5);db.reset();}
- // Legacy MNF1 roots upgrade to MNF2 on the next checkpoint.
- {auto dir=base/"legacy";auto db=DB::open(dir.string());db->put({1,0,1});db->checkpoint();db.reset();
-  // Convert the new index-first file to a genuine v1 trailing-index layout.
-  std::vector<unsigned char> bytes;{std::ifstream in(dir/"SEG-1",std::ios::binary);bytes.assign(std::istreambuf_iterator<char>(in),{});}assert(bytes.size()==112);
-  std::vector<unsigned char> header(bytes.begin(),bytes.begin()+48),data(bytes.begin()+84,bytes.end()),index(bytes.begin()+48,bytes.begin()+84);
-  set32(header,4,1);set64(header,36,76);set64(index,8,48);std::vector<unsigned char> protected_index(index.begin(),index.begin()+32);set32(index,32,crc(protected_index));
-  std::vector<unsigned char> protected_header(header.begin(),header.begin()+44);set32(header,44,crc(protected_header));
-  {std::ofstream out(dir/"SEG-1",std::ios::binary|std::ios::trunc);out.write(reinterpret_cast<const char*>(header.data()),header.size());out.write(reinterpret_cast<const char*>(data.data()),data.size());out.write(reinterpret_cast<const char*>(index.data()),index.size());}
-  std::vector<unsigned char> root;u32(root,0x31464e4d);u64(root,1);u32(root,crc(root));std::ofstream f(dir/"MANIFEST",std::ios::binary|std::ios::trunc);f.write(reinterpret_cast<char*>(root.data()),root.size());f.close();db=DB::open(dir.string());assert(db->put({1,1,2})==2);db->checkpoint();db.reset();db=DB::open(dir.string());auto c=db->scan({1},0,2);Point p;assert(c->next(p)&&p.timestamp==0);assert(c->next(p)&&p.timestamp==1);assert(!c->next(p));c->close();db.reset();}
- fs::remove_all(base);
+  assert(segment_count(dir) == 9);
+  assert(db->metrics().completed_compactions == 0);
+  auto all = db->scan({1,2,3,4,5,6,7,8,9}, -10, 10);
+  assert(read_count(*all) == 9);
+  all->close();
+  db.reset();
+
+  // Four small flushes in one window become one immutable segment. A cursor
+  // that pinned the old file view continues to read through replacement.
+  dir = root / "compact";
+  db = DB::open(dir.string(), options);
+  for (uint64_t series = 1; series <= 4; ++series) {
+    db->put({series, 0, double(series)});
+    db->checkpoint();
+  }
+  assert(segment_count(dir) == 4);
+  auto pinned = db->scan({1,2,3,4}, 0, 1);
+  db->compact();
+  assert(segment_count(dir) == 1);
+  assert(db->metrics().completed_compactions == 1);
+  assert(read_count(*pinned) == 4);
+  pinned->close();
+  auto current = db->scan({1,2,3,4}, 0, 1);
+  assert(read_count(*current) == 4);
+  current->close();
+  db.reset();
+
+  // Small per-level limits force repeated L0 and L1 merges. Compaction must
+  // continue across level growth and preserve the full ordered series.
+  dir = root / "level-cascade";
+  Options cascade = options;
+  cascade.time_window_ticks = 1000;
+  cascade.segment_target_bytes = 4096;
+  cascade.compaction_max_input_bytes = 4096;
+  cascade.compaction_trigger_files = 4;
+  cascade.compaction_backpressure_files = 16;
+  db = DB::open(dir.string(), cascade);
+  for (int64_t timestamp = 0; timestamp < 40; ++timestamp) {
+    db->put({1, timestamp, double(timestamp)});
+    db->checkpoint();
+  }
+  assert(segment_count(dir) == 40);
+  db->compact();
+  assert(db->metrics().completed_compactions >= 2);
+  assert(segment_count(dir) < 4);
+  auto cascaded = db->scan({1}, 0, 40);
+  for (int64_t timestamp = 0; timestamp < 40; ++timestamp) {
+    Point point{};
+    assert(cascaded->next(point));
+    assert(point.series_id == 1 && point.timestamp == timestamp && point.value == double(timestamp));
+  }
+  Point extra{};
+  assert(!cascaded->next(extra));
+  cascaded->close();
+  db.reset();
+  db = DB::open(dir.string(), cascade);
+  cascaded = db->scan({1}, 0, 40);
+  assert(read_count(*cascaded) == 40);
+  cascaded->close();
+  db.reset();
+
+  // Compaction may combine flush files split only by the flush-side series
+  // cap. Its output must be able to contain the full configured series set,
+  // or otherwise the LSM can never reduce its file count at high cardinality.
+  dir = root / "series-cap-compaction";
+  Options many = options;
+  many.compaction_trigger_files = 2;
+  many.compaction_backpressure_files = 4;
+  db = DB::open(dir.string(), many);
+  std::vector<Point> many_points;
+  many_points.reserve(9000);
+  for (uint64_t series = 0; series < 9000; ++series)
+    many_points.push_back({series, 0, double(series)});
+  db->write_batch(many_points);
+  db->checkpoint();
+  assert(segment_count(dir) == 2);
+  db->compact();
+  assert(segment_count(dir) == 1);
+  std::vector<uint64_t> many_ids(9000);
+  for (uint64_t i = 0; i < many_ids.size(); ++i) many_ids[i] = i;
+  auto many_cursor = db->scan(many_ids, 0, 1);
+  assert(read_count(*many_cursor) == many_ids.size());
+  many_cursor->close();
+  db.reset();
+
+  // Legacy roots are explicitly rejected; the new engine never treats them
+  // as empty databases or migrates their files implicitly.
+  dir = root / "legacy";
+  fs::create_directories(dir);
+  { FILE* identity = std::fopen((dir / "IDENTITY").c_str(), "wb"); assert(identity);
+    assert(std::fwrite("TSDBROOT1", 1, 9, identity) == 9); std::fclose(identity); }
+  bool rejected = false;
+  try { auto legacy = DB::open(dir.string()); }
+  catch (const std::exception& error) { rejected = std::string(error.what()).find("previous version") != std::string::npos; }
+  assert(rejected);
+  fs::remove_all(root);
 }

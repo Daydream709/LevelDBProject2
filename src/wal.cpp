@@ -35,7 +35,7 @@ Version DB::State::submit(uint8_t type,const std::vector<Point>* points,int64_t 
    queue_active=true;std::array<Request*,64> selected{};size_t count=0,points_in_group=0;
    while(!queue.empty()&&count<selected.size()&&queue.front()->ready){
     auto* next=queue.front();size_t n=next->points?next->points->size():0;
-    if(count&&(!group_commit||n>max_batch-points_in_group))break;
+    if(count&&(!group_commit||n>max_batch-points_in_group||points_in_group>budget->maximum||n>budget->maximum-points_in_group))break;
     queue.pop_front();queued_points-=n;points_in_group+=n;next->wait_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-next->enqueued).count());selected[count++]=next;
    }
    lock.unlock();process_group(selected.data(),count);lock.lock();
@@ -62,8 +62,16 @@ void DB::State::process_group(Request** requests,size_t count) noexcept {
    if(req->error)continue;
    if(req->type==1){const auto& points=*req->points;
     if(points.empty()){req->result=pending_version;continue;}
-    size_t used=budget->points.load(std::memory_order_relaxed);
-    if(used>budget->maximum||reserved_points>budget->maximum-used||points.size()>budget->maximum-used-reserved_points){reject(req,"buffer point limit exceeded; retry after checkpoint or cursor release");continue;}
+    if(points.size()>budget->maximum||reserved_points>budget->maximum-points.size()){reject(req,"batch exceeds buffer point limit");continue;}
+    size_t needed=reserved_points+points.size();
+    while(budget->points.load(std::memory_order_relaxed)>budget->maximum-needed){
+     if(!background_maintenance){reject(req,"buffer point limit exceeded; checkpoint or release cursors before retry");break;}
+     if(failed)fail("engine poisoned; reopen required");
+     if(!background_error.empty())fail("maintenance backpressure: "+background_error);
+     ++write_backpressure_events;background_requested=true;background_cv.notify_one();
+     maintenance_cv.wait(lock,[&]{return failed||!background_error.empty()||budget->points.load(std::memory_order_relaxed)<=budget->maximum-needed;});
+    }
+    if(req->error)continue;
     if(pending_version==std::numeric_limits<Version>::max()){reject(req,"commit version exhausted");continue;}
     bool valid=true;size_t new_series=0;
     for(const auto& entry:req->batch_series){auto pending_it=pending_high.find(entry.id);auto old=high.find(entry.id);
@@ -81,6 +89,18 @@ void DB::State::process_group(Request** requests,size_t count) noexcept {
     std::vector<uint8_t> payload;uint64_t bits;std::memcpy(&bits,&req->cutoff,8);u64(payload,bits);++pending_version;pending_has_cutoff=true;pending_cutoff=req->cutoff;expiration_changed=true;req->result=pending_version;prepared.push_back({req,2,pending_version,std::move(payload)});
    }
   }
+  auto pending_bytes=[&](){size_t points=0;for(const auto& generation:frozen){size_t n=generation->points.load(std::memory_order_relaxed);if(n>std::numeric_limits<size_t>::max()-points)return std::numeric_limits<size_t>::max();points+=n;}size_t active=series->points.load(std::memory_order_relaxed);if(active>std::numeric_limits<size_t>::max()-points)return std::numeric_limits<size_t>::max();points+=active;if(reserved_points>std::numeric_limits<size_t>::max()-points)return std::numeric_limits<size_t>::max();points+=reserved_points;if(points>std::numeric_limits<size_t>::max()/memory_point_charge)return std::numeric_limits<size_t>::max();return points*memory_point_charge;};
+  if(reserved_points>max_pending_flush_bytes/memory_point_charge)fail("batch exceeds pending flush byte limit");
+  bool freeze_after_commit=background_maintenance&&series->points.load(std::memory_order_relaxed)+reserved_points>=flush_points;
+  std::unordered_set<int64_t> affected_windows;for(const auto& item:prepared)if(item.type==1)for(size_t offset=0;offset<item.payload.size();offset+=24){int64_t timestamp;uint64_t bits=get64(item.payload.data()+offset+8);std::memcpy(&timestamp,&bits,8);affected_windows.insert(window_id(timestamp,time_window_ticks));}
+  auto file_pressure=[&](){if(!background_maintenance)return false;for(auto window:affected_windows){size_t files=0;for(const auto& ref:segments)if(ref.segment->window_id==window)++files;if(files>=compaction_backpressure_files)return true;}return false;};
+  auto generation_pressure=[&](){return freeze_after_commit&&(checkpoint_running||frozen.size()>=max_frozen_generations||pending_bytes()>max_pending_flush_bytes);};
+  while(generation_pressure()||file_pressure()){
+   if(failed)fail("engine poisoned; reopen required");
+   if(!background_error.empty())fail("maintenance backpressure: "+background_error);
+   ++write_backpressure_events;if(background_maintenance){if(generation_pressure()){background_requested=true;background_cv.notify_one();}if(file_pressure()){compaction_requested=true;compaction_cv.notify_one();}}maintenance_cv.wait(lock);freeze_after_commit=background_maintenance&&series->points.load(std::memory_order_relaxed)+reserved_points>=flush_points;
+  }
+  std::shared_ptr<Series> next_active;if(freeze_after_commit){next_active=std::make_shared<Series>(budget,memory);frozen.reserve(frozen.size()+1);}
   std::array<std::vector<InstallItem>,series_shards> install_shards;
   if(!prepared.empty()){
    if(reserved_series>std::numeric_limits<size_t>::max()/memory_high_charge)fail("historical series memory estimate overflow");
@@ -137,14 +157,15 @@ void DB::State::process_group(Request** requests,size_t count) noexcept {
     lock.lock();
     high_memory.absorb(std::move(new_high_memory));
     for(auto& item:prepared){
-     if(item.type==1){for(const auto& entry:item.request->batch_series)high[entry.id]=entry.last;if(checkpoint_running)++write_transactions_during_checkpoint;}
+     if(item.type==1){for(const auto& entry:item.request->batch_series)high[entry.id]=entry.last;if(checkpoint_running)++write_transactions_during_checkpoint;if(compaction_running)++write_transactions_during_compaction;}
      else {int64_t next_cutoff;uint64_t bits=get64(item.payload.data());std::memcpy(&next_cutoff,&bits,8);cutoff=next_cutoff;has_cutoff=true;}
      version=item.version;fault("after_install");multi_group_fault("after_install",prepared.size());
     }
+    if(freeze_after_commit){if(series->points.load(std::memory_order_relaxed)){frozen.push_back(series);series=std::move(next_active);background_requested=true;background_cv.notify_one();}}
     commit_pending=false;pending=false;commit_cv.notify_all();
    }catch(...){if(!lock.owns_lock())lock.lock();failed=true;commit_pending=false;pending=false;commit_cv.notify_all();throw;}
   }
-  if(!index_retry_waiting&&(series->points.load(std::memory_order_relaxed)>=checkpoint_points||(expiration_changed&&background_expiration))){background_requested=true;background_cv.notify_one();}
+  if(background_maintenance&&!index_retry_waiting&&(series->points.load(std::memory_order_relaxed)>=flush_points||expiration_changed)){background_requested=true;background_cv.notify_one();}
  } catch(...) {
   if(pending){if(!lock.owns_lock())lock.lock();failed=true;commit_pending=false;commit_cv.notify_all();}
   auto error=std::current_exception();for(size_t i=0;i<count;++i)if(!requests[i]->error)requests[i]->error=error;

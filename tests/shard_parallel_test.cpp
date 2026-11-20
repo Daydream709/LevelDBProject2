@@ -11,7 +11,7 @@ using namespace tsdb;
 namespace fs=std::filesystem;
 int main(){
  alarm(30);auto dir=fs::temp_directory_path()/("tsdb-shard-parallel-"+std::to_string(getpid()));fs::remove_all(dir);
- Options o;o.checkpoint_points=1000;auto db=DB::open(dir.string(),o);
+ Options o;o.flush_points=1000;auto db=DB::open(dir.string(),o);
  std::vector<Point> initial,update;std::vector<uint64_t> ids;
  for(uint64_t id=0;id<64;++id){ids.push_back(id);initial.push_back({id,0,double(id)});update.push_back({id,1,double(id+100)});}
  assert(db->write_batch(initial)==1);

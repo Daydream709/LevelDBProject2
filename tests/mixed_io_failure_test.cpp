@@ -84,8 +84,8 @@ int main(int argc, char** argv) {
     Options options;
     options.max_memory_bytes = 256ull * 1024 * 1024;
     options.max_buffer_points = 1000000;
-    options.checkpoint_points = 1000000;
-    options.background_expiration_checkpoint = false;
+    options.flush_points = 1000000;
+    options.background_maintenance = false;
     auto db = DB::open(dir.string(), options);
     std::vector<Point> seed;
     for (int i = 0; i < kWriters; ++i) seed.push_back({10000u + uint64_t(i), 0, 0.0});

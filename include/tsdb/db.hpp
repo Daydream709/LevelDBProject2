@@ -12,18 +12,23 @@ using Version = uint64_t;
 struct Options {
   size_t max_memory_bytes = 448 * 1024 * 1024;
   size_t max_buffer_points = 262144;
-  size_t checkpoint_points = 131072;
-  size_t checkpoint_read_records = 1024;
+  size_t flush_points = 131072;
+  size_t max_frozen_generations = 2;
+  size_t max_pending_flush_bytes = 128 * 1024 * 1024;
+  int64_t time_window_ticks = 1000000;
+  size_t segment_target_bytes = 16 * 1024 * 1024;
+  size_t compaction_trigger_files = 8;
+  size_t compaction_backpressure_files = 16;
+  size_t compaction_max_input_bytes = 64 * 1024 * 1024;
   size_t max_active_queries = 32;
   size_t max_query_series = 65536;
   size_t max_active_query_series = 160000;
   size_t max_active_query_heads = 1048576;
   size_t max_series = 1000000;
   size_t max_segment_index_entries = 8000000;
-  bool full_rewrite_checkpoints = false;
-  bool background_expiration_checkpoint = true;
+  size_t segment_block_cache_bytes = 16 * 1024 * 1024;
   bool group_commit = true;
-  bool serialize_disk_reads = false; // Comparison mode for the old query lock.
+  bool background_maintenance = true;
 };
 struct RecoveryStats {
   uint64_t wal_size_bytes = 0;
@@ -38,13 +43,32 @@ struct RecoveryStats {
 struct Metrics {
   size_t buffered_points;
   bool checkpoint_running;
+  bool compaction_running;
   uint64_t completed_checkpoints;
+  uint64_t completed_flushes;
+  uint64_t flush_microseconds;
+  uint64_t flush_bytes_written;
+  uint64_t completed_compactions;
+  uint64_t compaction_microseconds;
+  uint64_t compaction_bytes_read;
+  uint64_t compaction_bytes_written;
+  size_t segment_files;
+  size_t segment_bytes_pending_compaction;
+  size_t frozen_generations;
+  uint64_t write_backpressure_events;
+  size_t time_windows;
   uint64_t segment_bytes_written;
   uint64_t checkpoint_segment_read_requests;
   uint64_t checkpoint_segment_read_bytes;
+  size_t segment_block_cache_bytes;
+  uint64_t segment_block_cache_hits;
+  uint64_t segment_block_cache_misses;
+  uint64_t segment_block_cache_evictions;
   uint64_t expired_points_filtered;
   uint64_t write_transactions_during_checkpoint;
   uint64_t queries_started_during_checkpoint;
+  uint64_t write_transactions_during_compaction;
+  uint64_t queries_started_during_compaction;
   uint64_t wal_syncs;
   uint64_t wal_synced_transactions;
   uint64_t wal_max_group;
@@ -87,6 +111,9 @@ class DB {
   Version expire_before(int64_t cutoff);
   // Wait for a global checkpoint; file I/O runs without holding the write mutex.
   void checkpoint();
+  // Flushes pending writes and compacts every window that has reached its
+  // configured file-count trigger.
+  void compact();
   Metrics metrics() const;
   size_t pending_writes() const;
   RecoveryStats recovery_stats() const;
@@ -96,5 +123,6 @@ class DB {
   explicit DB(std::shared_ptr<State> state);
   std::shared_ptr<State> state_;
   std::thread worker_;
+  std::thread compaction_worker_;
 };
 }

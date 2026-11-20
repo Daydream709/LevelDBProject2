@@ -26,7 +26,7 @@ int main() {
              ("tsdb-commit-visibility-" + std::to_string(getpid()));
   fs::remove_all(dir);
   Options options;
-  options.background_expiration_checkpoint = false;
+  options.background_maintenance = false;
   auto db = DB::open(dir.string(), options);
   assert(db->put({1, 10, 10}) == 1);
 

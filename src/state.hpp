@@ -45,53 +45,47 @@ using internal::get64;
 using internal::crc;
 using namespace internal;
 struct Segment {
- int fd=-1; Version version=0; bool has_cutoff=false; int64_t cutoff=0;
+ static constexpr size_t block_points=256;
+ int fd=-1;uint64_t file_id=0;int64_t window_id=0,time_window_ticks=0,min_timestamp=0,max_timestamp=0;Version min_version=0,max_version=0;uint64_t file_bytes=0;
  IndexReservation reservation;
- // The on-disk index is sorted and immutable after loading. Keeping it packed
- // avoids one allocation per entry while retaining logarithmic lookup.
+ // Both indexes are packed and immutable. Series entries identify a contiguous
+ // run of 256-point columnar blocks; block bounds let scans seek by time.
  std::vector<std::pair<uint64_t,SegmentEntry>> index;
+ std::vector<SegmentBlock> blocks;
  ~Segment(){if(fd>=0)::close(fd);}
  const SegmentEntry* find_index(uint64_t id) const {
   auto it=std::lower_bound(index.begin(),index.end(),id,[](const auto& entry,uint64_t key){return entry.first<key;});
   return it!=index.end()&&it->first==id?&it->second:nullptr;
  }
- Item decode(const uint8_t* b) const {
-   if(get32(b+24)!=crc(b,24)) fail("segment record checksum error");
-   auto tbits=get64(b),vbits=get64(b+8);Item item;std::memcpy(&item.t,&tbits,8);std::memcpy(&item.v,&vbits,8);item.version=get64(b+16);
-   if(item.version==0||item.version>version) fail("invalid segment record version");
-   return item;
- }
- Item read(const SegmentEntry& e,uint64_t i) const {
-   if(i>=e.count) fail("segment index out of bounds");
-   uint8_t b[28];if(read_at(fd,b,sizeof b,off_t(e.offset+i*28))!=sizeof b)fail("truncated segment record");return decode(b);
- }
- template<class F>void for_each(const SegmentEntry& e,size_t block_records,std::vector<uint8_t>& scratch,uint64_t& requests,uint64_t& bytes,F&& consume) const {
-   for(uint64_t i=0;i<e.count;){size_t n=size_t(std::min<uint64_t>(block_records,e.count-i));scratch.resize(n*28);++requests;
-    size_t got=read_at(fd,scratch.data(),scratch.size(),off_t(e.offset+i*28));bytes+=got;if(got!=scratch.size())fail("truncated segment record block");
-    for(size_t j=0;j<n;++j)consume(decode(scratch.data()+j*28));
-    i+=n;
-   }
+ size_t read_block(const SegmentEntry&,uint64_t,std::array<Item,block_points>&,uint64_t* requests=nullptr,uint64_t* bytes=nullptr) const;
+ uint64_t lower_bound(const SegmentEntry&,int64_t,std::array<Item,block_points>&,size_t&,SegmentBlockCache* cache=nullptr,std::shared_ptr<DecodedBlock>* cached=nullptr,uint64_t* requests=nullptr,uint64_t* bytes=nullptr) const;
+ template<class F>void for_each(const SegmentEntry& e,std::array<Item,block_points>& scratch,uint64_t* requests,uint64_t* bytes,F&& consume) const {
+  for(uint64_t block=0;block<e.block_count;++block){size_t n=read_block(e,block,scratch,requests,bytes);for(size_t i=0;i<n;++i)consume(scratch[i]);}
  }
 };
-std::shared_ptr<Segment> load_segment(const std::string&, Version, size_t, const std::shared_ptr<IndexBudget>&, IndexReservation* reserved=nullptr);
-std::string segment_path(const std::string&, Version);
-struct SegmentRef {std::shared_ptr<Segment> segment;uint32_t level;};
+std::shared_ptr<Segment> load_segment(const std::string&,uint64_t,size_t,const std::shared_ptr<IndexBudget>&,IndexReservation* reserved=nullptr);
+std::string segment_path(const std::string&,uint64_t);
+struct SegmentRef {std::shared_ptr<Segment> segment;uint32_t level=0;};
 struct BatchSeries {uint64_t id;int64_t first,last;};
-struct Manifest {Version version=0;bool has_cutoff=false;int64_t cutoff=0;std::vector<SegmentRef> segments;};
-Manifest load_manifest(const std::string&, size_t, const std::shared_ptr<IndexBudget>&);
-std::vector<uint8_t> encode_manifest(Version, bool, int64_t, const std::vector<SegmentRef>&);
+struct Manifest {
+ Version version=0;bool has_cutoff=false;int64_t cutoff=0,time_window_ticks=0;uint64_t next_file_id=1;
+ std::vector<SegmentRef> segments;std::unordered_map<uint64_t,int64_t> high;
+};
+Manifest load_manifest(const std::string&,int64_t,size_t,const std::shared_ptr<IndexBudget>&);
+std::vector<uint8_t> encode_manifest(Version,bool,int64_t,int64_t,uint64_t,const std::vector<SegmentRef>&,const std::unordered_map<uint64_t,int64_t>&);
+int64_t window_id(int64_t,int64_t);
 
 }
 using namespace internal;
 struct DB::State {
- std::mutex mu; std::mutex checkpoint_mu,wal_mu; std::condition_variable background_cv,commit_cv;
+ std::mutex mu; std::mutex checkpoint_mu,compaction_mu,wal_mu; std::condition_variable background_cv,compaction_cv,commit_cv,maintenance_cv;
  std::mutex query_mu;size_t active_queries=0,active_query_series=0,active_query_heads=0,max_active_queries=0,max_query_series=0,max_active_query_series=0,max_active_query_heads=0;
- bool background_requested=false,background_stop=false,checkpoint_running=false,index_retry_waiting=false,commit_pending=false;uint64_t background_index_capacity_failures=0;
- std::string background_error;size_t checkpoint_points=0,checkpoint_read_records=1024;bool group_commit=true,serialize_disk_reads=false;uint64_t wal_syncs=0,wal_synced_transactions=0,wal_max_group=0,wal_sync_microseconds=0,queue_requests=0,queue_wait_microseconds=0,max_queue_wait_microseconds=0;bool full_rewrite=false,background_expiration=true,checkpoint_has_cutoff=false;int64_t checkpoint_cutoff=0;uint64_t completed_checkpoints=0,segment_bytes_written=0,checkpoint_segment_read_requests=0,checkpoint_segment_read_bytes=0,expired_points_filtered=0,write_transactions_during_checkpoint=0,queries_started_during_checkpoint=0;RecoveryStats recovery;
- std::shared_ptr<MemoryBudget> memory=std::make_shared<MemoryBudget>();MemoryCharge high_memory;
+ bool background_requested=false,compaction_requested=false,background_stop=false,checkpoint_running=false,compaction_running=false,index_retry_waiting=false,checkpoint_index_retry_waiting=false,compaction_index_retry_waiting=false,commit_pending=false;uint64_t background_index_capacity_failures=0;
+ std::string background_error;size_t flush_points=0,max_frozen_generations=0,max_pending_flush_bytes=0;int64_t time_window_ticks=1000000;size_t segment_target_bytes=0,compaction_trigger_files=0,compaction_backpressure_files=0,compaction_max_input_bytes=0;bool group_commit=true,background_maintenance=true,checkpoint_has_cutoff=false;int64_t checkpoint_cutoff=0;uint64_t completed_checkpoints=0,completed_flushes=0,flush_microseconds=0,flush_bytes_written=0,completed_compactions=0,compaction_microseconds=0,compaction_bytes_read=0,compaction_bytes_written=0,segment_bytes_written=0,checkpoint_segment_read_requests=0,checkpoint_segment_read_bytes=0,expired_points_filtered=0,write_transactions_during_checkpoint=0,queries_started_during_checkpoint=0,write_transactions_during_compaction=0,queries_started_during_compaction=0,write_backpressure_events=0,wal_syncs=0,wal_synced_transactions=0,wal_max_group=0,wal_sync_microseconds=0,queue_requests=0,queue_wait_microseconds=0,max_queue_wait_microseconds=0;RecoveryStats recovery;
+ std::shared_ptr<MemoryBudget> memory=std::make_shared<MemoryBudget>();SegmentBlockCache segment_block_cache;MemoryCharge high_memory,checkpoint_high_memory;
  std::shared_ptr<BufferBudget> budget=std::make_shared<BufferBudget>();std::shared_ptr<IndexBudget> index_budget=std::make_shared<IndexBudget>(); size_t max_series=0; int fd=-1; int lock_fd=-1; bool failed=false; Version version=0; bool has_cutoff=false; int64_t cutoff=0;
  std::string directory; std::shared_ptr<Series> series; std::vector<std::shared_ptr<Series>> frozen;
- std::unordered_map<uint64_t,int64_t> high;std::vector<SegmentRef> segments;Version checkpoint_version=0;
+ std::unordered_map<uint64_t,int64_t> high,checkpoint_high;std::vector<SegmentRef> segments;Version checkpoint_version=0;uint64_t next_file_id=1;
  struct Request {
   uint8_t type;const std::vector<Point>* points;int64_t cutoff;Version result=0;std::exception_ptr error;bool done=false,ready=false;
   std::chrono::steady_clock::time_point enqueued;uint64_t wait_us=0;
@@ -101,7 +95,7 @@ struct DB::State {
  std::mutex queue_mu;std::condition_variable queue_cv;std::deque<Request*> queue;size_t queued_points=0;bool queue_active=false;bool test_group_pause_used=false;
  Version submit(uint8_t type,const std::vector<Point>* points,int64_t cutoff);
  void process_group(Request** requests,size_t count) noexcept;
- void retry_index_checkpoint(){std::lock_guard<std::mutex> lock(mu);if(index_retry_waiting&&!background_stop){index_retry_waiting=false;background_requested=true;background_cv.notify_one();}}
+ void retry_index_checkpoint(){std::lock_guard<std::mutex> lock(mu);if(index_retry_waiting&&!background_stop){index_retry_waiting=false;checkpoint_index_retry_waiting=false;compaction_index_retry_waiting=false;background_requested=true;compaction_requested=true;background_cv.notify_one();compaction_cv.notify_one();}}
  ~State(){ if(fd>=0) ::close(fd); if(lock_fd>=0) ::close(lock_fd); }
  void apply(uint8_t type, Version ver, const uint8_t* p,size_t len,const std::vector<BatchSeries>* validated=nullptr) {
    if(ver!=version+1 || version==std::numeric_limits<Version>::max()) fail("WAL version discontinuity");

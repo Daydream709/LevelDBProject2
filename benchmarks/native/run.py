@@ -24,7 +24,7 @@ import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = ROOT / "benchmarks/native/config.json"
-BUILD = ROOT / "build"
+BUILD = pathlib.Path(os.environ.get("TSDB_NATIVE_BUILD_DIR", ROOT / "build")).expanduser().resolve()
 
 
 def read_json(path: pathlib.Path):
@@ -55,6 +55,38 @@ def git_output(*args: str) -> str:
         return subprocess.check_output(["git", *args], cwd=ROOT, text=True, stderr=subprocess.DEVNULL).strip()
     except Exception:
         return "unavailable"
+
+
+def source_tree_hash() -> str:
+    excluded = {".git", ".agents", ".codex", ".aws", "build", "results", "baselines", "Testing", "__pycache__"}
+    digest_value = hashlib.sha256()
+    for path in sorted(ROOT.rglob("*")):
+        if not path.is_file() or any(part in excluded for part in path.relative_to(ROOT).parts):
+            continue
+        relative = path.relative_to(ROOT).as_posix()
+        digest_value.update(relative.encode())
+        digest_value.update(b"\0")
+        try:
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest_value.update(chunk)
+        except OSError:
+            continue
+    return digest_value.hexdigest()
+
+
+def source_commit() -> str:
+    marker = ROOT / "SOURCE_REVISION"
+    if marker.is_file():
+        return marker.read_text().strip()
+    return git_output("rev-parse", "HEAD")
+
+
+def bundled_tool(name: str) -> str | None:
+    local = pathlib.Path.home() / ".local/OpenCilk-2.0.0-x86_64-Linux-Ubuntu-20.04/bin" / name
+    if local.is_file():
+        return str(local)
+    return shutil.which(name)
 
 
 def command_output(command: list[str]) -> str:
@@ -171,6 +203,43 @@ def limit_validation_errors(limits, budget):
     return errors
 
 
+def classify_memory_sample(resource, failcnt_start, events_start, memory_limit):
+    """Separate successful reclaim at the hard limit from overrun or OOM.
+
+    cgroup v1 memory.failcnt and cgroup v2 memory.events:max count charges
+    that caused the controller to reclaim. They do not by themselves mean the
+    hard limit was exceeded or that the workload entered OOM. Keep them as
+    pressure evidence while failing on an observed overrun or OOM.
+    """
+    events = resource.get("memory_events", {}) or {}
+    events_start = events_start or {}
+    event_deltas = {key: int(value) - int(events_start.get(key, 0))
+                    for key, value in events.items()
+                    if int(value) > int(events_start.get(key, 0))}
+    failcnt = resource.get("memory_failcnt")
+    failcnt_delta = 0
+    if failcnt is not None and failcnt_start is not None:
+        failcnt_delta = max(0, int(failcnt) - int(failcnt_start))
+    current = resource.get("memory_current_bytes")
+    peak = resource.get("memory_peak_bytes")
+    telemetry_missing = current is None or peak is None
+    over_limit = ((current is not None and int(current) > memory_limit) or
+                  (peak is not None and int(peak) > memory_limit))
+    oom_delta = sum(event_deltas.get(key, 0) for key in ("oom", "oom_kill"))
+    oom_active = int(events.get("under_oom", 0)) > 0
+    reclaim_events = failcnt_delta + event_deltas.get("max", 0)
+    return {"fatal": telemetry_missing or over_limit or oom_delta > 0 or oom_active,
+            "telemetry_missing": telemetry_missing,
+            "over_limit": over_limit,
+            "oom_observed": oom_delta > 0 or oom_active,
+            "reclaim_pressure_observed": reclaim_events > 0,
+            "failcnt_delta": failcnt_delta,
+            "event_deltas": event_deltas,
+            "memory_current_bytes": current,
+            "memory_peak_bytes": peak,
+            "memory_limit_bytes": memory_limit}
+
+
 def cgroup_sample(cg):
     if cg["version"] == 2:
         base = cg["path"]
@@ -212,9 +281,17 @@ def cgroup_sample(cg):
             io_stats = (cg["io_path"] / "blkio.throttle.io_service_bytes").read_text().replace("\n", ";").strip()
         except OSError:
             pass
+    oom_events = {}
+    try:
+        for line in (mem / "memory.oom_control").read_text().splitlines():
+            key, value = line.split()
+            if key in ("under_oom", "oom_kill"):
+                oom_events[key] = int(value)
+    except (OSError, ValueError):
+        pass
     return {"memory_current_bytes": read_int(mem / "memory.usage_in_bytes"),
             "memory_peak_bytes": read_int(mem / "memory.max_usage_in_bytes"),
-            "memory_events": {}, "cpu_stat": {**cpu_stats,
+            "memory_events": oom_events, "cpu_stat": {**cpu_stats,
                 "usage_usec": (read_int(cpu / "cpuacct.usage", 0) or 0) // 1000},
             "io_stat": io_stats, "memory_failcnt": read_int(mem / "memory.failcnt")}
 
@@ -266,6 +343,19 @@ def protection_self_check(config):
     low_limits = {"memory_max_bytes": mem - 1, "cpu_quota_cores": expected_cores}
     resource_failure = bool(limit_validation_errors(low_limits, budget))
     resource_ok = not limit_validation_errors(good_limits, budget)
+    v1_reclaim = classify_memory_sample(
+        {"memory_current_bytes": mem, "memory_peak_bytes": mem,
+         "memory_failcnt": 1, "memory_events": {}}, 0, {}, mem)
+    v2_reclaim = classify_memory_sample(
+        {"memory_current_bytes": mem, "memory_peak_bytes": mem,
+         "memory_failcnt": None, "memory_events": {"max": 1}}, None, {"max": 0}, mem)
+    overrun = classify_memory_sample(
+        {"memory_current_bytes": mem + 4096, "memory_peak_bytes": mem + 4096,
+         "memory_failcnt": 0, "memory_events": {}}, 0, {}, mem)
+    oom = classify_memory_sample(
+        {"memory_current_bytes": mem, "memory_peak_bytes": mem,
+         "memory_failcnt": 0, "memory_events": {"oom_kill": 1}}, 0,
+        {"oom_kill": 0}, mem)
     checks = {
         "disk_below_start_requirement": {"expected_status": "failed", "observed_status": "failed" if not passes_start_disk_gate(minimum - 1, minimum) else "passed"},
         "disk_above_start_requirement": {"expected_status": "continue", "observed_status": "continue" if passes_start_disk_gate(minimum, minimum) else "failed"},
@@ -273,15 +363,28 @@ def protection_self_check(config):
         "disk_above_stop_threshold": {"expected_status": "continue", "observed_status": "continue" if disk_ok else "failed"},
         "memory_limit_mismatch": {"expected_status": "failed", "observed_status": "failed" if resource_failure else "passed"},
         "memory_limit_match": {"expected_status": "continue", "observed_status": "continue" if resource_ok else "failed"},
+        "cgroup_v1_reclaim_pressure": {"expected_status": "warning", "observed_status": "warning" if v1_reclaim["reclaim_pressure_observed"] and not v1_reclaim["fatal"] else "failed"},
+        "cgroup_v2_reclaim_pressure": {"expected_status": "warning", "observed_status": "warning" if v2_reclaim["reclaim_pressure_observed"] and not v2_reclaim["fatal"] else "failed"},
+        "memory_over_limit": {"expected_status": "failed", "observed_status": "failed" if overrun["fatal"] else "passed"},
+        "memory_oom": {"expected_status": "failed", "observed_status": "failed" if oom["fatal"] else "passed"},
     }
     passed = all(v["expected_status"] == v["observed_status"] for v in checks.values())
     return {"status": "passed" if passed else "failed", "synthetic_inputs_only": True, "checks": checks}
 
 
 def environment(config_path, config):
+    driver_files = [ROOT / "bench/native_suite.cpp", ROOT / "benchmarks/native/run.py",
+                    ROOT / "benchmarks/native/compare.py", ROOT / "benchmarks/native/config.json"]
+    driver_hash = hashlib.sha256()
+    for path in driver_files:
+        driver_hash.update(path.name.encode())
+        driver_hash.update(b"\0")
+        driver_hash.update(path.read_bytes())
     return {
         "captured_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "git_commit": git_output("rev-parse", "HEAD"),
+        "git_commit": source_commit(),
+        "source_tree_sha256": source_tree_hash(),
+        "benchmark_driver_sha256": driver_hash.hexdigest(),
         "git_status_porcelain": git_output("status", "--short"),
         "platform": platform.platform(),
         "uname": platform.uname()._asdict(),
@@ -289,6 +392,14 @@ def environment(config_path, config):
         "cpuinfo": command_output(["bash", "-lc", "lscpu"]),
         "meminfo": pathlib.Path("/proc/meminfo").read_text() if pathlib.Path("/proc/meminfo").exists() else "unavailable",
         "compiler": command_output(["c++", "--version"]),
+        "build_configuration": {
+            "build_type": "Release",
+            "release_flags": "-O3 -DNDEBUG",
+            "cxx_standard": "C++17",
+            "archiver": bundled_tool("llvm-ar") or shutil.which("ar"),
+            "ranlib": bundled_tool("llvm-ranlib") or shutil.which("ranlib"),
+            "benchmark_driver_sha256": driver_hash.hexdigest(),
+        },
         "cmake": command_output(["cmake", "--version"]),
         "python": sys.version,
         "config_path": str(config_path),
@@ -308,6 +419,37 @@ def percentile(values, fraction):
 
 
 def case_metrics(case_dir: pathlib.Path, command: list[str], stdout_path: pathlib.Path):
+    def add_distribution(target, prefix, column, values):
+        values = [float(value) for value in values if math.isfinite(float(value))]
+        if not values:
+            return
+        target[f"{prefix}.{column}_p50"] = percentile(values, .50)
+        target[f"{prefix}.{column}_p95"] = percentile(values, .95)
+        target[f"{prefix}.{column}_p99"] = percentile(values, .99)
+        target[f"{prefix}.{column}_samples"] = len(values)
+
+    def add_rows(target, prefix, rows, columns):
+        for column in columns:
+            values = []
+            for row in rows:
+                try:
+                    value = float(row[column])
+                    if math.isfinite(value):
+                        values.append(value)
+                except (KeyError, TypeError, ValueError):
+                    continue
+            add_distribution(target, prefix, column, values)
+        elapsed = []
+        points = []
+        for row in rows:
+            try:
+                elapsed.append(float(row["elapsed_us"]))
+                points.append(float(row.get("points", row.get("append_points", 0))))
+            except (KeyError, TypeError, ValueError):
+                continue
+        if elapsed and points and sum(elapsed) > 0 and sum(points) > 0:
+            target[f"{prefix}.points_per_second"] = sum(points) * 1e6 / sum(elapsed)
+
     result = {}
     try:
         raw = stdout_path.read_text(errors="replace").splitlines()
@@ -315,6 +457,13 @@ def case_metrics(case_dir: pathlib.Path, command: list[str], stdout_path: pathli
             line = line.strip()
             if line.startswith("{") and line.endswith("}"):
                 result.update(json.loads(line))
+                nested = result.get("query_metrics")
+                if isinstance(nested, dict):
+                    for cohort, values in nested.items():
+                        if isinstance(values, dict):
+                            for name, value in values.items():
+                                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                                    result[f"query.{cohort}.{name}"] = value
                 break
     except Exception:
         pass
@@ -329,33 +478,58 @@ def case_metrics(case_dir: pathlib.Path, command: list[str], stdout_path: pathli
                 rows = list(reader)
             if not rows:
                 continue
-            numeric = {}
-            for row in rows:
-                for key, value in row.items():
+            columns = reader.fieldnames or []
+            if "scenario" in columns and "pass" in columns:
+                groups = {}
+                for row in rows:
+                    dimensions = (row.get("scenario", ""), row.get("pass", ""))
+                    groups.setdefault(dimensions, []).append(row)
+                for (scenario, access_pass), samples in groups.items():
+                    prefix = f"{result.get('scenario', 'query')}.{scenario}.{access_pass}"
+                    add_rows(result, prefix, samples, ("elapsed_us", "first_row_us", "points", "result_rows"))
+            elif "operation" in columns and "series_count" in columns and "window" in columns:
+                groups = {}
+                for row in rows:
+                    dimensions = (row.get("operation", ""), row.get("series_count", ""),
+                                  row.get("window", ""), row.get("pass", ""))
+                    groups.setdefault(dimensions, []).append(row)
+                for (operation, series_count, window, access_pass), samples in groups.items():
+                    prefix = f"aggregate.{operation}.series_{series_count}.window_{window}.{access_pass}"
+                    add_rows(result, prefix, samples, ("elapsed_us", "first_row_us", "result_rows", "points"))
+            elif "event" in columns:
+                groups = {}
+                for row in rows:
+                    groups.setdefault(row.get("event", "unknown"), []).append(row)
+                for event, samples in groups.items():
+                    prefix = f"expiration.{event}"
+                    add_rows(result, prefix, samples, ("elapsed_us", "directory_bytes", "segment_files",
+                                                       "expired_points_filtered", "visible_points",
+                                                       "segment_bytes_written_delta"))
+            elif "round" in columns:
+                numeric_columns = [column for column in columns if column not in ("round", "background_error")]
+                prefix = result.get("scenario", "maintenance")
+                add_rows(result, prefix, rows, numeric_columns)
+                for row in rows:
                     try:
-                        numeric.setdefault(key, []).append(float(value))
-                    except (TypeError, ValueError):
+                        round_number = int(row["round"])
+                    except (KeyError, TypeError, ValueError):
                         continue
-            for column in ("latency_us", "elapsed_us", "checkpoint_seconds", "foreground_write_seconds", "write_seconds", "first_row_us"):
-                if column in numeric:
-                    result[f"{candidate.stem}_{column}_p50"] = percentile(numeric[column], .50)
-                    result[f"{candidate.stem}_{column}_p95"] = percentile(numeric[column], .95)
-                    result[f"{candidate.stem}_{column}_p99"] = percentile(numeric[column], .99)
-                    result[f"{candidate.stem}_{column}_samples"] = len(numeric[column])
-            if "elapsed_us" in numeric:
-                elapsed_seconds = sum(numeric["elapsed_us"]) / 1e6
-                if elapsed_seconds > 0 and "points" in numeric:
-                    result[f"{candidate.stem}_points_per_second"] = sum(numeric["points"]) / elapsed_seconds
-                if elapsed_seconds > 0:
-                    result[f"{candidate.stem}_operations_per_second"] = len(rows) / elapsed_seconds
-            if "segment_bytes_written_delta" in numeric and "append_points" in numeric:
-                logical_bytes = sum(numeric["append_points"]) * 24.0
-                if logical_bytes:
-                    result[f"{candidate.stem}_segment_write_amplification"] = sum(numeric["segment_bytes_written_delta"]) / logical_bytes
-            if "checkpoint_read_bytes_delta" in numeric and "append_points" in numeric:
-                logical_bytes = sum(numeric["append_points"]) * 24.0
-                if logical_bytes:
-                    result[f"{candidate.stem}_checkpoint_read_amplification"] = sum(numeric["checkpoint_read_bytes_delta"]) / logical_bytes
+                    for column in numeric_columns:
+                        try:
+                            value = float(row[column])
+                            if math.isfinite(value):
+                                result[f"{prefix}.round_{round_number}.{column}"] = value
+                        except (TypeError, ValueError):
+                            continue
+                if "segment_bytes_written_delta" in columns and "append_points" in columns:
+                    logical_bytes = sum(float(row.get("append_points", 0) or 0) for row in rows) * 24.0
+                    if logical_bytes:
+                        result[f"{prefix}.segment_write_amplification"] = sum(
+                            float(row.get("segment_bytes_written_delta", 0) or 0) for row in rows) / logical_bytes
+            else:
+                scenario = result.get("scenario", "samples")
+                numeric_columns = [column for column in columns if column not in ("writer", "success", "error")]
+                add_rows(result, scenario, rows, numeric_columns)
         except (OSError, csv.Error):
             continue
     soak_files = list(case_dir.glob("latency-*.f64le"))
@@ -421,7 +595,12 @@ def case_metrics(case_dir: pathlib.Path, command: list[str], stdout_path: pathli
                         continue
                     sample = json.loads(line)
                     sample_count += 1
-                    for key in ("buffered_points", "completed_checkpoints", "active_queries", "memory_used_bytes", "wal_syncs"):
+                    for key in ("buffered_points", "completed_checkpoints", "completed_flushes", "flush_microseconds",
+                                "flush_bytes_written", "completed_compactions", "compaction_microseconds",
+                                "compaction_bytes_read", "compaction_bytes_written", "segment_files",
+                                "segment_bytes_pending_compaction", "frozen_generations", "write_backpressure_events",
+                                "time_windows", "active_queries", "memory_used_bytes", "wal_syncs",
+                                "background_error_active"):
                         if key in sample:
                             value = float(sample[key])
                             maxima[key] = max(value, maxima.get(key, value))
@@ -464,6 +643,7 @@ def report_document(profile, cases, resource_summary):
             "metric_semantics": {"latency_percentiles": "nearest-rank over all quick/formal samples; six-hour soak uses a systematic sample capped at 10000 records per client file",
                                  "throughput": "completed operations divided by measured workload wall time",
                                  "resource_memory": "cgroup total memory includes process memory and charged file cache",
+                                 "memory_limit_pressure": "reclaim counters are reported as pressure; observed hard-limit overrun, OOM, or missing memory telemetry fails the run",
                                  "process_rss": "sum of current VmRSS for processes in the benchmark cgroup"},
             "resource_summary": resource_summary, "cases": reports}
 
@@ -488,11 +668,13 @@ def refresh_saved_run(output):
 
 
 class Runner:
-    def __init__(self, profile, config_path, output, config):
+    def __init__(self, profile, config_path, output, config, comparison_only=False, paired_round=None):
         self.profile = profile
         self.config_path = config_path
         self.output = output
         self.config = config
+        self.comparison_only = comparison_only
+        self.paired_round = paired_round
         self.profile_config = config["profiles"][profile]
         self.matrix = config["matrix"][profile]
         self.budget = config["resource_budget"]
@@ -506,19 +688,40 @@ class Runner:
         self.peak_rss = 0
         self.peak_memory = 0
         self.peak_disk_used = 0
+        self.max_memory_failcnt = 0
+        self.max_memory_events = {}
+        self.initial_memory_failcnt = None
+        self.initial_memory_events = {}
+        self.output_cache_advised_bytes = 0
+        self.output_cache_advice_calls = 0
+        self._output_cache_advised_sizes = {}
+        self._last_output_cache_advice = 0.0
         self.lowest_disk = disk_free_bytes()
         self.failure = None
         self.summary = {"schema_version": 1, "run_id": output.name, "profile": profile,
                         "status": "running", "config_sha256": hashlib.sha256(config_path.read_bytes()).hexdigest(),
                         "cgroup_limits": self.limits, "cases": self.cases}
         self.save_summary()
-        self.sample_resources()
+        initial_resource, _ = self.sample_resources()
+        self.initial_memory_failcnt = initial_resource.get("memory_failcnt")
+        self.initial_memory_events = dict(initial_resource.get("memory_events", {}))
 
     def save_summary(self):
+        failcnt_delta = 0
+        if self.initial_memory_failcnt is not None:
+            failcnt_delta = max(0, self.max_memory_failcnt - int(self.initial_memory_failcnt))
+        max_events_delta = max(0, self.max_memory_events.get("max", 0) -
+                               int(self.initial_memory_events.get("max", 0)))
         self.summary["cases"] = self.cases
         self.summary["resource_summary"] = {"peak_rss_kib": self.peak_rss, "peak_cgroup_memory_bytes": self.peak_memory,
                                              "peak_disk_used_bytes": self.peak_disk_used,
-                                             "lowest_disk_free_bytes": self.lowest_disk}
+                                             "lowest_disk_free_bytes": self.lowest_disk,
+                                             "cgroup_memory_failcnt": self.max_memory_failcnt,
+                                             "cgroup_memory_events_max": self.max_memory_events,
+                                             "cgroup_memory_reclaim_pressure_events": failcnt_delta + max_events_delta,
+                                             "cgroup_memory_reclaim_pressure_observed": bool(failcnt_delta or max_events_delta),
+                                             "benchmark_output_cache_advised_bytes": self.output_cache_advised_bytes,
+                                             "benchmark_output_cache_advice_calls": self.output_cache_advice_calls}
         write_json(self.output / "summary.json", self.summary)
 
     def sample_resources(self):
@@ -532,6 +735,11 @@ class Runner:
         memory = record.get("memory_current_bytes")
         if memory is not None:
             self.peak_memory = max(self.peak_memory, memory)
+        failcnt = record.get("memory_failcnt")
+        if failcnt is not None:
+            self.max_memory_failcnt = max(self.max_memory_failcnt, failcnt)
+        for key, value in record.get("memory_events", {}).items():
+            self.max_memory_events[key] = max(value, self.max_memory_events.get(key, value))
         self.sample_writer.writerow([f"{time.monotonic()-self.started:.3f}", dt.datetime.now(dt.timezone.utc).isoformat(), memory,
                                      record.get("memory_peak_bytes"), rss, used, free, total,
                                      json.dumps(record.get("cpu_stat", {}), sort_keys=True),
@@ -540,10 +748,46 @@ class Runner:
         self.samples.flush()
         return record, free
 
+    def reclaim_case_output_cache(self, case_dir: pathlib.Path):
+        """Keep raw benchmark samples on disk without letting their page cache
+        consume the database's cgroup memory budget during long workloads.
+        Only clean, already-written case output files are advised away.
+        """
+        if not hasattr(os, "posix_fadvise"):
+            return
+        now = time.monotonic()
+        if now - self._last_output_cache_advice < 10.0:
+            return
+        self._last_output_cache_advice = now
+        candidates = list(case_dir.glob("latency-*.f64le"))
+        candidates.extend(case_dir.glob("engine-metrics.jsonl"))
+        for path in candidates:
+            try:
+                size = path.stat().st_size
+                previous = self._output_cache_advised_sizes.get(str(path), 0)
+                if size - previous < 1024 * 1024:
+                    continue
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+                try:
+                    os.fsync(fd)
+                    current_size = os.fstat(fd).st_size
+                    os.posix_fadvise(fd, 0, current_size, os.POSIX_FADV_DONTNEED)
+                finally:
+                    os.close(fd)
+                self._output_cache_advised_sizes[str(path)] = current_size
+                self.output_cache_advised_bytes += max(0, current_size - previous)
+                self.output_cache_advice_calls += 1
+            except OSError:
+                # Advice is an optimization for benchmark-owned artifacts. A
+                # filesystem that does not support it must not hide DB errors.
+                continue
+
     def run_case(self, case_key, parameters, argv, env=None, timeout=None, category=None):
-        _, start_free = self.sample_resources()
+        start_resource, start_free = self.sample_resources()
         if start_free < int(self.budget["stop_free_bytes"]):
             raise RuntimeError(f"disk free space {start_free} is below stop threshold {self.budget['stop_free_bytes']}")
+        memory_failcnt_start = start_resource.get("memory_failcnt")
+        memory_events_start = dict(start_resource.get("memory_events", {}))
         case_id = f"{case_key}_rep{sum(c['case_key'] == case_key for c in self.cases)+1}"
         case_dir = self.output / "cases" / case_id
         case_dir.mkdir(parents=True, exist_ok=False)
@@ -565,6 +809,7 @@ class Runner:
         write_json(case_dir / "case.json", record)
         self.save_summary()
         start = time.monotonic()
+        last_cache_advice = start
         try:
             with stdout_path.open("wb") as log:
                 proc = subprocess.Popen(command, cwd=ROOT, env=child_env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -580,6 +825,36 @@ class Runner:
                         except subprocess.TimeoutExpired:
                             os.killpg(proc.pid, signal.SIGKILL)
                         raise RuntimeError(f"disk free space {free} is below stop threshold {budget['stop_free_bytes']}")
+                    memory_guard = classify_memory_sample(
+                        resource, memory_failcnt_start, memory_events_start,
+                        int(self.budget["memory_max_bytes"]))
+                    if memory_guard["fatal"]:
+                        elapsed = round(time.monotonic() - start, 6)
+                        os.killpg(proc.pid, signal.SIGTERM)
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                            proc.wait()
+                        evidence = {"case_id": case_id, "case_key": case_key,
+                                    "action": "benchmark process stopped after cgroup memory overrun, OOM, or missing memory telemetry",
+                                    "elapsed_seconds": elapsed,
+                                    "memory_limit_bytes": self.budget["memory_max_bytes"],
+                                    "memory_failcnt_start": memory_failcnt_start,
+                                    "memory_failcnt_at_stop": resource.get("memory_failcnt"),
+                                    "memory_events_start": memory_events_start,
+                                    "memory_events_at_stop": resource.get("memory_events", {}),
+                                    "memory_guard": memory_guard,
+                                    "memory_current_bytes": resource.get("memory_current_bytes"),
+                                    "memory_peak_bytes": resource.get("memory_peak_bytes"),
+                                    "process_rss_kib": process_rss_kib(self.cg),
+                                    "disk_free_bytes_at_stop": free,
+                                    "limits": self.limits}
+                        write_json(self.output / "resource-limit-stop.json", evidence)
+                        raise RuntimeError(f"cgroup memory guard failed: {memory_guard}")
+                    if category == "mixed" and time.monotonic() - last_cache_advice >= 10.0:
+                        self.reclaim_case_output_cache(case_dir)
+                        last_cache_advice = time.monotonic()
                     if timeout is not None and time.monotonic() - start > timeout:
                         os.killpg(proc.pid, signal.SIGTERM)
                         try:
@@ -591,6 +866,12 @@ class Runner:
                 code = proc.returncode
             record["return_code"] = code
             record["duration_seconds"] = round(time.monotonic() - start, 6)
+            final_resource, _ = self.sample_resources()
+            record["memory_guard"] = classify_memory_sample(
+                final_resource, memory_failcnt_start, memory_events_start,
+                int(self.budget["memory_max_bytes"]))
+            if record["memory_guard"]["fatal"]:
+                raise RuntimeError(f"cgroup memory guard failed after case: {record['memory_guard']}")
             record["metrics"] = case_metrics(case_dir, command, stdout_path)
             record["artifacts"]["case_dir"] = str(case_dir.relative_to(self.output))
             if code != 0:
@@ -670,16 +951,15 @@ class Runner:
         seed = int(self.config["seed"])
         raw = self.output / "raw"
         raw.mkdir(exist_ok=True)
-        for full in self.config["checkpoint_modes"][self.profile]:
-            for repetition in range(int(p["repetitions"])):
-                key = f"checkpoint_full{int(full)}"
-                base = self.output / "scratch" / f"{key}_rep{repetition+1}.db"
-                csv_path = raw / f"{key}_rep{repetition+1}.csv"
-                params = {"series": p["series"], "base_timestamps": p["timestamps"], "append_timestamps": max(1, int(p["timestamps"]) // 5),
-                          "rounds": self.matrix["checkpoint_rounds"], "full_rewrite": bool(full), "batch": p["fixture_batch"]}
-                self.run_case(key, params, self.native("checkpoint", base, params["series"], params["base_timestamps"],
-                                                       params["append_timestamps"], params["rounds"], params["batch"], int(full), seed, csv_path),
-                              category="checkpoint", timeout=900)
+        for repetition in range(int(p["repetitions"])):
+            key = "checkpoint_flush_and_compaction"
+            base = self.output / "scratch" / f"{key}_rep{repetition+1}.db"
+            csv_path = raw / f"{key}_rep{repetition+1}.csv"
+            params = {"series": p["series"], "base_timestamps": p["timestamps"], "append_timestamps": max(1, int(p["timestamps"]) // 5),
+                      "rounds": self.matrix["checkpoint_rounds"], "batch": p["fixture_batch"]}
+            self.run_case(key, params, self.native("checkpoint", base, params["series"], params["base_timestamps"],
+                                                   params["append_timestamps"], params["rounds"], params["batch"], seed, csv_path),
+                          category="checkpoint", timeout=900)
 
     def run_expiration(self):
         p = self.profile_config
@@ -725,24 +1005,64 @@ class Runner:
         for reader_count in readers:
             for repetition in range(repetitions):
                 key = f"mixed_4w{reader_count}r"
-                db = self.output / "scratch" / f"{key}_rep{repetition+1}.db"
+                if self.profile == "long":
+                    round_number = self.paired_round or 1
+                    key = f"mixed_4w{reader_count}r_round{round_number}"
+                    db = self.output / "scratch" / "ten-million-point-import.db"
+                else:
+                    db = self.output / "scratch" / f"{key}_rep{repetition+1}.db"
                 result_dir = self.output / "cases" / f"{key}_rep{repetition+1}"
                 seed = 0
                 base_ts = 10 if self.profile != "soak" else int(self.profile_config["timestamps"])
-                fixture_cmd = self.native("fixture", db, 10000, base_ts, 4096, seed, self.budget["engine_memory_mib"])
-                self.run_case(f"{key}_fixture", {"series": 10000, "timestamps": base_ts, "seed": seed}, fixture_cmd,
-                              category="mixed", timeout=900)
+                if self.profile == "long":
+                    base_ts = int(self.profile_config["timestamps"])
+                else:
+                    fixture_cmd = self.native("fixture", db, 10000, base_ts, 4096, seed, self.budget["engine_memory_mib"])
+                    self.run_case(f"{key}_fixture", {"series": 10000, "timestamps": base_ts, "seed": seed}, fixture_cmd,
+                                  category="mixed", timeout=900)
                 metrics = result_dir / "engine-metrics.jsonl"
                 env = {"TSDB_BENCH_MEMORY_MIB": self.budget["engine_memory_mib"],
                        "TSDB_SOAK_READERS": reader_count, "TSDB_SOAK_METRICS_FILE": metrics,
-                       "TSDB_SOAK_CHECKPOINT_POINTS": 16384, "TSDB_SOAK_MAX_BUFFER_POINTS": 65536,
+                       "TSDB_SOAK_FLUSH_POINTS": 16384, "TSDB_SOAK_CHECKPOINT_POINTS": 16384,
+                       "TSDB_SOAK_MAX_BUFFER_POINTS": 65536,
                        "TSDB_SOAK_DISABLE_EXPIRATION": 1}
                 params = {"writers": 4, "readers": reader_count, "seconds": seconds,
-                          "fixture_series": 10000, "fixture_timestamps": base_ts,
-                          "checkpoint_points": 16384, "base_capacity": self.profile != "soak"}
+                          "fixture_series": int(self.profile_config.get("series", 10000)), "fixture_timestamps": base_ts,
+                          "flush_points": 16384, "base_capacity": self.profile != "soak"}
+                if self.profile == "long":
+                    params["paired_round"] = self.paired_round or 1
                 command = [BUILD / "tsdb_soak_bench", db, result_dir, seconds, base_ts, 1, 1, min(5, base_ts - 1)]
                 self.run_case(key, params, command, env=env, timeout=seconds + 900, category="mixed")
                 self.remove_owned(db)
+
+    def run_large_import(self):
+        p = self.profile_config
+        points = int(p["import_points"])
+        series = int(p["series"])
+        writers = int(p.get("import_writers", 4))
+        if writers < 1:
+            raise RuntimeError("long-profile import_writers must be at least 1")
+        timestamps = points // series
+        if series * timestamps != points:
+            raise RuntimeError("large import point count must divide evenly across series")
+        round_number = self.paired_round or 1
+        key = f"initial_import_{points}points_round{round_number}"
+        db = self.output / "scratch" / "ten-million-point-import.db"
+        raw = self.output / "raw" / f"{key}.csv"
+        raw.parent.mkdir(exist_ok=True)
+        params = {"series": series, "timestamps": timestamps, "points": points,
+                  "batch": int(p["fixture_batch"]), "writers": writers, "write_api": "batch",
+                  "group_commit": True, "seed": 0, "final_flush": True,
+                  "paired_round": round_number}
+        env = {"TSDB_BENCH_FINALIZE_IMPORT": 1, "TSDB_BENCH_KEEP_DATABASE": 1,
+               "TSDB_BENCH_PERIODIC_CHECKPOINT_POINTS": int(p.get("import_checkpoint_points", 131072)),
+               "TSDB_BENCH_PERIODIC_BUFFER_POINTS": int(p.get("import_buffer_points", 262144))}
+        params["periodic_checkpoint_points"] = int(p.get("import_checkpoint_points", 131072))
+        params["periodic_buffer_points"] = int(p.get("import_buffer_points", 262144))
+        self.run_case(key, params, self.native("load", db, series, timestamps, params["batch"],
+                                               writers, 1, "batch", 0,
+                                               self.budget["engine_memory_mib"], raw),
+                      env=env, timeout=7200, category="write")
 
     def run_maintenance(self):
         repetitions = int(self.matrix.get("maintenance_repetitions", 0))
@@ -751,13 +1071,13 @@ class Runner:
         for repetition in range(repetitions):
             key = "maintenance_backlog"
             out = self.output / "cases" / f"{key}_rep{repetition+1}"
-            self.run_case(key, {"writers": 4, "readers": 16, "background_checkpoint_backlog": True, "repetition": repetition + 1},
+            self.run_case(key, {"writers": 4, "readers": 16, "background_checkpoint_backlog": True},
                           [BUILD / "tsdb_maintenance_backlog_bench", out], timeout=180, category="checkpoint")
 
     def run_fault_tests(self):
         if self.profile == "soak":
             return
-        regex = "tsdb_(test|model_test|checkpoint_test|expiration_test|expiration_suffix_test|checkpoint_blocks_test|query_mode_test|memory_budget_test|wal_fault_test|checkpoint_fault_test|checkpoint_online_test|checkpoint_concurrent_crash|storage_error_test|expiration_fault_test|group_fault_test|wal_rotate_test)"
+        regex = "^tsdb_"
         command = ["cmake", "-E", "chdir", str(BUILD), "ctest", "--output-on-failure", "-R", regex]
         self.run_case("correctness_and_fault_injection", {"ctest_regex": regex, "fault_phases": True,
                                                            "short_write_enospc_sync_error": True}, command,
@@ -786,7 +1106,10 @@ class Runner:
         (scratch / ".native_bench_owned").write_text(self.output.name + "\n")
         check = protection_self_check(self.config)
         write_json(self.output / "protection_checks.json", check)
-        if self.profile == "soak":
+        if self.profile == "long":
+            self.run_large_import()
+            self.run_mixed()
+        elif self.profile == "soak":
             self.run_mixed()
         else:
             self.run_write_matrix()
@@ -794,16 +1117,20 @@ class Runner:
             self.run_checkpoint()
             self.run_expiration()
             self.run_mixed()
-            self.run_maintenance()
+            if not self.comparison_only:
+                self.run_maintenance()
             self.run_recovery()
-            self.run_fault_tests()
+            if not self.comparison_only:
+                self.run_fault_tests()
         record, free = self.sample_resources()
         if free < int(self.budget["stop_free_bytes"]):
             raise RuntimeError(f"final free space {free} below stop threshold")
-        events = record.get("memory_events", {})
-        failcnt = record.get("memory_failcnt")
-        if int(events.get("max", 0)) or int(events.get("oom", 0)) or int(events.get("oom_kill", 0)) or (failcnt is not None and failcnt > 0):
-            raise RuntimeError(f"cgroup memory limit events detected: events={events}, failcnt={failcnt}")
+        memory_guard = classify_memory_sample(record, self.initial_memory_failcnt,
+                                               self.initial_memory_events,
+                                               int(self.budget["memory_max_bytes"]))
+        self.summary["memory_guard"] = memory_guard
+        if memory_guard["fatal"]:
+            raise RuntimeError(f"cgroup memory guard failed at end of run: {memory_guard}")
         self.remove_owned(scratch)
         self.write_report()
         self.summary["status"] = "passed"
@@ -831,12 +1158,18 @@ class Runner:
 
 BUILD_TARGETS = [
     "tsdb_native_suite_bench", "tsdb_soak_bench", "tsdb_maintenance_backlog_bench",
-    "tsdb_test", "tsdb_model_test", "tsdb_checkpoint_test", "tsdb_expiration_test",
-    "tsdb_expiration_suffix_test", "tsdb_checkpoint_blocks_test", "tsdb_query_mode_test",
-    "tsdb_memory_budget_test", "tsdb_wal_fault_test", "tsdb_checkpoint_fault_test",
-    "tsdb_checkpoint_online_test", "tsdb_checkpoint_concurrent_crash", "tsdb_storage_error_test",
-    "tsdb_expiration_fault_test", "tsdb_group_fault_test", "tsdb_wal_rotate_test",
+    "tsdb_test", "tsdb_model_test", "tsdb_checkpoint_test", "tsdb_levels_test", "tsdb_expiration_test",
+    "tsdb_expiration_level_test", "tsdb_expiration_noop_test", "tsdb_expiration_suffix_test",
+    "tsdb_expiration_suffix_matrix_test", "tsdb_checkpoint_blocks_test", "tsdb_time_window_backend_test",
+    "tsdb_many_series_test", "tsdb_query_mode_test", "tsdb_query_budget_test", "tsdb_flat_index_test",
+    "tsdb_memory_budget_test", "tsdb_budget_test", "tsdb_series_budget_test", "tsdb_index_budget_test",
+    "tsdb_index_retry_test", "tsdb_wal_fault_test", "tsdb_checkpoint_fault_test", "tsdb_checkpoint_online_test",
+    "tsdb_checkpoint_concurrent_crash", "tsdb_storage_error_test", "tsdb_expiration_fault_test",
+    "tsdb_expiration_suffix_fault_test", "tsdb_levels_fault_test", "tsdb_group_test", "tsdb_group_fault_test",
+    "tsdb_slow_query_test", "tsdb_commit_visibility_test", "tsdb_shard_parallel_test", "tsdb_wal_rotate_test",
+    "tsdb_mixed_io_failure_test",
 ]
+COMPARISON_BUILD_TARGETS = ["tsdb_native_suite_bench", "tsdb_soak_bench"]
 
 
 def create_output(requested=None):
@@ -866,8 +1199,18 @@ def launcher(args):
                                               "error": "start disk-space gate failed before build",
                                               "free_bytes": free_before_build, "output": str(output)})
         return 1
-    build_cmd = ["cmake", "-S", str(ROOT), "-B", str(BUILD)]
-    build_targets = ["cmake", "--build", str(BUILD), "--target", *BUILD_TARGETS, "-j2"]
+    build_type = "Release"
+    cmake_binutils = pathlib.Path.home() / ".local/OpenCilk-2.0.0-x86_64-Linux-Ubuntu-20.04/bin"
+    cmake_options = ["-DCMAKE_BUILD_TYPE=" + build_type]
+    llvm_ar = cmake_binutils / "llvm-ar"
+    llvm_ranlib = cmake_binutils / "llvm-ranlib"
+    if llvm_ar.is_file() and llvm_ranlib.is_file():
+        cmake_options += [f"-DCMAKE_AR={llvm_ar}", f"-DCMAKE_RANLIB={llvm_ranlib}",
+                          f"-DCMAKE_CXX_COMPILER_AR={llvm_ar}",
+                          f"-DCMAKE_CXX_COMPILER_RANLIB={llvm_ranlib}"]
+    build_cmd = ["cmake", "-S", str(ROOT), "-B", str(BUILD), *cmake_options]
+    targets = COMPARISON_BUILD_TARGETS if args.comparison_only else BUILD_TARGETS
+    build_targets = ["cmake", "--build", str(BUILD), "--target", *targets, "-j2"]
     build_env = os.environ.copy()
     bundled_binutils_lib = pathlib.Path.home() / ".local/toolroot/usr/lib/x86_64-linux-gnu"
     if bundled_binutils_lib.exists():
@@ -888,7 +1231,9 @@ def launcher(args):
         "build_command": build_targets,
         "ld_library_path": build_env.get("LD_LIBRARY_PATH", ""),
         "cmake_ar": "see environment.json build_cache",
-        "target_list": BUILD_TARGETS,
+        "target_list": targets,
+        "comparison_only": args.comparison_only,
+        "build_type": build_type,
     })
     if not passes_start_disk_gate(disk_free_bytes(), int(config["resource_budget"]["minimum_start_free_bytes"])):
         write_json(output / "summary.json", {"schema_version": 1, "profile": args.profile, "status": "failed",
@@ -902,6 +1247,12 @@ def launcher(args):
     gid = os.getgid()
     run_command = ["python3", str(ROOT / "benchmarks/native/run.py"), "--inside", args.profile,
                    "--config", str(config_path), "--output", str(output)]
+    if args.comparison_only:
+        run_command.append("--comparison-only")
+    if args.build_dir:
+        run_command += ["--build-dir", str(BUILD)]
+    if args.paired_round:
+        run_command += ["--paired-round", str(args.paired_round)]
     systemd = ["systemd-run", "--system", "--wait", "--pipe", "--collect", f"--unit={unit}",
                f"--uid={uid}", f"--gid={gid}", "--property=MemoryAccounting=yes", "--property=CPUAccounting=yes",
                f"--property=MemoryMax={config['resource_budget']['memory_max_bytes']}",
@@ -938,14 +1289,24 @@ def launcher(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("profile", nargs="?", choices=["quick", "formal", "soak"])
+    parser.add_argument("profile", nargs="?", choices=["quick", "formal", "long", "soak"])
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
     parser.add_argument("--output")
-    parser.add_argument("--inside", choices=["quick", "formal", "soak"], help=argparse.SUPPRESS)
+    parser.add_argument("--build-dir", help="use a separate CMake build directory")
+    parser.add_argument("--comparison-only", action="store_true",
+                        help="run only scenarios supported by both the old and new backends")
+    parser.add_argument("--paired-round", type=int, choices=[1, 2, 3],
+                        help="label an alternating long-profile comparison round")
+    parser.add_argument("--inside", choices=["quick", "formal", "long", "soak"], help=argparse.SUPPRESS)
     parser.add_argument("--check-protection", action="store_true", help="run synthetic guard classification checks")
     parser.add_argument("--refresh-run", help="recompute metrics/reports from an existing passed run's saved raw data")
     args = parser.parse_args()
     try:
+        global BUILD
+        if args.build_dir:
+            BUILD = pathlib.Path(args.build_dir).expanduser().resolve()
+        if args.paired_round and (args.profile or args.inside) != "long":
+            raise RuntimeError("--paired-round is only valid for the long profile")
         config_path = pathlib.Path(args.config).resolve()
         config = read_json(config_path)
         if args.refresh_run:
@@ -962,7 +1323,8 @@ def main():
                 raise RuntimeError("output path must be within the workspace")
             runner = None
             try:
-                runner = Runner(args.inside, config_path, output, config)
+                runner = Runner(args.inside, config_path, output, config,
+                                args.comparison_only, args.paired_round)
                 runner.run()
                 return 0
             except Exception as exc:

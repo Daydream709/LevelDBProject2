@@ -31,8 +31,8 @@ int main(){
  // Corrupt segment data before opening a cursor; failed construction must
  // return every partially reserved query byte.
  db->checkpoint();
- std::filesystem::path segment;for(const auto& e:std::filesystem::directory_iterator(dir))if(e.path().filename().string().rfind("SEG-",0)==0)segment=e.path();
- assert(!segment.empty());std::fstream file(segment,std::ios::in|std::ios::out|std::ios::binary);assert(file);file.seekg(48+2*36+8);char ch;file.read(&ch,1);assert(file);ch^=1;file.seekp(48+2*36+8);file.write(&ch,1);file.flush();assert(file);
+ std::filesystem::path segment;for(const auto& e:std::filesystem::directory_iterator(dir))if(e.path().filename().string().rfind("SEG4-",0)==0)segment=e.path();
+ assert(!segment.empty());std::fstream file(segment,std::ios::in|std::ios::out|std::ios::binary);assert(file);file.seekg(136);char ch;file.read(&ch,1);assert(file);ch^=1;file.seekp(136);file.write(&ch,1);file.flush();assert(file);
  auto corrupt_query_memory_before=db->metrics().memory_used_bytes;fails([&]{db->scan({1},0,2);},"checksum");assert(db->metrics().active_queries==0&&db->metrics().memory_used_bytes==corrupt_query_memory_before);
  db.reset();std::filesystem::remove_all(dir);
  auto dir2=std::filesystem::temp_directory_path()/("tsdb-query-heads-"+std::to_string(getpid()));std::filesystem::remove_all(dir2);
@@ -40,7 +40,7 @@ int main(){
  multi->put({7,1,1});multi->checkpoint();multi->put({7,2,2});
  // One series in two generations needs two heads, and a partial reservation
  // from the failed constructor must be returned.
- auto head_budget_before=multi->metrics().memory_used_bytes;fails([&]{multi->scan({7},0,3);},"merge head capacity");assert(multi->metrics().active_query_heads==0&&multi->metrics().active_queries==0);assert(multi->metrics().memory_used_bytes==head_budget_before);
+ auto head_budget_before=multi->metrics().memory_used_bytes;auto cache_before=multi->metrics().segment_block_cache_bytes;fails([&]{multi->scan({7},0,3);},"merge head capacity");assert(multi->metrics().active_query_heads==0&&multi->metrics().active_queries==0);auto failed_query_metrics=multi->metrics();assert(failed_query_metrics.memory_used_bytes-head_budget_before==failed_query_metrics.segment_block_cache_bytes-cache_before);
  auto one=multi->scan({7},2,3);assert(multi->metrics().active_query_heads==1);
  fails([&]{multi->scan({7},2,3);},"merge head capacity");one->close();assert(multi->metrics().active_query_heads==0);
  auto retry=multi->scan({7},2,3);assert(retry->next(p)&&p.timestamp==2);assert(!retry->next(p));assert(multi->metrics().active_query_heads==0);

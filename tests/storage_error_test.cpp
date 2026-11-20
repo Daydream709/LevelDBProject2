@@ -13,7 +13,7 @@ namespace fs=std::filesystem;
 template<class F> static void must_fail(F f){bool failed=false;try{f();}catch(const std::exception&){failed=true;}assert(failed);}
 static size_t count(DB& db){auto cursor=db.scan({1,2,3},-10,100);Point point;size_t n=0;while(cursor->next(point))++n;return n;}
 static void run_checkpoint_enospc(const fs::path& dir,const char* bytes){
- Options options;options.background_expiration_checkpoint=false;
+ Options options;options.background_maintenance=false;
  auto db=DB::open(dir.string(),options);db->write_batch({{1,1,1},{2,1,2}});
  setenv("TSDB_TEST_ENOSPC_AFTER",bytes,1);must_fail([&]{db->checkpoint();});unsetenv("TSDB_TEST_ENOSPC_AFTER");
  assert(count(*db)==2);db->checkpoint();db.reset();
@@ -27,7 +27,7 @@ int main(){
  // Force every WAL, segment, manifest, and positional index write through
  // repeated successful short writes, then verify the durable database.
  auto short_dir=base/"short-writes";setenv("TSDB_TEST_SHORT_WRITE_MAX","7",1);
- Options options;options.background_expiration_checkpoint=false;
+ Options options;options.background_maintenance=false;
  auto db=DB::open(short_dir.string(),options);db->write_batch({{1,1,1},{1,2,2},{2,1,3}});db->checkpoint();db.reset();
  db=DB::open(short_dir.string(),options);assert(count(*db)==3);db.reset();unsetenv("TSDB_TEST_SHORT_WRITE_MAX");
 

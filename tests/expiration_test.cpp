@@ -1,23 +1,101 @@
 #include "tsdb/db.hpp"
 #include <cassert>
-#include <cmath>
 #include <chrono>
-#include <thread>
-#include <cstdint>
+#include <cmath>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
-using namespace tsdb;namespace fs=std::filesystem;
-template<class F>void must_fail(F f){bool failed=false;try{f();}catch(...){failed=true;}assert(failed);}
-uint64_t u64(const unsigned char* p){uint64_t x=0;for(int i=0;i<8;++i)x|=uint64_t(p[i])<<(8*i);return x;}
-int main(){auto dir=fs::temp_directory_path()/("tsdb-expiration-"+std::to_string(getpid()));fs::remove_all(dir);Options opt;opt.full_rewrite_checkpoints=true;auto db=DB::open(dir.string(),opt);auto sid=std::numeric_limits<uint64_t>::max();
- std::vector<Point> batch;for(int i=0;i<100;++i){batch.push_back({1,i,double(i)});batch.push_back({2,i,double(i)});}batch.push_back({sid,std::numeric_limits<int64_t>::min(),-0.0});db->write_batch(batch);db->checkpoint();auto old=db->scan({1,2,sid},std::numeric_limits<int64_t>::min(),100);auto before=fs::file_size(dir/"SEG-1");assert(db->expire_before(90)==2);db->checkpoint();auto after=fs::file_size(dir/"SEG-2");assert(before-after==181*28);assert(db->metrics().expired_points_filtered==181);assert(!fs::exists(dir/"SEG-1"));
- // Fully expired series still has an index-only historical high timestamp.
- {std::ifstream f(dir/"SEG-2",std::ios::binary);unsigned char h[48];f.read(reinterpret_cast<char*>(h),48);assert(h[4]==3);auto off=u64(h+36);assert(off==48);f.seekg(off);bool found=false;for(int i=0;i<3;++i){unsigned char e[36];f.read(reinterpret_cast<char*>(e),36);if(u64(e)==sid){found=true;assert(u64(e+16)==0);assert(u64(e+24)==uint64_t(std::numeric_limits<int64_t>::min()));}}assert(found);}
- Point p;int n=0;while(old->next(p)){if(n==0)assert(p.series_id==sid&&std::signbit(p.value));++n;}assert(n==201);old->close();auto current=db->scan({1,2,sid},0,100);n=0;while(current->next(p)){assert(p.timestamp>=90);++n;}assert(n==20);current->close();db.reset();db=DB::open(dir.string(),opt);must_fail([&]{db->put({1,99,0});});must_fail([&]{db->put({sid,89,0});});assert(db->put({sid,90,1})==3);db->checkpoint();db.reset();db=DB::open(dir.string(),opt);current=db->scan({sid},0,100);assert(current->next(p)&&p.timestamp==90);assert(!current->next(p));current->close();db.reset();fs::remove_all(dir);
- // Expiration independently schedules background physical cleanup on an idle DB.
- dir=fs::temp_directory_path()/("tsdb-expiration-auto-"+std::to_string(getpid()));fs::remove_all(dir);db=DB::open(dir.string());db->write_batch({{1,0,0},{1,1,1},{1,2,2}});db->checkpoint();auto snapshot=db->scan({1},0,3);db->expire_before(2);auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(db->metrics().completed_checkpoints<2||fs::exists(dir/"SEG-1")){assert(std::chrono::steady_clock::now()<deadline);std::this_thread::sleep_for(std::chrono::milliseconds(2));}assert(!fs::exists(dir/"SEG-1"));n=0;while(snapshot->next(p))++n;assert(n==3);snapshot->close();db.reset();db=DB::open(dir.string());current=db->scan({1},0,3);assert(current->next(p)&&p.timestamp==2);assert(!current->next(p));current->close();db.reset();fs::remove_all(dir);
+
+using namespace tsdb;
+namespace fs = std::filesystem;
+
+static size_t segment_count(const fs::path& dir) {
+  size_t count = 0;
+  for (const auto& entry : fs::directory_iterator(dir))
+    if (entry.path().filename().string().rfind("SEG4-", 0) == 0) ++count;
+  return count;
+}
+
+int main() {
+  auto dir = fs::temp_directory_path() / ("tsdb-expiration-" + std::to_string(getpid()));
+  fs::remove_all(dir);
+  Options options;
+  options.time_window_ticks = 5;
+  options.background_maintenance = false;
+  auto db = DB::open(dir.string(), options);
+  const auto extreme = std::numeric_limits<int64_t>::min();
+  std::vector<Point> batch;
+  for (int64_t timestamp = 0; timestamp < 10; ++timestamp) {
+    batch.push_back({1, timestamp, double(timestamp)});
+    batch.push_back({2, timestamp, double(timestamp)});
+  }
+  batch.push_back({std::numeric_limits<uint64_t>::max(), extreme, -0.0});
+  batch.push_back({999, 4, 4.0});
+  db->write_batch(batch);
+  db->checkpoint();
+  assert(segment_count(dir) == 3);
+  auto old = db->scan({1,2,999,std::numeric_limits<uint64_t>::max()}, extreme, 10);
+
+  // The complete windows below the cutoff are removed by flush publication;
+  // the partially expired boundary window is reclaimed by compaction.
+  db->expire_before(7);
+  db->checkpoint();
+  assert(segment_count(dir) == 1);
+  assert(db->metrics().expired_points_filtered == 12);
+  db->compact();
+  assert(segment_count(dir) == 1);
+  assert(db->metrics().expired_points_filtered == 16);
+  Point point;
+  size_t old_count = 0;
+  while (old->next(point)) {
+    if (old_count == 0) assert(point.series_id == std::numeric_limits<uint64_t>::max() && std::signbit(point.value));
+    ++old_count;
+  }
+  assert(old_count == 22);
+  old->close();
+  auto current = db->scan({1,2,999,std::numeric_limits<uint64_t>::max()}, extreme, 10);
+  size_t count = 0;
+  while (current->next(point)) { assert(point.timestamp >= 7); ++count; }
+  assert(count == 6);
+  current->close();
+  db.reset();
+
+  db = DB::open(dir.string(), options);
+  auto recovered = db->scan({1,2,999}, 0, 10);
+  count = 0;
+  while (recovered->next(point)) { assert(point.timestamp >= 7); ++count; }
+  assert(count == 6);
+  recovered->close();
+  bool rejected = false;
+  try { db->put({999, 4, 4.0}); } catch (...) { rejected = true; }
+  assert(rejected);  // Historical high watermarks survive full-window removal.
+  assert(db->put({999, 7, 7.0}) != 0);
+  db->checkpoint();
+  db.reset();
+  fs::remove_all(dir);
+
+  // Expiration schedules nonblocking background flush and boundary cleanup.
+  dir = fs::temp_directory_path() / ("tsdb-expiration-auto-" + std::to_string(getpid()));
+  fs::remove_all(dir);
+  options.background_maintenance = true;
+  db = DB::open(dir.string(), options);
+  db->write_batch({{1,0,0},{1,1,1},{1,2,2}});
+  db->checkpoint();
+  auto snapshot = db->scan({1}, 0, 3);
+  db->expire_before(2);
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (db->metrics().completed_compactions < 1) {
+    assert(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  assert(segment_count(dir) == 1);
+  size_t snapshot_count = 0;
+  while (snapshot->next(point)) ++snapshot_count;
+  assert(snapshot_count == 3);
+  snapshot->close();
+  db.reset();
+  fs::remove_all(dir);
 }

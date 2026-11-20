@@ -66,7 +66,7 @@ for round in 1 2 3; do
       --benchmark-binary "$out/provenance/soak_bench-$shards" \
       --seconds 180 --base-timestamps 10000 --disable-expiration --readers 16 \
       --query-start 1 --short-span 9999 --long-span 9999 \
-      --max-buffer-points 262144 --checkpoint-points 131072 \
+      --max-buffer-points 262144 --flush-points 131072 \
       --rss-limit-mib 480 --min-free-gib 10 \
       --drain-seconds 1800 --recovery-seconds 60 --verify-seconds 1800 \
       --latency-summary-binary build/soak-latency-summary

@@ -14,7 +14,7 @@ static size_t rss_kib(){std::ifstream f("/proc/self/status");std::string line;wh
 static void raise_peak(std::atomic<size_t>& peak,size_t current){size_t old=peak.load();while(current>old&&!peak.compare_exchange_weak(old,current)){}}
 int main(int argc,char** argv){
  if((argc!=2&&argc!=3)||fs::exists(argv[1])||(argc==3&&std::string(argv[2])!="--keep"))return 2;
- constexpr uint64_t count=200000;Options o;o.max_buffer_points=400000;o.checkpoint_points=400000;o.background_expiration_checkpoint=false;
+ constexpr uint64_t count=200000;Options o;o.max_buffer_points=400000;o.flush_points=400000;o.background_maintenance=false;
  auto db=DB::open(argv[1],o);
  for(uint64_t base=0;base<count;base+=40000){std::vector<Point> batch;batch.reserve(40000);for(uint64_t id=base;id<base+40000;++id)batch.push_back({id,1,double(id)});db->write_batch(batch);}
  size_t before=rss_kib();std::atomic<size_t> peak{before};std::atomic<bool> stop{false};

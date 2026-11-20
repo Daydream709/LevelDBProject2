@@ -79,7 +79,7 @@ def main():
         "writers": 4, "readers": 16, "mixed_seconds_per_run": 180,
         "query_start": 1, "query_span_ms": 9999,
         "expiration": "disabled; base remains fixed for full-range query validation",
-        "checkpoint_points": 131072, "max_buffer_points": 262144,
+        "flush_points": 131072, "max_buffer_points": 262144,
         "rss_guard_mib": 480, "free_disk_guard_gib": 10,
         "engine_cpu_policy": "child and engine workers pinned to first four available CPUs",
         "driver_cpu_policy": "separate parent process; not pinned by the harness",

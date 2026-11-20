@@ -63,6 +63,25 @@ struct ResumeOnExit {
   }
 };
 
+struct JoinWorkersOnExit {
+  std::atomic<bool>& stop_writers;
+  std::atomic<bool>& stop_readers;
+  std::array<std::thread, kWriters>& writers;
+  std::array<std::thread, kReaders>& readers;
+  int resume_fd;
+  bool active = true;
+  ~JoinWorkersOnExit() {
+    if (!active) return;
+    stop_writers.store(true, std::memory_order_release);
+    stop_readers.store(true, std::memory_order_release);
+    const char byte = 'x';
+    ssize_t written;
+    do { written = ::write(resume_fd, &byte, 1); } while (written < 0 && errno == EINTR);
+    for (auto& thread : writers) if (thread.joinable()) thread.join();
+    for (auto& thread : readers) if (thread.joinable()) thread.join();
+  }
+};
+
 static void sample(std::ofstream& out, double elapsed, const char* phase, DB& db,
                    const fs::path& dir, const std::array<std::atomic<uint64_t>, kWriters>& tx,
                    const std::atomic<uint64_t>& backpressure,
@@ -80,7 +99,7 @@ static void sample(std::ofstream& out, double elapsed, const char* phase, DB& db
   out << std::fixed << std::setprecision(3) << elapsed << ',' << phase << ','
       << buffered << ',' << db.pending_writes() << ',' << (m.checkpoint_running ? 1 : 0)
       << ',' << m.completed_checkpoints << ',' << total_tx << ','
-      << backpressure.load(std::memory_order_relaxed) << ','
+      << m.write_backpressure_events << ',' << backpressure.load(std::memory_order_relaxed) << ','
       << scans.load(std::memory_order_relaxed) << ',' << wal << ',' << disk << '\n';
   out.flush();
 }
@@ -104,15 +123,15 @@ int main(int argc, char** argv) {
     Options options;
     options.max_memory_bytes = 256ull * 1024 * 1024;
     options.max_buffer_points = kBufferLimit;
-    options.checkpoint_points = kCheckpointPoints;
-    options.background_expiration_checkpoint = false;
+    options.flush_points = kCheckpointPoints;
+    options.background_maintenance = true;
     auto db = DB::open(dir.string(), options);
     ResumeOnExit resume_on_error{resume_pipe[1]};
 
     std::ofstream samples_out(output / "samples.csv");
     if (!samples_out) throw std::runtime_error("could not open sample output");
     samples_out << "elapsed_s,phase,buffered_points,pending_writes,checkpoint_running,"
-                   "completed_checkpoints,successful_transactions,buffer_limit_errors,"
+                   "completed_checkpoints,successful_transactions,write_backpressure_events,buffer_limit_errors,"
                    "scan_queries,wal_bytes,directory_bytes\n";
 
     std::atomic<int> ready{0};
@@ -120,6 +139,8 @@ int main(int argc, char** argv) {
     std::atomic<uint64_t> backpressure{0}, scans{0}, query_errors{0}, unexpected_write_errors{0};
     std::array<std::atomic<uint64_t>, kWriters> transactions{};
     std::array<std::thread, kWriters> writers;
+    std::array<std::thread, kReaders> readers;
+    JoinWorkersOnExit join_workers{stop_writers, stop_readers, writers, readers, resume_pipe[1]};
     std::mutex error_mutex;
     std::string thread_error;
     const std::vector<uint64_t> ids{20000, 20001, 20002, 20003};
@@ -155,7 +176,6 @@ int main(int argc, char** argv) {
       });
     }
 
-    std::array<std::thread, kReaders> readers;
     for (int i = 0; i < kReaders; ++i) {
       readers[i] = std::thread([&] {
         ++ready;
@@ -216,15 +236,15 @@ int main(int argc, char** argv) {
              "checkpoint_paused", *db, dir, transactions, backpressure, scans,
              peak_buffered, peak_wal, peak_dir);
       const Metrics m = db->metrics();
-      if (m.buffered_points >= kBufferLimit && backpressure.load() > 0) {
+      if (m.checkpoint_running && m.write_backpressure_events > 0) {
         reached_backpressure = true;
         break;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    if (!reached_backpressure) throw std::runtime_error("paused checkpoint did not fill the bounded buffer");
+    if (!reached_backpressure) throw std::runtime_error("paused checkpoint did not apply bounded write backpressure");
 
-    // Hold the stalled checkpoint briefly at the full-buffer point, then let it progress.
+    // Hold the checkpoint while writes wait at the bounded frozen-generation limit.
     const auto hold_until = Clock::now() + std::chrono::seconds(2);
     while (Clock::now() < hold_until) {
       sample(samples_out, std::chrono::duration<double>(Clock::now() - begin).count(),
@@ -275,6 +295,7 @@ int main(int argc, char** argv) {
     }
     stop_readers.store(true, std::memory_order_release);
     for (auto& thread : readers) thread.join();
+    join_workers.active = false;
     if (!drained) throw std::runtime_error("buffered data did not drain after checkpoint resumed");
 
     Metrics final_metrics = db->metrics();
@@ -288,7 +309,7 @@ int main(int argc, char** argv) {
       while (cursor->next(point)) ++current_points;
     }
     if (current_points != expected_points || query_errors.load() || unexpected_write_errors.load() ||
-        backpressure.load() == 0 || peak_buffered != kBufferLimit ||
+        final_metrics.write_backpressure_events == 0 || peak_buffered > kBufferLimit ||
         !final_metrics.background_error.empty())
       throw std::runtime_error("maintenance backlog invariant or verification failed");
     const double drain_seconds = std::chrono::duration<double>(Clock::now() - writers_stopped).count();
@@ -326,6 +347,7 @@ int main(int argc, char** argv) {
       << "  \"peak_wal_bytes\": " << peak_wal << ",\n"
       << "  \"peak_database_directory_bytes\": " << peak_dir << ",\n"
       << "  \"paused_checkpoint_hold_seconds\": " << pause_seconds << ",\n"
+      << "  \"write_backpressure_events\": " << final_metrics.write_backpressure_events << ",\n"
       << "  \"buffer_limit_errors\": " << backpressure.load() << ",\n"
       << "  \"successful_write_transactions\": " << committed_transactions << ",\n"
       << "  \"scan_queries\": " << scans.load() << ",\n"

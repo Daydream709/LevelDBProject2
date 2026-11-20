@@ -1,83 +1,24 @@
-# Query views and current limits
+# 查询视图和语义
 
-A Scan or Aggregate captures the published version, expiration boundary,
-segment references and memory generations under the state mutex. It initializes
-memory-generation positions with short per-shard locks, then searches immutable
-segment indexes and reads their records without the state mutex. Segment
-references keep open file descriptors alive across manifest replacement and
-unlink. New writes have versions after the captured view and cannot change its
-result. The merge heap contains a candidate from every matching segment and
-memory generation before returning its minimum `(timestamp, series_id)`.
-Aggregation consumes that stream and aligns its windows to the requested start.
-The range is `[start, end)` with `int64` endpoints, so a point at
-`INT64_MAX` can be stored but cannot be included by Scan or Aggregate. Window
-index and boundary calculations use widened signed `__int128` arithmetic;
-the start-to-timestamp difference, window multiplication, and final-window
-truncation therefore remain defined across the full `int64` range.
-Values are stored as raw IEEE-754 `double` bits; Scan preserves NaN payloads,
-infinities, and signed zero. SUM and AVG apply `double` arithmetic in timestamp
-order, including IEEE results such as `+infinity + -infinity = NaN`. MIN and
-MAX propagate NaN (the aggregate NaN payload is unspecified); when both zero
-signs occur, MIN returns negative zero and MAX returns positive zero. COUNT
-counts points independently of their values.
-For each requested series, Scan skips empty segment entries and entries whose
-high watermark is earlier than the effective start timestamp, avoiding record
-reads for segments that cannot contribute to the result. Each disk-backed
-segment/series stream uses a bounded block of up to 32 records; read-ahead is
-also capped by the query's timestamp-range width. This reduces per-record
-reads for wide ranges while limiting short-range over-read.
+Scan 或 Aggregate 创建时，在状态锁下捕获全局版本、过期边界、segment 文件列表和内存代。新提交版本不会进入该视图。游标持有 immutable segment 引用，所以 manifest 替换或旧文件 unlink 后，已打开的游标仍可读完其原始文件视图。
 
-An individual cursor is intended for one consumer thread; concurrent calls on
-the same cursor are not synchronized. Exhaustion, explicit `close()` and errors
-release the cursor's references. Queries do not hold the state mutex for the
-full scan; each active memory item is read under its shard mutex. A writer can
-wait briefly for a reader currently copying from the same shard, but a reader
-never keeps a shard lock across cursor calls. `Options::serialize_disk_reads` is a comparison mode
-that reacquires the mutex for disk initialization and each disk step; it is not
-the default and approximates the earlier locking behavior.
+Segment 的固定窗口范围、序列索引和时间块索引用于裁剪查询。查询先跳过时间范围之外的窗口、序列和数据块，再按 `(timestamp, series_id)` 归并磁盘文件与活动／冻结内存代。每个磁盘块最多包含 256 点，以一次有界读取获得；首次读取时校验块 CRC。数据库使用受内存预算约束的共享 LRU 缓存保留已校验的解码块，默认上限由 `Options::segment_block_cache_bytes` 设置为 16 MiB，设为 0 可关闭；缓存准入失败时退回游标本地块缓冲。缓存中的内容来自校验通过的 immutable segment 数据。`metrics()` 提供缓存字节、命中、未命中和淘汰计数。聚合从同一个有序扫描流计算，窗口相对于请求的 `start` 对齐。
 
-`Options::max_active_queries` (default 32), `max_query_series` (65536) and
-`max_active_query_series` (160000) bound admitted cursor count, the number of
-IDs in one request, and the sum of IDs across active cursors. Duplicate IDs
-count toward admission before deduplication. Exceeding a limit raises a
-`std::runtime_error`; callers can close an existing cursor and retry. Aggregate
-and its internal scan share one reservation until the aggregate is closed,
-exhausted or destroyed, including after the internal scan reaches its end.
-Constructor failures and cursor errors also release reservations. Test with
-`./scripts/query-budget-test.sh`. `metrics()` reports the current reservation
-count and admitted input-ID total as `active_queries` and `active_query_series`.
-`max_active_query_heads` (default 1,048,576) additionally caps the sum of
-merge-heap entries reserved across cursors. Initialization reserves one head for
-each matching series/source with a visible candidate; advancing a source
-reuses its reservation. If this cap is reached, cursor creation raises a
-capacity error and rolls back partial reservations. A scan releases its heads
-when its heap is freed, even when an outer aggregate still holds its separate
-query and series reservations. `metrics().active_query_heads` exposes current
-reserved heads. Query admission also reserves from the shared byte budget:
-128 estimated bytes per requested ID, 96 per memory-generation head, and
-`128 + sizeof(DiskStream)` per disk stream. `DiskStream` includes the fixed
-read-ahead block. These conservative charges cover the copied ID list, merge
-heap, disk-stream container, aggregate accumulators and output rows. The
-budget is released when a cursor closes or initialization fails.
+范围语义是 `[start,end)`，包括 start，不包括 end。由于 API 的结束参数本身为 `int64_t`，`INT64_MAX` 可以写入和持久化，但无法通过 Scan 或 Aggregate 查询到。窗口和差值通过有符号 `__int128` 计算，覆盖 int64 时间戳及负数边界。
 
-The admission regression test checks that a cursor rejected after a partial
-head reservation returns the same byte budget, and that a checksum error while
-opening a corrupted segment releases cursor admission. It also includes eight
-simultaneous constructors competing for one head and verifies reservation
-release after an aggregate's internal scan ends. The updated test passed with
-`./scripts/query-budget-test.sh`; the current ASan/UBSan and TSan scripts cover
-related model, query-mode, slow-query and shard-publication paths, not this
-exact budget test. LeakSanitizer cannot run in this host because ptrace is
-unavailable.
+数值语义：
 
-The shared budget also charges active/frozen point storage, historical
-watermarks, queued request preparation, WAL and install buffers, loaded and
-pinned segment indexes, recovery frames and checkpoint workspace. Its accounting
-uses fixed per-entry estimates and reserves 64 MiB below the 512 MiB process RSS
-target by default. This is an admission budget, not an allocator-enforced bound
-on RSS: allocator metadata, thread stacks and library state can differ from the
-estimates. Guarded runs still measure process RSS. The small 16-cursor /
-10,000-series correctness test and mixed benchmark do not establish the RSS
-target for every fragmentation or query pattern. `metrics()` counts writes
-applied and query views captured while a checkpoint is marked running; this is
-an interval indicator, not a measurement of overlapping disk I/O or CPU time.
+- double 以原始 IEEE-754 位模式存储；Scan 保留 NaN payload、无穷值和 signed zero。
+- SUM 和 AVG 按每个序列的时间顺序执行 `double` 运算，遵循 IEEE 结果。
+- MIN 和 MAX 对 NaN 传播 NaN，NaN payload 不作保证；同时出现正负零时，MIN 返回负零，MAX 返回正零。
+- COUNT 统计点数，与值本身无关。空窗口不产生结果行。
+
+游标供单个消费线程使用；同一游标上的并发 `next()` 不同步。游标耗尽、显式 `close()`、析构或报错时释放文件引用、查询许可和工作区。
+
+## 查询准入
+
+`Options::max_active_queries`（默认 32）、`max_query_series`（65,536）和 `max_active_query_series`（160,000）分别限制活动游标数、单次输入 ID 数和所有活动查询输入 ID 总数。重复 ID 在准入计数时尚未去重。`max_active_query_heads`（默认 1,048,576）限制所有活动查询的归并堆条目。超过限制时抛出 `std::runtime_error`，关闭游标后可重试。
+
+查询许可还从共享内存预算预留 ID 列表、堆、磁盘流和块缓存。查询头、活动序列、活动查询数可通过 `metrics()` 读取。当前后端没有磁盘读取串行化开关；immutable 文件在全局状态锁之外读取，活动内存点只在访问时短暂持有对应 shard 锁。
+
+内存预算对容器有效载荷采用固定估值，并非自定义分配器或 RSS 硬限制；线程栈、allocator 元数据及库内部空间可能不在估算中。benchmark 会另采样进程 RSS、cgroup 总内存和文件缓存。相关测试：`tsdb_query_mode_test`、`tsdb_query_budget_test`、`tsdb_slow_query_test`、`tsdb_memory_budget_test`。

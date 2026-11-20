@@ -1,4 +1,5 @@
 #include "io.hpp"
+#include "encoding.hpp"
 #include "memory.hpp"
 #include <algorithm>
 #include <atomic>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <thread>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -16,9 +18,12 @@ namespace tsdb::internal {
 void sysfail(const char* s) { fail(std::string(s) + ": " + std::strerror(errno)); }
 #ifdef TSDB_FAULT_INJECTION
 struct TestWriteState { std::string enospc_after;uint64_t bytes=0;bool enospc_active=false; };
+struct TestFsyncState { std::string error_after;uint64_t calls=0; };
 thread_local TestWriteState test_write_state;
+thread_local TestFsyncState test_fsync_state;
 std::atomic<uint64_t> test_fdatasync_calls{0};
 std::atomic<bool> test_checkpoint_pause_used{false};
+std::atomic<bool> test_compaction_pause_used{false};
 uint64_t test_write_number(const char* name,const char* value){char* end=nullptr;errno=0;unsigned long long parsed=std::strtoull(value,&end,10);if(errno||end==value||*end)fail(std::string("invalid ")+name);return uint64_t(parsed);}
 size_t test_write_size(size_t requested){
  const char* short_limit=std::getenv("TSDB_TEST_SHORT_WRITE_MAX");
@@ -55,6 +60,19 @@ int fdatasync_once(int fd){
 #endif
  return ::fdatasync(fd);
 }
+int fsync_once(int fd){
+#ifdef TSDB_FAULT_INJECTION
+ const char* fail_after=std::getenv("TSDB_TEST_FSYNC_ERROR_AFTER");
+ if(!fail_after){test_fsync_state.error_after.clear();test_fsync_state.calls=0;}
+ else {
+  if(test_fsync_state.error_after!=fail_after){test_fsync_state.error_after=fail_after;test_fsync_state.calls=0;}
+  uint64_t limit=test_write_number("fsync error call",fail_after);if(!limit)fail("fsync error call must be positive");
+  if(++test_fsync_state.calls>=limit){errno=EIO;return -1;}
+ }
+ if(std::getenv("TSDB_TEST_FSYNC_ERROR")){errno=EIO;return -1;}
+#endif
+ return ::fsync(fd);
+}
 size_t read_at(int fd, uint8_t* p, size_t n, off_t pos) { size_t done=0; while(done<n) { ssize_t k=pread(fd,p+done,n-done,pos+done); if(k<0 && errno==EINTR) continue; if(k<0) sysfail("WAL read"); if(k==0) break; done+=size_t(k); } return done; }
 // Fault points are compiled only into the dedicated test binary.
 void fault(const char* point) {
@@ -86,6 +104,12 @@ void pause_checkpoint_for_test() {
  if(notify&&resume){char byte='x';ssize_t n;do{n=::write(std::atoi(notify),&byte,1);}while(n<0&&errno==EINTR);if(n!=1)fail("test pause notify failed");do{n=::read(std::atoi(resume),&byte,1);}while(n<0&&errno==EINTR);if(n!=1)fail("test pause resume failed");}
 #endif
 }
+void pause_compaction_for_test() {
+#ifdef TSDB_FAULT_INJECTION
+ const char* notify=std::getenv("TSDB_TEST_COMPACTION_NOTIFY_FD");const char* resume=std::getenv("TSDB_TEST_COMPACTION_RESUME_FD");
+ if(notify&&resume&&!test_compaction_pause_used.exchange(true,std::memory_order_relaxed)){char byte='x';ssize_t n;do{n=::write(std::atoi(notify),&byte,1);}while(n<0&&errno==EINTR);if(n!=1)fail("compaction pause notify failed");do{n=::read(std::atoi(resume),&byte,1);}while(n<0&&errno==EINTR);if(n!=1)fail("compaction pause resume failed");}
+#endif
+}
 void pause_query_for_test(const char* stage) {
 #ifdef TSDB_FAULT_INJECTION
  const char* selected=std::getenv("TSDB_TEST_QUERY_STAGE");const char* notify=std::getenv("TSDB_TEST_QUERY_NOTIFY_FD");const char* resume=std::getenv("TSDB_TEST_QUERY_RESUME_FD");
@@ -115,7 +139,7 @@ void pause_shard_publish_for_test() {
 void sync_directory(const std::filesystem::path& path) {
  int fd=::open(path.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
  if(fd<0) sysfail("open directory");
- if(fsync(fd)<0) { int e=errno;::close(fd);errno=e;sysfail("sync directory"); }
+ if(fsync_once(fd)<0) { int e=errno;::close(fd);errno=e;sysfail("sync directory"); }
  ::close(fd);
 }
 void ensure_directory(const std::filesystem::path& directory) {
@@ -127,20 +151,26 @@ void ensure_directory(const std::filesystem::path& directory) {
    sync_directory(i->parent_path());
  }
 }
-constexpr char root_signature[] = "TSDBROOT1";
-bool root_exists(const std::string& dir) {
+constexpr char root_signature[] = "TSDBROOT2";
+constexpr size_t root_identity_bytes = sizeof(root_signature) - 1 + 4 + 8 + 4;
+bool root_exists(const std::string& dir, int64_t time_window_ticks) {
  auto root=dir+"/IDENTITY";
  int fd=::open(root.c_str(),O_RDONLY|O_CLOEXEC);
  if(fd<0) {if(errno==ENOENT)return false;sysfail("open identity");}
- char bytes[sizeof(root_signature)];size_t n=read_at(fd,reinterpret_cast<uint8_t*>(bytes),sizeof bytes,0);::close(fd);
- if(n!=sizeof(root_signature)-1||std::memcmp(bytes,root_signature,n)!=0) fail("invalid database identity");
+ struct stat st;if(fstat(fd,&st)<0){int e=errno;::close(fd);errno=e;sysfail("stat identity");}
+ uint8_t bytes[root_identity_bytes];size_t n=read_at(fd,bytes,sizeof bytes,0);::close(fd);
+ if(n>=sizeof(root_signature)-1&&std::memcmp(bytes,"TSDBROOT1",sizeof(root_signature)-1)==0)fail("legacy database format; open it with the previous version and export the data before creating a new database");
+ if(st.st_size!=off_t(root_identity_bytes)||n!=root_identity_bytes||std::memcmp(bytes,root_signature,sizeof(root_signature)-1)!=0||get32(bytes+9)!=1||get32(bytes+21)!=crc(bytes,21))fail("invalid database identity");
+ uint64_t width_bits=get64(bytes+13);int64_t stored_width;std::memcpy(&stored_width,&width_bits,sizeof stored_width);
+ if(stored_width!=time_window_ticks)fail("database time-window width does not match its persisted identity");
  return true;
 }
-void install_root(const std::string& dir) {
+void install_root(const std::string& dir, int64_t time_window_ticks) {
  auto temp=dir+"/IDENTITY.tmp", root=dir+"/IDENTITY";
  int fd=::open(temp.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0644);
  if(fd<0) sysfail("create identity");
- try {write_all(fd,reinterpret_cast<const uint8_t*>(root_signature),sizeof(root_signature)-1);if(fsync(fd)<0)sysfail("sync identity");}
+ std::vector<uint8_t> bytes(root_signature,root_signature+sizeof(root_signature)-1);u32(bytes,1);uint64_t width_bits;std::memcpy(&width_bits,&time_window_ticks,sizeof width_bits);u64(bytes,width_bits);u32(bytes,crc(bytes.data(),bytes.size()));
+ try {write_all(fd,bytes.data(),bytes.size());if(fsync_once(fd)<0)sysfail("sync identity");}
  catch(...) {::close(fd);throw;}
  if(::close(fd)<0) sysfail("close identity");
  if(::rename(temp.c_str(),root.c_str())<0) sysfail("install identity");

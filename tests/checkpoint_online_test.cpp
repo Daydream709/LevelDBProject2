@@ -8,7 +8,7 @@
 #include <vector>
 using namespace tsdb;namespace fs=std::filesystem;
 static std::vector<Point> drain(std::unique_ptr<ScanCursor> c){std::vector<Point> out;Point p;while(c->next(p))out.push_back(p);return out;}
-int main(){alarm(30);auto dir=fs::temp_directory_path()/("tsdb-online-"+std::to_string(getpid()));fs::remove_all(dir);Options opt;opt.background_expiration_checkpoint=false;auto db=DB::open(dir.string(),opt);db->write_batch({{1,-2,1},{2,-1,2}});db->checkpoint();db->write_batch({{1,0,3},{2,1,4}});auto before=db->scan({1,2,3},-10,10);
+int main(){alarm(30);auto dir=fs::temp_directory_path()/("tsdb-online-"+std::to_string(getpid()));fs::remove_all(dir);Options opt;opt.background_maintenance=false;auto db=DB::open(dir.string(),opt);db->write_batch({{1,-2,1},{2,-1,2}});db->checkpoint();db->write_batch({{1,0,3},{2,1,4}});auto before=db->scan({1,2,3},-10,10);
  int notify[2],resume[2];assert(pipe(notify)==0&&pipe(resume)==0);auto n=std::to_string(notify[1]),r=std::to_string(resume[0]);setenv("TSDB_TEST_CHECKPOINT_NOTIFY_FD",n.c_str(),1);setenv("TSDB_TEST_CHECKPOINT_RESUME_FD",r.c_str(),1);
  std::thread checkpoint([&]{db->checkpoint();});char signal;assert(::read(notify[0],&signal,1)==1);
  // These operations must finish while the checkpoint is stopped in file I/O.

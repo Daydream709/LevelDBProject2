@@ -1,9 +1,11 @@
 #include "tsdb/db.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -13,6 +15,7 @@
 #include <iostream>
 #include <numeric>
 #include <exception>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
@@ -46,8 +49,13 @@ static uint64_t directory_bytes(const fs::path& p) {
 }
 static uint64_t segment_files(const fs::path& p) {
   uint64_t n=0;
+#if defined(TSDB_ENTERPRISE_BACKEND)
+  constexpr const char* prefix="SEG4-";
+#else
+  constexpr const char* prefix="SEG-";
+#endif
   for (const auto& e: fs::directory_iterator(p))
-    if (e.is_regular_file() && e.path().filename().string().rfind("SEG-",0)==0) ++n;
+    if (e.is_regular_file() && e.path().filename().string().rfind(prefix,0)==0) ++n;
   return n;
 }
 static double percentile(std::vector<double> x, double q) {
@@ -90,15 +98,26 @@ static void write_range(DB& db, uint64_t series, uint64_t begin, uint64_t end,
   }
 }
 static uint64_t verify_range(DB& db,uint64_t series,uint64_t begin,uint64_t end,uint64_t seed) {
-  auto cursor=db.scan(ids(series),static_cast<int64_t>(begin),static_cast<int64_t>(end));
-  Point p{}; uint64_t seen=0;
-  while(cursor->next(p)){
-    require(p.series_id<series && p.timestamp>=static_cast<int64_t>(begin) &&
-            p.timestamp<static_cast<int64_t>(end),"scan boundary mismatch");
-    const double expected=double(seed+uint64_t(p.timestamp)*series+p.series_id);
-    require(p.value==expected,"fixture value mismatch"); ++seen;
+  // A cursor pins one decoded block per (series, segment) stream. Validate
+  // high-cardinality fixtures in bounded groups so verification itself does
+  // not turn into an unbounded decoded-block cache under cgroup limits.
+  constexpr uint64_t series_per_verification_scan=256;
+  uint64_t seen=0;
+  for(uint64_t first=0;first<series;first+=series_per_verification_scan){
+    uint64_t count=std::min(series_per_verification_scan,series-first);
+    std::vector<uint64_t> selected(count);
+    std::iota(selected.begin(),selected.end(),first);
+    auto cursor=db.scan(selected,static_cast<int64_t>(begin),static_cast<int64_t>(end));
+    Point p{};
+    while(cursor->next(p)){
+      require(p.series_id>=first && p.series_id<first+count &&
+              p.timestamp>=static_cast<int64_t>(begin) &&
+              p.timestamp<static_cast<int64_t>(end),"scan boundary mismatch");
+      const double expected=double(seed+uint64_t(p.timestamp)*series+p.series_id);
+      require(p.value==expected,"fixture value mismatch"); ++seen;
+    }
+    cursor->close();
   }
-  cursor->close();
   return seen;
 }
 static void write_csv_header(const fs::path& path,const char* header) {
@@ -119,7 +138,7 @@ static int load_mode(int argc,char** argv,bool fixture) {
   const std::string write_api=fixture?"batch":argv[8];
   uint64_t seed=number(argv[fixture?6:9]);
   uint64_t mem=number(argv[fixture?7:10]);
-  require(series>0&&timestamps>0&&batch>0&&writers>0&&writers<=16&&series>=writers&&series%writers==0,
+  require(series>0&&timestamps>0&&batch>0&&writers>0&&writers<=16&&series>=writers,
           "invalid load dimensions");
   require((write_api=="put"||write_api=="batch")&&!(write_api=="put"&&batch!=1),
           "write API must be batch, or put with batch size one");
@@ -129,7 +148,73 @@ static int load_mode(int argc,char** argv,bool fixture) {
   if(!fixture){raw=argv[11];write_csv_header(raw,"writer,batch_points,latency_us");out.open(raw,std::ios::app);require(bool(out),"cannot open raw latency file");}
   std::vector<std::vector<double>> latencies(writers);
   std::vector<std::exception_ptr> errors(writers);
+  const uint64_t checkpoint_interval=std::getenv("TSDB_BENCH_PERIODIC_CHECKPOINT_POINTS")
+      ? number(std::getenv("TSDB_BENCH_PERIODIC_CHECKPOINT_POINTS")) : 0;
+  const uint64_t checkpoint_buffer_limit=std::getenv("TSDB_BENCH_PERIODIC_BUFFER_POINTS")
+      ? number(std::getenv("TSDB_BENCH_PERIODIC_BUFFER_POINTS")) : 262144;
+  require(!checkpoint_interval||(checkpoint_buffer_limit&&checkpoint_interval<=checkpoint_buffer_limit),
+          "periodic checkpoint interval must fit within its buffer limit");
+  std::mutex checkpoint_request_mutex;
+  std::condition_variable checkpoint_request_cv;
+  uint64_t points_since_checkpoint=0;
+  uint64_t points_in_checkpoint=0;
+  size_t writes_in_flight=0;
+  bool checkpoint_requested=false,checkpoint_stop=false;
+  std::exception_ptr checkpoint_error;
+  std::thread checkpoint_worker;
+  if(checkpoint_interval)checkpoint_worker=std::thread([&]{
+    std::unique_lock<std::mutex> lock(checkpoint_request_mutex);
+    for(;;){
+      checkpoint_request_cv.wait(lock,[&]{return checkpoint_requested||checkpoint_stop;});
+      if(checkpoint_stop&&!checkpoint_requested)break;
+      checkpoint_request_cv.wait(lock,[&]{return writes_in_flight==0||checkpoint_error;});
+      if(checkpoint_error)break;
+      checkpoint_requested=false;
+      points_in_checkpoint=points_since_checkpoint;
+      points_since_checkpoint=0;
+      lock.unlock();
+      checkpoint_request_cv.notify_all();
+      try{db->checkpoint();}
+      catch(...){
+        lock.lock();
+        checkpoint_error=std::current_exception();
+        checkpoint_stop=true;
+        checkpoint_requested=false;
+        checkpoint_request_cv.notify_all();
+        break;
+      }
+      lock.lock();
+      points_in_checkpoint=0;
+      checkpoint_request_cv.notify_all();
+    }
+  });
+  auto reserve_periodic_checkpoint_space=[&](uint64_t points){
+    if(!checkpoint_interval)return;
+    require(points<=checkpoint_buffer_limit,"write batch exceeds periodic checkpoint buffer limit");
+    std::unique_lock<std::mutex> lock(checkpoint_request_mutex);
+    while(points_in_checkpoint>checkpoint_buffer_limit-points||
+          points_since_checkpoint>checkpoint_buffer_limit-points-points_in_checkpoint){
+      if(checkpoint_error)std::rethrow_exception(checkpoint_error);
+      checkpoint_requested=true;
+      checkpoint_request_cv.notify_one();
+      checkpoint_request_cv.wait(lock,[&]{
+        return checkpoint_error||(points_in_checkpoint<=checkpoint_buffer_limit-points&&
+            points_since_checkpoint<=checkpoint_buffer_limit-points-points_in_checkpoint);
+      });
+    }
+    points_since_checkpoint+=points;
+    ++writes_in_flight;
+  };
+  auto complete_periodic_checkpoint_reservation=[&](uint64_t points,bool succeeded){
+    if(!checkpoint_interval)return;
+    std::lock_guard<std::mutex> lock(checkpoint_request_mutex);
+    if(!succeeded)points_since_checkpoint-=points;
+    --writes_in_flight;
+    if(points_since_checkpoint>=checkpoint_interval)checkpoint_requested=true;
+    checkpoint_request_cv.notify_all();
+  };
   const uint64_t per_writer=series/writers;
+  const uint64_t extra_series=series%writers;
   auto start=Clock::now();
   std::vector<std::thread> workers;
   for(uint64_t w=0;w<writers;++w) workers.emplace_back([&,w]{
@@ -137,12 +222,14 @@ static int load_mode(int argc,char** argv,bool fixture) {
       std::vector<Point> buf;buf.reserve(batch);
       auto submit=[&](const std::vector<Point>& values){
         if(write_api=="put"){
-          for(const auto& point:values){auto a=Clock::now();db->put(point);auto b=Clock::now();latencies[w].push_back(micros(a,b));}
+          for(const auto& point:values){reserve_periodic_checkpoint_space(1);auto a=Clock::now();try{db->put(point);}catch(...){complete_periodic_checkpoint_reservation(1,false);throw;}auto b=Clock::now();latencies[w].push_back(micros(a,b));complete_periodic_checkpoint_reservation(1,true);}
         }else{
-          auto a=Clock::now();db->write_batch(values);auto b=Clock::now();latencies[w].push_back(micros(a,b));
+          reserve_periodic_checkpoint_space(values.size());auto a=Clock::now();try{db->write_batch(values);}catch(...){complete_periodic_checkpoint_reservation(values.size(),false);throw;}auto b=Clock::now();latencies[w].push_back(micros(a,b));complete_periodic_checkpoint_reservation(values.size(),true);
         }
       };
-      for(uint64_t t=0;t<timestamps;++t) for(uint64_t s=w*per_writer;s<(w+1)*per_writer;++s){
+      const uint64_t first_series=w*per_writer+std::min(w,extra_series);
+      const uint64_t writer_series=per_writer+(w<extra_series?1:0);
+      for(uint64_t t=0;t<timestamps;++t) for(uint64_t s=first_series;s<first_series+writer_series;++s){
         buf.push_back({s,static_cast<int64_t>(t),double(seed+t*series+s)});
         if(buf.size()==batch){submit(buf);buf.clear();}
       }
@@ -151,7 +238,19 @@ static int load_mode(int argc,char** argv,bool fixture) {
   });
   for(auto& t:workers)t.join();
   auto end=Clock::now();
+  if(checkpoint_interval){
+    {std::lock_guard<std::mutex> lock(checkpoint_request_mutex);checkpoint_stop=true;if(points_since_checkpoint)checkpoint_requested=true;checkpoint_request_cv.notify_one();}
+    checkpoint_worker.join();
+    if(checkpoint_error)std::rethrow_exception(checkpoint_error);
+  }
   for(auto& e:errors)if(e)std::rethrow_exception(e);
+  double final_flush_seconds=0,explicit_compaction_seconds=0;
+  if(!fixture&&std::getenv("TSDB_BENCH_FINALIZE_IMPORT")) {
+    auto flush_begin=Clock::now();db->checkpoint();final_flush_seconds=seconds(flush_begin,Clock::now());
+#if defined(TSDB_ENTERPRISE_BACKEND)
+    auto compact_begin=Clock::now();db->compact();explicit_compaction_seconds=seconds(compact_begin,Clock::now());
+#endif
+  }
   auto m=db->metrics(); uint64_t count=series*timestamps;
   require(m.background_error.empty(),"background database error during load");
   if(fixture){auto c=Clock::now();db->checkpoint();auto d=Clock::now();
@@ -170,6 +269,8 @@ static int load_mode(int argc,char** argv,bool fixture) {
       <<",\"points\":"<<count<<",\"writers\":"<<writers<<",\"batch_points\":"<<batch
       <<",\"write_api\":\""<<write_api<<"\",\"group_commit\":"<<(grouped?"true":"false")<<",\"write_seconds\":"<<seconds(start,end)
       <<",\"points_per_second\":"<<count/seconds(start,end)<<",\"transactions_per_second\":"<<all.size()/seconds(start,end)
+      <<",\"final_flush_seconds\":"<<final_flush_seconds<<",\"explicit_compaction_seconds\":"<<explicit_compaction_seconds
+      <<",\"durable_import_seconds\":"<<(seconds(start,end)+final_flush_seconds+explicit_compaction_seconds)
       <<",\"write_calls\":"<<all.size()<<",\"latency_samples\":"<<all.size()<<",\"latency_p50_us\":"<<percentile(all,.50)
       <<",\"latency_p95_us\":"<<percentile(all,.95)<<",\"latency_p99_us\":"<<percentile(all,.99)
       <<",\"failed_batches\":0,\"wal_syncs\":"<<m.wal_syncs<<",\"wal_transactions\":"<<m.wal_synced_transactions
@@ -178,34 +279,55 @@ static int load_mode(int argc,char** argv,bool fixture) {
       <<",\"buffered_points\":"<<m.buffered_points<<",\"disk_bytes\":"<<directory_bytes(dbpath)
       <<",\"verified_points\":"<<verify_range(*db,series,0,timestamps,seed)<<",\"raw_samples\":\""<<raw.string()<<"\"}\n";
   }
-  db.reset(); if(!fixture)fs::remove_all(dbpath); return 0;
+  const bool keep_database=std::getenv("TSDB_BENCH_KEEP_DATABASE")!=nullptr;
+  db.reset(); if(!fixture&&!keep_database)fs::remove_all(dbpath); return 0;
 }
 
 static int scan_mode(int argc,char** argv) {
   require(argc==8,"scan DB SERIES TIMESTAMPS SEED ITERATIONS RAW_CSV");
   fs::path path=argv[2],raw=argv[7]; uint64_t series=number(argv[3]),ts=number(argv[4]),seed=number(argv[5]),iterations=number(argv[6]);
   require(fs::is_directory(path)&&series>0&&ts>0&&iterations>0,"invalid scan input");
-  write_csv_header(raw,"scenario,pass,series_count,start,end,first_row_us,elapsed_us,points,cold_advice_rc");
+  write_csv_header(raw,"scenario,pass,series_count,start,end,first_row_us,elapsed_us,points,first_access_advice_rc");
   std::ofstream out(raw,std::ios::app); auto db=DB::open(path.string(),options_for());
   std::vector<uint64_t> counts{1,std::min<uint64_t>(8,series),series};
   std::sort(counts.begin(),counts.end());counts.erase(std::unique(counts.begin(),counts.end()),counts.end());
   std::vector<uint64_t> spans{1,std::min<uint64_t>(10,ts),ts};
   std::sort(spans.begin(),spans.end());spans.erase(std::unique(spans.begin(),spans.end()),spans.end());
+  uint64_t range_scenarios=0;
   for(uint64_t n:counts)for(uint64_t span:spans){
-    for(uint64_t rep=0;rep<iterations;++rep){
-      int advice=0;
-      if(rep==0){for(const auto& e:fs::directory_iterator(path))if(e.path().filename().string().rfind("SEG-",0)==0){int fd=::open(e.path().c_str(),O_RDONLY|O_CLOEXEC);if(fd>=0){int rc=::posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED);if(rc)advice=rc;::close(fd);}}}
-      auto selected=ids(n);uint64_t start=rep%2==0?0:ts-span,end=start+span;
-      auto begin=Clock::now();auto c=db->scan(selected,start,end);Point p{};uint64_t seen=0;double first=0;bool first_row=true;
-      while(c->next(p)){if(first_row){first=micros(begin,Clock::now());first_row=false;}require(p.timestamp>=static_cast<int64_t>(start)&&p.timestamp<static_cast<int64_t>(end),"scan returned boundary point");require(p.value==double(seed+uint64_t(p.timestamp)*series+p.series_id),"scan returned incorrect value");++seen;}
-      c->close();double elapsed=micros(begin,Clock::now());require(seen==n*span,"scan count mismatch");
-      out<<"range_"<<n<<'_'<<span<<','<<(rep==0?"first":"warm")<<','<<n<<','<<start<<','<<end<<','<<first<<','<<elapsed<<','<<seen<<','<<advice<<'\n';
+    struct Position { const char* name; uint64_t start; };
+    std::vector<Position> positions{{"start",0}};
+    if(span<ts)positions.push_back({"end",ts-span});
+    range_scenarios+=positions.size();
+    for(const auto& position:positions){
+      // Reopen between query scenarios so the first sample starts with an
+      // empty process-local decoded-block cache. Repeat the exact same range
+      // within a scenario; alternate endpoints would make later samples touch
+      // blocks that had never been read and mislabel misses as warm accesses.
+      // Filesystem cache state is advisory and first_access is not a verified
+      // cold-cache measurement.
+      db.reset();db=DB::open(path.string(),options_for());
+      for(uint64_t rep=0;rep<iterations;++rep){
+        int advice=0;
+        if(rep==0){for(const auto& e:fs::directory_iterator(path))if(e.path().filename().string().rfind(
+#if defined(TSDB_ENTERPRISE_BACKEND)
+            "SEG4-"
+#else
+            "SEG-"
+#endif
+            ,0)==0){int fd=::open(e.path().c_str(),O_RDONLY|O_CLOEXEC);if(fd>=0){int rc=::posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED);if(rc)advice=rc;::close(fd);}}}
+        auto selected=ids(n);uint64_t start=position.start,end=start+span;
+        auto begin=Clock::now();auto c=db->scan(selected,start,end);Point p{};uint64_t seen=0;double first=0;bool first_row=true;
+        while(c->next(p)){if(first_row){first=micros(begin,Clock::now());first_row=false;}require(p.timestamp>=static_cast<int64_t>(start)&&p.timestamp<static_cast<int64_t>(end),"scan returned boundary point");require(p.value==double(seed+uint64_t(p.timestamp)*series+p.series_id),"scan returned incorrect value");++seen;}
+        c->close();double elapsed=micros(begin,Clock::now());require(seen==n*span,"scan count mismatch");
+        out<<"range_"<<n<<'_'<<span<<'_'<<position.name<<','<<(rep==0?"first_access":"warm")<<','<<n<<','<<start<<','<<end<<','<<first<<','<<elapsed<<','<<seen<<','<<advice<<'\n';
+      }
     }
   }
   for(uint64_t n:counts){auto c=db->scan(ids(n),static_cast<int64_t>(ts),static_cast<int64_t>(ts));Point p{};auto a=Clock::now();require(!c->next(p),"empty range returned data");double us=micros(a,Clock::now());c->close();out<<"empty_"<<n<<",boundary,"<<n<<','<<ts<<','<<ts<<",0,"<<us<<",0,0\n";}
   out.flush();require(bool(out),"failed to write scan samples");
   std::cout<<"{\"scenario\":\"scan\",\"series\":"<<series<<",\"timestamps\":"<<ts<<",\"query_samples\":"
-    <<counts.size()*spans.size()*iterations+counts.size()<<",\"boundary\":\"[start,end)\",\"correctness\":true,\"raw_samples\":\""<<raw.string()<<"\"}\n";
+    <<range_scenarios*iterations+counts.size()<<",\"boundary\":\"[start,end)\",\"cache_state\":\"first_access_not_verified_as_cold\",\"warm_definition\":\"repeat_identical_range_after_first_access\",\"correctness\":true,\"raw_samples\":\""<<raw.string()<<"\"}\n";
   db.reset();return 0;
 }
 
@@ -240,15 +362,27 @@ static int aggregate_mode(int argc,char** argv) {
 }
 
 static int checkpoint_mode(int argc,char** argv) {
-  require(argc==11,"checkpoint DB SERIES BASE_TIMESTAMPS APPEND_TIMESTAMPS ROUNDS BATCH FULL_REWRITE SEED RAW_CSV");
-  fs::path path=argv[2],raw=argv[10];uint64_t series=number(argv[3]),base=number(argv[4]),append=number(argv[5]),rounds=number(argv[6]),batch=number(argv[7]);bool full=number(argv[8])!=0;uint64_t seed=number(argv[9]);
+  require(argc==10,"checkpoint DB SERIES BASE_TIMESTAMPS APPEND_TIMESTAMPS ROUNDS BATCH SEED RAW_CSV");
+  fs::path path=argv[2],raw=argv[9];uint64_t series=number(argv[3]),base=number(argv[4]),append=number(argv[5]),rounds=number(argv[6]),batch=number(argv[7]),seed=number(argv[8]);
   require_new_db(path);require(series&&base&&append&&rounds&&batch,"invalid checkpoint dimensions");
-  write_csv_header(raw,"round,append_points,foreground_write_seconds,checkpoint_seconds,directory_bytes_before,directory_bytes_after,segment_files_before,segment_files_after,segment_bytes_written_delta,checkpoint_read_bytes_delta,wal_bytes_after,background_error");
-  std::ofstream out(raw,std::ios::app);Options o=options_for();o.full_rewrite_checkpoints=full;auto db=DB::open(path.string(),o);
+  write_csv_header(raw,"round,append_points,foreground_write_seconds,checkpoint_seconds,compaction_seconds,durable_cycle_seconds,directory_bytes_before,directory_bytes_after,segment_files_before,segment_files_after,segment_bytes_written_delta,compaction_read_bytes_delta,compaction_write_bytes_delta,wal_bytes_after,background_error");
+  std::ofstream out(raw,std::ios::app);Options o=options_for();
+#if defined(TSDB_ENTERPRISE_BACKEND)
+  o.background_maintenance=false;o.compaction_trigger_files=2;o.compaction_backpressure_files=4;
+#endif
+  auto db=DB::open(path.string(),o);
   write_range(*db,series,0,base,batch,seed);db->checkpoint();
-  for(uint64_t r=1;r<=rounds;++r){auto m0=db->metrics();uint64_t d0=directory_bytes(path),s0=segment_files(path);auto w0=Clock::now();write_range(*db,series,base+(r-1)*append,base+r*append,batch,seed);auto w1=Clock::now();db->checkpoint();auto c1=Clock::now();auto m1=db->metrics();uint64_t d1=directory_bytes(path),s1=segment_files(path);std::error_code ec;uint64_t wal=fs::file_size(path/"WAL",ec);out<<r<<','<<series*append<<','<<seconds(w0,w1)<<','<<seconds(w1,c1)<<','<<d0<<','<<d1<<','<<s0<<','<<s1<<','<<(m1.segment_bytes_written-m0.segment_bytes_written)<<','<<(m1.checkpoint_segment_read_bytes-m0.checkpoint_segment_read_bytes)<<','<<wal<<','<<(m1.background_error.empty()?"":m1.background_error)<<'\n';require(m1.background_error.empty(),"background error during checkpoint");}
+  for(uint64_t r=1;r<=rounds;++r){auto m0=db->metrics();uint64_t d0=directory_bytes(path),s0=segment_files(path);auto w0=Clock::now();write_range(*db,series,base+(r-1)*append,base+r*append,batch,seed);auto w1=Clock::now();db->checkpoint();auto c1=Clock::now();auto m1=db->metrics();double compaction_seconds=0;
+#if defined(TSDB_ENTERPRISE_BACKEND)
+    auto compact_start=Clock::now();db->compact();compaction_seconds=seconds(compact_start,Clock::now());
+#endif
+    auto m2=db->metrics();uint64_t d1=directory_bytes(path),s1=segment_files(path);std::error_code ec;uint64_t wal=fs::file_size(path/"WAL",ec);uint64_t compaction_read=0,compaction_write=0;
+#if defined(TSDB_ENTERPRISE_BACKEND)
+    compaction_read=m2.compaction_bytes_read-m1.compaction_bytes_read;compaction_write=m2.compaction_bytes_written-m1.compaction_bytes_written;
+#endif
+    double checkpoint_seconds=seconds(w1,c1);out<<r<<','<<series*append<<','<<seconds(w0,w1)<<','<<checkpoint_seconds<<','<<compaction_seconds<<','<<(checkpoint_seconds+compaction_seconds)<<','<<d0<<','<<d1<<','<<s0<<','<<s1<<','<<(m2.segment_bytes_written-m0.segment_bytes_written)<<','<<compaction_read<<','<<compaction_write<<','<<wal<<','<<(m2.background_error.empty()?"":m2.background_error)<<'\n';require(m2.background_error.empty(),"background error during checkpoint/compaction");}
   uint64_t verified=verify_range(*db,series,0,base+rounds*append,seed);require(verified==series*(base+rounds*append),"checkpoint verification mismatch");out.flush();require(bool(out),"failed to write checkpoint samples");auto m=db->metrics();
-  std::cout<<"{\"scenario\":\"checkpoint\",\"rounds\":"<<rounds<<",\"full_rewrite\":"<<(full?"true":"false")<<",\"verified_points\":"<<verified<<",\"completed_checkpoints\":"<<m.completed_checkpoints<<",\"segment_bytes_written\":"<<m.segment_bytes_written<<",\"checkpoint_segment_read_bytes\":"<<m.checkpoint_segment_read_bytes<<",\"segment_files\":"<<segment_files(path)<<",\"disk_bytes\":"<<directory_bytes(path)<<",\"raw_samples\":\""<<raw.string()<<"\"}\n";
+  std::cout<<"{\"scenario\":\"checkpoint\",\"rounds\":"<<rounds<<",\"verified_points\":"<<verified<<",\"completed_checkpoints\":"<<m.completed_checkpoints<<",\"segment_bytes_written\":"<<m.segment_bytes_written<<",\"checkpoint_segment_read_bytes\":"<<m.checkpoint_segment_read_bytes<<",\"segment_files\":"<<segment_files(path)<<",\"disk_bytes\":"<<directory_bytes(path)<<",\"raw_samples\":\""<<raw.string()<<"\"}\n";
   db.reset();fs::remove_all(path);return 0;
 }
 
@@ -257,10 +391,21 @@ static int expire_mode(int argc,char** argv) {
   fs::path path=argv[2],raw=argv[9];uint64_t series=number(argv[3]),ts=number(argv[4]),segment=number(argv[5]),cutoff=number(argv[6]),batch=number(argv[7]),seed=number(argv[8]);
   require_new_db(path);require(series&&ts&&segment&&cutoff<=ts,"invalid expiration dimensions");
   write_csv_header(raw,"event,elapsed_us,cutoff,directory_bytes,segment_files,expired_points_filtered,visible_points,segment_bytes_written_delta");std::ofstream out(raw,std::ios::app);
-  Options o=options_for();o.background_expiration_checkpoint=false;auto db=DB::open(path.string(),o);
+  Options o=options_for();
+#if defined(TSDB_ENTERPRISE_BACKEND)
+  o.background_maintenance=false;
+#else
+  o.background_expiration_checkpoint=false;
+#endif
+  auto db=DB::open(path.string(),o);
   for(uint64_t t=0;t<ts;t+=segment){write_range(*db,series,t,std::min(ts,t+segment),batch,seed);db->checkpoint();}
   auto before=db->metrics();uint64_t disk_before=directory_bytes(path),segments_before=segment_files(path);auto a=Clock::now();db->expire_before(static_cast<int64_t>(cutoff));auto b=Clock::now();auto logical=db->metrics();uint64_t disk_logical=directory_bytes(path);out<<"logical_expire,"<<micros(a,b)<<','<<cutoff<<','<<disk_logical<<','<<segment_files(path)<<','<<logical.expired_points_filtered<<",,"<<(logical.segment_bytes_written-before.segment_bytes_written)<<'\n';
-  auto c=Clock::now();db->checkpoint();auto d=Clock::now();auto after=db->metrics();uint64_t visible=verify_range(*db,series,cutoff,ts,seed);require(visible==series*(ts-cutoff),"expired data remains visible or live data missing");uint64_t disk_after=directory_bytes(path);out<<"physical_checkpoint,"<<micros(c,d)<<','<<cutoff<<','<<disk_after<<','<<segment_files(path)<<','<<after.expired_points_filtered<<','<<visible<<','<<(after.segment_bytes_written-logical.segment_bytes_written)<<'\n';
+  auto c=Clock::now();db->checkpoint();auto d=Clock::now();auto flushed=db->metrics();uint64_t visible=verify_range(*db,series,cutoff,ts,seed);require(visible==series*(ts-cutoff),"expired data remains visible or live data missing");uint64_t disk_after=directory_bytes(path);out<<"physical_flush,"<<micros(c,d)<<','<<cutoff<<','<<disk_after<<','<<segment_files(path)<<','<<flushed.expired_points_filtered<<','<<visible<<','<<(flushed.segment_bytes_written-logical.segment_bytes_written)<<'\n';
+#if defined(TSDB_ENTERPRISE_BACKEND)
+  auto compact_start=Clock::now();db->compact();auto compact_end=Clock::now();auto after=db->metrics();visible=verify_range(*db,series,cutoff,ts,seed);require(visible==series*(ts-cutoff),"compaction changed expiration results");disk_after=directory_bytes(path);out<<"boundary_compaction,"<<micros(compact_start,compact_end)<<','<<cutoff<<','<<disk_after<<','<<segment_files(path)<<','<<after.expired_points_filtered<<','<<visible<<','<<(after.compaction_bytes_written-flushed.compaction_bytes_written)<<'\n';
+#else
+  auto after=flushed;
+#endif
   require(after.background_error.empty(),"background error during expiration");out.flush();require(bool(out),"failed to write expiration samples");
   std::cout<<"{\"scenario\":\"expiration\",\"series\":"<<series<<",\"timestamps\":"<<ts<<",\"cutoff\":"<<cutoff<<",\"expected_expired_points\":"<<series*cutoff<<",\"expired_points_filtered\":"<<after.expired_points_filtered<<",\"visible_points\":"<<visible<<",\"disk_before_bytes\":"<<disk_before<<",\"disk_after_logical_bytes\":"<<disk_logical<<",\"disk_after_checkpoint_bytes\":"<<disk_after<<",\"segment_files_before\":"<<segments_before<<",\"segment_files_after\":"<<segment_files(path)<<",\"correctness\":true,\"raw_samples\":\""<<raw.string()<<"\"}\n";
   db.reset();fs::remove_all(path);return 0;

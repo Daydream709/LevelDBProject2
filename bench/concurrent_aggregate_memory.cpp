@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
     size_t segment_files = 0;
     for (const auto& entry : fs::directory_iterator(database)) {
       const std::string name = entry.path().filename().string();
-      if (entry.is_regular_file() && name.rfind("SEG-", 0) == 0) ++segment_files;
+      if (entry.is_regular_file() && name.rfind("SEG4-", 0) == 0) ++segment_files;
     }
     if (segment_files != kExpectedSegments)
       throw std::runtime_error("expected the six-segment retained database");

@@ -62,7 +62,7 @@ struct DeletedSegments {
 };
 
 static DeletedSegments deleted_segment_fds(const fs::path& database) {
-  const std::string prefix = fs::absolute(database).string() + "/SEG-";
+  const std::string prefix = fs::absolute(database).string() + "/SEG4-";
   DeletedSegments result;
   std::set<std::pair<uint64_t, uint64_t>> seen;
   for (const auto& entry : fs::directory_iterator("/proc/self/fd")) {
@@ -160,8 +160,8 @@ int main(int argc, char** argv) {
     const std::string cpus = pin_four();
     Options options;
     options.max_buffer_points = 4 * 1024 * 1024;
-    options.checkpoint_points = active_writes ? options.max_buffer_points : 131072;
-    if (active_writes) options.background_expiration_checkpoint = false;
+    options.flush_points = active_writes ? options.max_buffer_points : 131072;
+    if (active_writes) options.background_maintenance = false;
     auto db = DB::open(database.string(), options);
 
     std::vector<uint64_t> series(kSeries);
