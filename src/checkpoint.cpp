@@ -16,7 +16,7 @@ uint32_t checksum(const uint8_t* bytes,size_t length){return crc(bytes,length);}
 class SegmentWriter {
  struct SeriesBuild {uint64_t id=0,count=0,first_block=0;int64_t low=0,high=0;uint32_t block_count=0;};
  State& state_;int fd_=-1;uint64_t id_=0;int64_t window_=0;std::string tmp_,final_;uint32_t level_=0;bool compaction_=false,renamed_=false,completed_=false;
- std::vector<SeriesBuild> series_;std::vector<SegmentBlock> blocks_;std::array<Item,Segment::block_points> pending_{};size_t pending_count_=0;uint64_t body_bytes_=0,point_count_=0,compaction_writeback_offset_=0;Version min_version_=std::numeric_limits<Version>::max(),max_version_=0;int64_t min_timestamp_=std::numeric_limits<int64_t>::max(),max_timestamp_=std::numeric_limits<int64_t>::min();size_t target_bytes_=0;MemoryCharge workspace_;
+ std::vector<SeriesBuild> series_;std::vector<SegmentBlock> blocks_;std::array<Item,Segment::block_points> pending_{};std::array<uint8_t,8+Segment::block_points*24> block_buffer_{};size_t pending_count_=0;uint64_t body_bytes_=0,point_count_=0,compaction_writeback_offset_=0;Version min_version_=std::numeric_limits<Version>::max(),max_version_=0;int64_t min_timestamp_=std::numeric_limits<int64_t>::max(),max_timestamp_=std::numeric_limits<int64_t>::min();size_t target_bytes_=0;MemoryCharge workspace_;
  void open_file(){
   std::lock_guard<std::mutex> lock(state_.mu);
   for(;;){
@@ -46,19 +46,19 @@ class SegmentWriter {
  void flush_block(){
   if(!pending_count_)return;
   if(blocks_.size()==std::numeric_limits<uint32_t>::max())fail("segment block count exhausted");
-  std::vector<uint8_t> columns;columns.reserve(pending_count_*24);
-  for(size_t i=0;i<pending_count_;++i)put_i64(columns,pending_[i].t);
-  for(size_t i=0;i<pending_count_;++i){uint64_t bits;std::memcpy(&bits,&pending_[i].v,8);u64(columns,bits);}
-  for(size_t i=0;i<pending_count_;++i)u64(columns,pending_[i].version);
-  uint32_t sum=checksum(columns.data(),columns.size());off_t position=::lseek(fd_,0,SEEK_CUR);if(position<0)sysfail("locate segment block");
-  uint8_t header[8];put32(header,uint32_t(pending_count_));put32(header+4,sum);write_all(fd_,header,sizeof header);write_all(fd_,columns.data(),columns.size());
-  workspace_.reserve_more(state_.memory,block_row_bytes);body_bytes_+=sizeof header+columns.size();blocks_.push_back({uint64_t(position),pending_[0].t,pending_[pending_count_-1].t,uint32_t(pending_count_),sum});
+  const size_t column_bytes=pending_count_*24;uint8_t* columns=block_buffer_.data()+8;
+  for(size_t i=0;i<pending_count_;++i){uint64_t bits;std::memcpy(&bits,&pending_[i].t,8);put64(columns+i*8,bits);}
+  for(size_t i=0;i<pending_count_;++i){uint64_t bits;std::memcpy(&bits,&pending_[i].v,8);put64(columns+pending_count_*8+i*8,bits);}
+  for(size_t i=0;i<pending_count_;++i)put64(columns+pending_count_*16+i*8,pending_[i].version);
+  uint32_t sum=checksum(columns,column_bytes);off_t position=::lseek(fd_,0,SEEK_CUR);if(position<0)sysfail("locate segment block");
+  put32(block_buffer_.data(),uint32_t(pending_count_));put32(block_buffer_.data()+4,sum);write_all(fd_,block_buffer_.data(),8+column_bytes);
+  workspace_.reserve_more(state_.memory,block_row_bytes);body_bytes_+=8+column_bytes;blocks_.push_back({uint64_t(position),pending_[0].t,pending_[pending_count_-1].t,uint32_t(pending_count_),sum});
   reclaim_compaction_file_cache();
   auto& series=series_.back();series.count+=pending_count_;series.high=pending_[pending_count_-1].t;++series.block_count;point_count_+=pending_count_;pending_count_=0;
  }
  public:
  SegmentWriter(State& state,int64_t window,uint32_t level,bool compaction,size_t target_bytes):state_(state),window_(window),level_(level),compaction_(compaction),target_bytes_(target_bytes){
-  workspace_.acquire(state_.memory,8192);
+  workspace_.acquire(state_.memory,8192+block_buffer_.size());
   open_file();
  }
  ~SegmentWriter(){if(fd_>=0)::close(fd_);if(!tmp_.empty())::unlink(tmp_.c_str());if(renamed_&&!completed_&&!final_.empty())::unlink(final_.c_str());}

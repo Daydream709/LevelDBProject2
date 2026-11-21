@@ -18,10 +18,9 @@ uint64_t to_u64(int64_t value) { uint64_t bits;std::memcpy(&bits,&value,8);retur
 
 int64_t window_id(int64_t timestamp,int64_t width) {
  if(width<=0)fail("invalid time window width");
- __int128 value=timestamp,divisor=width,q=value/divisor,r=value%divisor;
- if(r<0)--q;
- if(q<std::numeric_limits<int64_t>::min()||q>std::numeric_limits<int64_t>::max())fail("time window identifier overflow");
- return int64_t(q);
+ int64_t quotient=timestamp/width;
+ if(timestamp%width<0)--quotient;
+ return quotient;
 }
 
 size_t Segment::read_block(const SegmentEntry& entry,uint64_t local_block,std::array<Item,block_points>& out,uint64_t* requests,uint64_t* bytes) const {
