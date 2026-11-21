@@ -1,0 +1,180 @@
+{
+  "expiration_ratios": {
+    "formal": [
+      0.0,
+      0.5,
+      0.9
+    ],
+    "long": [
+      0.5
+    ],
+    "quick": [
+      0.0,
+      0.5,
+      0.9
+    ],
+    "soak": [
+      0.5
+    ]
+  },
+  "matrix": {
+    "formal": {
+      "aggregate_iterations": 3,
+      "checkpoint_rounds": 3,
+      "maintenance_repetitions": 3,
+      "mixed_readers": [
+        16
+      ],
+      "mixed_repetitions": 3,
+      "scan_iterations": 5
+    },
+    "long": {
+      "maintenance_repetitions": 0,
+      "mixed_readers": [
+        16
+      ],
+      "mixed_repetitions": 1
+    },
+    "quick": {
+      "aggregate_iterations": 1,
+      "checkpoint_rounds": 2,
+      "maintenance_repetitions": 1,
+      "mixed_readers": [
+        16
+      ],
+      "mixed_repetitions": 1,
+      "scan_iterations": 2
+    },
+    "soak": {
+      "aggregate_iterations": 1,
+      "checkpoint_rounds": 1,
+      "maintenance_repetitions": 0,
+      "mixed_repetitions": 0,
+      "scan_iterations": 1
+    }
+  },
+  "profiles": {
+    "formal": {
+      "fault_repetitions": 3,
+      "fixture_batch": 2048,
+      "repetitions": 1,
+      "series": 1000,
+      "soak_seconds": 60,
+      "timestamps": 250
+    },
+    "long": {
+      "fault_repetitions": 0,
+      "fixture_batch": 4096,
+      "import_buffer_points": 262144,
+      "import_checkpoint_points": 131072,
+      "import_points": 10000000,
+      "import_writers": 4,
+      "repetitions": 1,
+      "series": 10000,
+      "soak_seconds": 1800,
+      "timestamps": 1000
+    },
+    "quick": {
+      "fault_repetitions": 1,
+      "fixture_batch": 256,
+      "repetitions": 1,
+      "series": 100,
+      "soak_seconds": 5,
+      "timestamps": 20
+    },
+    "soak": {
+      "fault_repetitions": 0,
+      "fixture_batch": 4096,
+      "repetitions": 1,
+      "series": 10000,
+      "soak_seconds": 21600,
+      "timestamps": 1000
+    }
+  },
+  "resource_budget": {
+    "cpu_quota_percent": 400,
+    "engine_memory_mib": 384,
+    "memory_max_bytes": 536870912,
+    "minimum_start_free_bytes": 21474836480,
+    "reserve_free_bytes": 10737418240,
+    "sample_interval_seconds": 0.5,
+    "stop_free_bytes": 12884901888
+  },
+  "schema_version": 1,
+  "seed": 12345,
+  "write_matrix": {
+    "formal": {
+      "batches": [
+        1,
+        16,
+        256,
+        2048
+      ],
+      "continuous_write": {
+        "batch": 4096,
+        "buffer_points": 262144,
+        "checkpoint_points": 131072,
+        "repetitions": 3,
+        "series": 10000,
+        "timeout_seconds": 1800,
+        "timestamps": 1000,
+        "writers": 4
+      },
+      "group_commit": [
+        true,
+        false
+      ],
+      "iterations_points": 10000,
+      "series_counts": [],
+      "single_point_apis": [
+        "put",
+        "batch"
+      ],
+      "writers": [
+        1,
+        4,
+        8
+      ]
+    },
+    "quick": {
+      "batches": [
+        1,
+        32
+      ],
+      "group_commit": [
+        true
+      ],
+      "iterations_points": 2000,
+      "series_counts": [
+        100
+      ],
+      "single_point_apis": [
+        "put",
+        "batch"
+      ],
+      "writers": [
+        1,
+        4
+      ]
+    },
+    "soak": {
+      "batches": [
+        16
+      ],
+      "group_commit": [
+        true
+      ],
+      "iterations_points": 100000,
+      "series_counts": [
+        10000
+      ],
+      "single_point_apis": [
+        "put"
+      ],
+      "writers": [
+        4
+      ]
+    }
+  },
+  "write_profiling": false
+}
