@@ -8,16 +8,21 @@
 python3 benchmarks/native/run.py --check-protection
 python3 benchmarks/native/run.py quick
 python3 benchmarks/native/run.py formal
+python3 benchmarks/native/run.py formal --write-only \
+  --config results/native-bench/write-profiling-config.json
 python3 benchmarks/native/run.py long --paired-round 1
 python3 benchmarks/native/run.py soak
 ```
 
 - `quick`：小数据验证写入、Scan、五种聚合、flush／compaction、过期、4 写 16 查、恢复和故障测试。
 - `formal`：代表性矩阵，每个配置重复三轮；包含 4 写 16 查混合负载。
+- `formal --write-only`：只运行配置中的写入矩阵和可选的持续导入场景，适合写入基线迭代。
 - `long`：每轮导入 1,000 万点（导入写者数由 `profiles.long.import_writers` 控制，默认 4），随后对同一库执行 30 分钟 4 写 16 查。通过 `--paired-round 1|2|3` 标记三轮交错的新旧版本实验。
 - `soak`：可选 6 小时长稳配置。长稳正式运行单独启动，不作为短时联调的替代。
 
 默认配置在 `config.json`。报告记录整轮和每个 case 的参数摘要；scan 按序列数、跨度、数据起点／末端位置和首次／预热访问分类。每个位置都固定同一查询范围重复执行，预热样本不会切换到未读取过的时间块。aggregate 按操作、序列数、窗口和访问轮次分类。文件系统缓存不可被可靠清理或验证，因此首次访问标为 `first_access_not_verified_as_cold`，不称为冷缓存。混合负载把写和读统计拆成各自延迟、吞吐及错误样本。原始 latency 文件保留完整观测，分位数使用 nearest-rank。
+
+写入矩阵由 `write_matrix.<profile>` 控制；`single_point_apis` 只应用于批大小 1，其余批大小统一调用 `write_batch`。设置配置根字段 `write_profiling: true` 会开启数据库阶段指标；默认关闭。启用后每个写入 case 输出请求准备、队列锁／排队、状态锁、校验分组、内存准备、WAL 编码／写入／同步、内存安装、提交发布和背压等待的计数、累计／最大耗时与微秒直方图。队列等待是请求级；其余阶段以提交组或锁请求为单位。请求准备包含队列接纳工作，校验阶段包含预算检查和可能的等待，背压阶段是校验阶段等待的子集；这些计时会有意重叠，不能直接相加。持续写入 case 另保存 500 ms 间隔的维护积压和 WAL 指标流。profile 结果只用于诊断；先以关闭 profiling 的版本记录正式吞吐和延迟，再用同一场景交错运行开启版本，量化观测开销。
 
 ## 执行保护
 

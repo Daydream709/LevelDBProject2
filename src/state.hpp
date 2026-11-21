@@ -82,19 +82,25 @@ struct DB::State {
  std::mutex query_mu;size_t active_queries=0,active_query_series=0,active_query_heads=0,max_active_queries=0,max_query_series=0,max_active_query_series=0,max_active_query_heads=0;
  bool background_requested=false,compaction_requested=false,background_stop=false,checkpoint_running=false,compaction_running=false,index_retry_waiting=false,checkpoint_index_retry_waiting=false,compaction_index_retry_waiting=false,commit_pending=false;uint64_t background_index_capacity_failures=0;
  std::string background_error;size_t flush_points=0,max_frozen_generations=0,max_pending_flush_bytes=0;int64_t time_window_ticks=1000000;size_t segment_target_bytes=0,compaction_trigger_files=0,compaction_backpressure_files=0,compaction_max_input_bytes=0;bool group_commit=true,background_maintenance=true,checkpoint_has_cutoff=false;int64_t checkpoint_cutoff=0;uint64_t completed_checkpoints=0,completed_flushes=0,flush_microseconds=0,flush_bytes_written=0,completed_compactions=0,compaction_microseconds=0,compaction_bytes_read=0,compaction_bytes_written=0,segment_bytes_written=0,checkpoint_segment_read_requests=0,checkpoint_segment_read_bytes=0,expired_points_filtered=0,write_transactions_during_checkpoint=0,queries_started_during_checkpoint=0,write_transactions_during_compaction=0,queries_started_during_compaction=0,write_backpressure_events=0,wal_syncs=0,wal_synced_transactions=0,wal_max_group=0,wal_sync_microseconds=0,queue_requests=0,queue_wait_microseconds=0,max_queue_wait_microseconds=0;RecoveryStats recovery;
+ bool write_profiling=false;std::mutex write_profile_mu;WriteProfileMetrics write_profile;
  std::shared_ptr<MemoryBudget> memory=std::make_shared<MemoryBudget>();SegmentBlockCache segment_block_cache;MemoryCharge high_memory,checkpoint_high_memory;
  std::shared_ptr<BufferBudget> budget=std::make_shared<BufferBudget>();std::shared_ptr<IndexBudget> index_budget=std::make_shared<IndexBudget>(); size_t max_series=0; int fd=-1; int lock_fd=-1; bool failed=false; Version version=0; bool has_cutoff=false; int64_t cutoff=0;
  std::string directory; std::shared_ptr<Series> series; std::vector<std::shared_ptr<Series>> frozen;
  std::unordered_map<uint64_t,int64_t> high,checkpoint_high;std::vector<SegmentRef> segments;Version checkpoint_version=0;uint64_t next_file_id=1;
  struct Request {
   uint8_t type;const std::vector<Point>* points;int64_t cutoff;Version result=0;std::exception_ptr error;bool done=false,ready=false;
-  std::chrono::steady_clock::time_point enqueued;uint64_t wait_us=0;
+  std::chrono::steady_clock::time_point enqueued,ready_at;uint64_t wait_us=0,prepare_us=0,ready_wait_us=0;
   std::vector<uint8_t> payload;std::vector<BatchSeries> batch_series;MemoryCharge request_memory;
   Request(uint8_t t,const std::vector<Point>* p,int64_t c):type(t),points(p),cutoff(c),enqueued(std::chrono::steady_clock::now()){}
  };
  std::mutex queue_mu;std::condition_variable queue_cv;std::deque<Request*> queue;size_t queued_points=0;bool queue_active=false;bool test_group_pause_used=false;
  Version submit(uint8_t type,const std::vector<Point>* points,int64_t cutoff);
  void process_group(Request** requests,size_t count) noexcept;
+ void record_write_stage(TimingMetrics WriteProfileMetrics::*stage,uint64_t elapsed_us){
+  if(!write_profiling)return;
+  static constexpr uint64_t upper[11]={0,1,2,5,10,25,50,100,250,500,1000};
+  std::lock_guard<std::mutex> lock(write_profile_mu);auto& m=write_profile.*stage;++m.count;m.total_microseconds+=elapsed_us;m.max_microseconds=std::max(m.max_microseconds,elapsed_us);size_t bucket=0;while(bucket<11&&elapsed_us>upper[bucket])++bucket;++m.histogram[bucket];
+ }
  void retry_index_checkpoint(){std::lock_guard<std::mutex> lock(mu);if(index_retry_waiting&&!background_stop){index_retry_waiting=false;checkpoint_index_retry_waiting=false;compaction_index_retry_waiting=false;background_requested=true;compaction_requested=true;background_cv.notify_one();compaction_cv.notify_one();}}
  ~State(){ if(fd>=0) ::close(fd); if(lock_fd>=0) ::close(lock_fd); }
  void apply(uint8_t type, Version ver, const uint8_t* p,size_t len,const std::vector<BatchSeries>* validated=nullptr) {

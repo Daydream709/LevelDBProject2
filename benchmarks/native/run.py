@@ -668,13 +668,15 @@ def refresh_saved_run(output):
 
 
 class Runner:
-    def __init__(self, profile, config_path, output, config, comparison_only=False, paired_round=None):
+    def __init__(self, profile, config_path, output, config, comparison_only=False, paired_round=None,
+                 write_only=False):
         self.profile = profile
         self.config_path = config_path
         self.output = output
         self.config = config
         self.comparison_only = comparison_only
         self.paired_round = paired_round
+        self.write_only = write_only
         self.profile_config = config["profiles"][profile]
         self.matrix = config["matrix"][profile]
         self.budget = config["resource_budget"]
@@ -794,7 +796,8 @@ class Runner:
         stdout_path = case_dir / "stdout.log"
         command = [str(x) for x in argv]
         child_env = os.environ.copy()
-        child_env.update({"TSDB_BENCH_MEMORY_MIB": str(self.budget["engine_memory_mib"])})
+        child_env.update({"TSDB_BENCH_MEMORY_MIB": str(self.budget["engine_memory_mib"]),
+                          "TSDB_BENCH_WRITE_PROFILE": "1" if self.config.get("write_profiling", False) else "0"})
         if env:
             child_env.update({str(k): str(v) for k, v in env.items()})
         parameters = {**parameters, "resource_controls": {
@@ -919,10 +922,39 @@ class Runner:
                                 db = self.output / "scratch" / f"{key}_rep{repetition+1}.db"
                                 params = {"series": series, "timestamps": timestamps, "points": series * timestamps,
                                           "batch": int(batch), "write_api": api, "writers": int(writers),
-                                          "group_commit": bool(grouped), "seed": seed}
+                                          "group_commit": bool(grouped), "write_profiling": bool(self.config.get("write_profiling", False)), "seed": seed}
                                 self.run_case(key, params, self.native("load", db, series, timestamps, batch, writers,
                                                                        int(bool(grouped)), api, seed, self.budget["engine_memory_mib"], raw),
                                               category="write", timeout=600)
+
+    def run_continuous_write(self):
+        spec = self.config["write_matrix"][self.profile].get("continuous_write")
+        if not spec:
+            return
+        seed = int(self.config["seed"])
+        repetitions = int(spec.get("repetitions", self.profile_config["repetitions"]))
+        raw = self.output / "raw"
+        raw.mkdir(exist_ok=True)
+        for repetition in range(repetitions):
+            key = "continuous_write"
+            db = self.output / "scratch" / f"{key}_rep{repetition+1}.db"
+            metrics = raw / f"{key}_rep{repetition+1}-engine.csv"
+            series, timestamps = int(spec["series"]), int(spec["timestamps"])
+            batch, writers = int(spec["batch"]), int(spec["writers"])
+            checkpoint_points = int(spec["checkpoint_points"])
+            buffer_points = int(spec["buffer_points"])
+            params = {"series": series, "timestamps": timestamps, "points": series * timestamps,
+                      "batch": batch, "writers": writers, "write_api": "batch", "group_commit": True,
+                      "checkpoint_points": checkpoint_points, "buffer_points": buffer_points,
+                      "profiling": bool(self.config.get("write_profiling", False)), "seed": seed}
+            env = {"TSDB_BENCH_PERIODIC_CHECKPOINT_POINTS": checkpoint_points,
+                   "TSDB_BENCH_PERIODIC_BUFFER_POINTS": buffer_points,
+                   "TSDB_BENCH_FINALIZE_IMPORT": "1",
+                   "TSDB_BENCH_METRICS_FILE": metrics}
+            self.run_case(key, params,
+                          self.native("load", db, series, timestamps, batch, writers, 1, "batch", seed,
+                                      self.budget["engine_memory_mib"], raw / f"{key}_rep{repetition+1}-latency.csv"),
+                          env=env, category="write", timeout=int(spec.get("timeout_seconds", 1800)))
 
     def run_queries(self):
         p = self.profile_config
@@ -1106,7 +1138,10 @@ class Runner:
         (scratch / ".native_bench_owned").write_text(self.output.name + "\n")
         check = protection_self_check(self.config)
         write_json(self.output / "protection_checks.json", check)
-        if self.profile == "long":
+        if self.write_only:
+            self.run_write_matrix()
+            self.run_continuous_write()
+        elif self.profile == "long":
             self.run_large_import()
             self.run_mixed()
         elif self.profile == "soak":
@@ -1253,6 +1288,8 @@ def launcher(args):
         run_command += ["--build-dir", str(BUILD)]
     if args.paired_round:
         run_command += ["--paired-round", str(args.paired_round)]
+    if args.write_only:
+        run_command.append("--write-only")
     systemd = ["systemd-run", "--system", "--wait", "--pipe", "--collect", f"--unit={unit}",
                f"--uid={uid}", f"--gid={gid}", "--property=MemoryAccounting=yes", "--property=CPUAccounting=yes",
                f"--property=MemoryMax={config['resource_budget']['memory_max_bytes']}",
@@ -1295,6 +1332,8 @@ def main():
     parser.add_argument("--build-dir", help="use a separate CMake build directory")
     parser.add_argument("--comparison-only", action="store_true",
                         help="run only scenarios supported by both the old and new backends")
+    parser.add_argument("--write-only", action="store_true",
+                        help="run only the configured write matrix")
     parser.add_argument("--paired-round", type=int, choices=[1, 2, 3],
                         help="label an alternating long-profile comparison round")
     parser.add_argument("--inside", choices=["quick", "formal", "long", "soak"], help=argparse.SUPPRESS)
@@ -1324,7 +1363,7 @@ def main():
             runner = None
             try:
                 runner = Runner(args.inside, config_path, output, config,
-                                args.comparison_only, args.paired_round)
+                                args.comparison_only, args.paired_round, args.write_only)
                 runner.run()
                 return 0
             except Exception as exc:

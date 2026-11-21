@@ -3,6 +3,7 @@
 #include <memory>
 #include <thread>
 #include <cstddef>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,33 @@ struct Options {
   size_t segment_block_cache_bytes = 16 * 1024 * 1024;
   bool group_commit = true;
   bool background_maintenance = true;
+  bool write_profiling = false;
+};
+// Histogram buckets are upper bounds in microseconds: 0, 1, 2, 5, 10, 25,
+// 50, 100, 250, 500, 1000, and +infinity.
+struct TimingMetrics {
+  uint64_t count = 0;
+  uint64_t total_microseconds = 0;
+  uint64_t max_microseconds = 0;
+  std::array<uint64_t, 12> histogram{};
+};
+struct WriteProfileMetrics {
+  bool enabled = false;
+  TimingMetrics request_prepare;
+  TimingMetrics queue_lock_wait;
+  TimingMetrics queue_wait_after_ready;
+  TimingMetrics state_lock_wait;
+  TimingMetrics post_wal_lock_wait;
+  TimingMetrics publish_lock_wait;
+  TimingMetrics wal_lock_wait;
+  TimingMetrics validation_and_grouping;
+  TimingMetrics memory_prepare;
+  TimingMetrics wal_encode;
+  TimingMetrics wal_write;
+  TimingMetrics wal_sync;
+  TimingMetrics memory_install;
+  TimingMetrics publish;
+  TimingMetrics backpressure_wait;
 };
 struct RecoveryStats {
   uint64_t wal_size_bytes = 0;
@@ -85,6 +113,7 @@ struct Metrics {
   uint64_t background_index_capacity_failures;
   size_t memory_used_bytes;
   size_t memory_limit_bytes;
+  WriteProfileMetrics write_profile;
 };
 enum class Operation { Count, Sum, Min, Max, Avg };
 struct AggregateResult { uint64_t series_id; int64_t bucket_start, bucket_end; uint64_t count; double value; };

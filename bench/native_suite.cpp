@@ -70,7 +70,25 @@ static Options options_for(uint64_t memory_mib=384) {
     memory_mib=std::stoull(configured);
   Options o;
   o.max_memory_bytes=static_cast<size_t>(memory_mib)*1024*1024;
+  if(const char* profile=std::getenv("TSDB_BENCH_WRITE_PROFILE"))o.write_profiling=std::string(profile)!="0";
   return o;
+}
+static void emit_timing_json(std::ostream& out,const TimingMetrics& timing){
+  out<<"{\"count\":"<<timing.count<<",\"total_us\":"<<timing.total_microseconds<<",\"max_us\":"<<timing.max_microseconds<<",\"histogram\":[";
+  for(size_t i=0;i<timing.histogram.size();++i){if(i)out<<',';out<<timing.histogram[i];}out<<"]}";
+}
+static void emit_write_profile_json(std::ostream& out,const WriteProfileMetrics& p){
+  out<<"{\"enabled\":"<<(p.enabled?"true":"false")<<",\"stages\":{";
+  const std::pair<const char*,const TimingMetrics*> stages[]={
+    {"request_prepare",&p.request_prepare},{"queue_lock_wait",&p.queue_lock_wait},
+    {"queue_wait_after_ready",&p.queue_wait_after_ready},
+    {"state_lock_wait",&p.state_lock_wait},{"post_wal_lock_wait",&p.post_wal_lock_wait},
+    {"publish_lock_wait",&p.publish_lock_wait},
+    {"wal_lock_wait",&p.wal_lock_wait},{"validation_and_grouping",&p.validation_and_grouping},
+    {"memory_prepare",&p.memory_prepare},{"wal_encode",&p.wal_encode},{"wal_write",&p.wal_write},
+    {"wal_sync",&p.wal_sync},{"memory_install",&p.memory_install},{"publish",&p.publish},
+    {"backpressure_wait",&p.backpressure_wait}};
+  for(size_t i=0;i<std::size(stages);++i){if(i)out<<',';out<<'"'<<stages[i].first<<"\":";emit_timing_json(out,*stages[i].second);}out<<"}}";
 }
 static std::vector<uint64_t> ids(uint64_t n) {
   std::vector<uint64_t> out(n);
@@ -144,6 +162,9 @@ static int load_mode(int argc,char** argv,bool fixture) {
           "write API must be batch, or put with batch size one");
   Options o=options_for(mem); o.group_commit=grouped;
   auto db=DB::open(dbpath.string(),o);
+  std::ofstream metrics_stream;std::atomic<bool> metrics_stop{false};std::thread metrics_sampler;
+  struct MetricsSamplerStop {std::atomic<bool>& stop;std::thread& thread;~MetricsSamplerStop(){stop.store(true,std::memory_order_relaxed);if(thread.joinable())thread.join();}} metrics_sampler_stop{metrics_stop,metrics_sampler};
+  if(!fixture){if(const char* metrics_path=std::getenv("TSDB_BENCH_METRICS_FILE")){metrics_stream.open(metrics_path,std::ios::app);require(bool(metrics_stream),"cannot open write metrics samples");metrics_stream<<"elapsed_s,buffered_points,frozen_generations,segment_files,pending_compaction_bytes,flushes,flush_us,flush_bytes,compactions,compaction_us,compaction_read_bytes,compaction_write_bytes,backpressure_events,wal_syncs,wal_transactions,wal_sync_us,queued_requests,queue_wait_us,memory_used_bytes\n";auto sampler_start=Clock::now();metrics_sampler=std::thread([&]{while(!metrics_stop.load(std::memory_order_relaxed)){std::this_thread::sleep_for(std::chrono::milliseconds(500));if(metrics_stop.load(std::memory_order_relaxed))break;auto m=db->metrics();metrics_stream<<seconds(sampler_start,Clock::now())<<','<<m.buffered_points<<','<<m.frozen_generations<<','<<m.segment_files<<','<<m.segment_bytes_pending_compaction<<','<<m.completed_flushes<<','<<m.flush_microseconds<<','<<m.flush_bytes_written<<','<<m.completed_compactions<<','<<m.compaction_microseconds<<','<<m.compaction_bytes_read<<','<<m.compaction_bytes_written<<','<<m.write_backpressure_events<<','<<m.wal_syncs<<','<<m.wal_synced_transactions<<','<<m.wal_sync_microseconds<<','<<m.queued_requests<<','<<m.queue_wait_microseconds<<','<<m.memory_used_bytes<<'\n';metrics_stream.flush();}});}}
   fs::path raw; std::ofstream out;
   if(!fixture){raw=argv[11];write_csv_header(raw,"writer,batch_points,latency_us");out.open(raw,std::ios::app);require(bool(out),"cannot open raw latency file");}
   std::vector<std::vector<double>> latencies(writers);
@@ -251,6 +272,7 @@ static int load_mode(int argc,char** argv,bool fixture) {
     auto compact_begin=Clock::now();db->compact();explicit_compaction_seconds=seconds(compact_begin,Clock::now());
 #endif
   }
+  if(metrics_sampler.joinable()){metrics_stop.store(true,std::memory_order_relaxed);metrics_sampler.join();auto m=db->metrics();metrics_stream<<seconds(start,Clock::now())<<','<<m.buffered_points<<','<<m.frozen_generations<<','<<m.segment_files<<','<<m.segment_bytes_pending_compaction<<','<<m.completed_flushes<<','<<m.flush_microseconds<<','<<m.flush_bytes_written<<','<<m.completed_compactions<<','<<m.compaction_microseconds<<','<<m.compaction_bytes_read<<','<<m.compaction_bytes_written<<','<<m.write_backpressure_events<<','<<m.wal_syncs<<','<<m.wal_synced_transactions<<','<<m.wal_sync_microseconds<<','<<m.queued_requests<<','<<m.queue_wait_microseconds<<','<<m.memory_used_bytes<<'\n';metrics_stream.flush();require(bool(metrics_stream),"failed to write write metrics samples");}
   auto m=db->metrics(); uint64_t count=series*timestamps;
   require(m.background_error.empty(),"background database error during load");
   if(fixture){auto c=Clock::now();db->checkpoint();auto d=Clock::now();
@@ -276,8 +298,11 @@ static int load_mode(int argc,char** argv,bool fixture) {
       <<",\"failed_batches\":0,\"wal_syncs\":"<<m.wal_syncs<<",\"wal_transactions\":"<<m.wal_synced_transactions
       <<",\"wal_max_group\":"<<m.wal_max_group<<",\"wal_sync_us\":"<<m.wal_sync_microseconds
       <<",\"queue_wait_us\":"<<m.queue_wait_microseconds<<",\"max_queue_wait_us\":"<<m.max_queue_wait_microseconds
-      <<",\"buffered_points\":"<<m.buffered_points<<",\"disk_bytes\":"<<directory_bytes(dbpath)
-      <<",\"verified_points\":"<<verify_range(*db,series,0,timestamps,seed)<<",\"raw_samples\":\""<<raw.string()<<"\"}\n";
+      <<",\"buffered_points\":"<<m.buffered_points<<",\"frozen_generations\":"<<m.frozen_generations<<",\"segment_files\":"<<m.segment_files<<",\"pending_compaction_bytes\":"<<m.segment_bytes_pending_compaction
+      <<",\"completed_flushes\":"<<m.completed_flushes<<",\"flush_us\":"<<m.flush_microseconds<<",\"flush_bytes\":"<<m.flush_bytes_written
+      <<",\"completed_compactions\":"<<m.completed_compactions<<",\"compaction_us\":"<<m.compaction_microseconds<<",\"compaction_bytes_read\":"<<m.compaction_bytes_read<<",\"compaction_bytes_written\":"<<m.compaction_bytes_written
+      <<",\"write_backpressure_events\":"<<m.write_backpressure_events<<",\"memory_used_bytes\":"<<m.memory_used_bytes<<",\"disk_bytes\":"<<directory_bytes(dbpath)
+      <<",\"verified_points\":"<<(std::getenv("TSDB_BENCH_SKIP_VERIFY")?0:verify_range(*db,series,0,timestamps,seed))<<",\"verification_skipped\":"<<(std::getenv("TSDB_BENCH_SKIP_VERIFY")?"true":"false")<<",\"raw_samples\":\""<<raw.string()<<"\",\"write_profile\":";emit_write_profile_json(std::cout,m.write_profile);std::cout<<"}\n";
   }
   const bool keep_database=std::getenv("TSDB_BENCH_KEEP_DATABASE")!=nullptr;
   db.reset(); if(!fixture&&!keep_database)fs::remove_all(dbpath); return 0;
