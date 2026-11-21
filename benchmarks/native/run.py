@@ -1193,13 +1193,14 @@ class Runner:
 
 BUILD_TARGETS = [
     "tsdb_native_suite_bench", "tsdb_soak_bench", "tsdb_maintenance_backlog_bench",
-    "tsdb_test", "tsdb_model_test", "tsdb_checkpoint_test", "tsdb_levels_test", "tsdb_expiration_test",
+    "tsdb_test", "tsdb_crc_test", "tsdb_model_test", "tsdb_checkpoint_test", "tsdb_levels_test", "tsdb_expiration_test",
     "tsdb_expiration_level_test", "tsdb_expiration_noop_test", "tsdb_expiration_suffix_test",
     "tsdb_expiration_suffix_matrix_test", "tsdb_checkpoint_blocks_test", "tsdb_time_window_backend_test",
-    "tsdb_many_series_test", "tsdb_query_mode_test", "tsdb_query_budget_test", "tsdb_flat_index_test",
+    "tsdb_query_cache_test", "tsdb_write_profile_test", "tsdb_many_series_test", "tsdb_query_mode_test", "tsdb_query_budget_test", "tsdb_flat_index_test",
     "tsdb_memory_budget_test", "tsdb_budget_test", "tsdb_series_budget_test", "tsdb_index_budget_test",
     "tsdb_index_retry_test", "tsdb_wal_fault_test", "tsdb_checkpoint_fault_test", "tsdb_checkpoint_online_test",
-    "tsdb_checkpoint_concurrent_crash", "tsdb_storage_error_test", "tsdb_expiration_fault_test",
+    "tsdb_checkpoint_concurrent_crash", "tsdb_checkpoint_compaction_concurrent_test", "tsdb_compaction_fault_test",
+    "tsdb_storage_error_test", "tsdb_expiration_fault_test",
     "tsdb_expiration_suffix_fault_test", "tsdb_levels_fault_test", "tsdb_group_test", "tsdb_group_fault_test",
     "tsdb_slow_query_test", "tsdb_commit_visibility_test", "tsdb_shard_parallel_test", "tsdb_wal_rotate_test",
     "tsdb_mixed_io_failure_test",
