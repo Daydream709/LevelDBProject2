@@ -10,6 +10,8 @@
 namespace tsdb {
 struct Point { uint64_t series_id; int64_t timestamp; double value; };
 using Version = uint64_t;
+// sync=false returns after WAL append and publication, without a durability barrier.
+struct WriteOptions { bool sync = false; };
 struct Options {
   size_t max_memory_bytes = 448 * 1024 * 1024;
   size_t max_buffer_points = 262144;
@@ -19,7 +21,7 @@ struct Options {
   int64_t time_window_ticks = 1000000;
   size_t segment_target_bytes = 16 * 1024 * 1024;
   size_t compaction_trigger_files = 8;
-  size_t compaction_backpressure_files = 16;
+  size_t compaction_backpressure_files = 17;
   size_t compaction_max_input_bytes = 64 * 1024 * 1024;
   size_t max_active_queries = 32;
   size_t max_query_series = 65536;
@@ -136,7 +138,9 @@ class DB {
   static std::unique_ptr<DB> open(const std::string& directory, const Options& options);
   ~DB();
   Version put(Point point);
+  Version put(Point point, WriteOptions options);
   Version write_batch(const std::vector<Point>& points);
+  Version write_batch(const std::vector<Point>& points, WriteOptions options);
   Version expire_before(int64_t cutoff);
   // Wait for a global checkpoint; file I/O runs without holding the write mutex.
   void checkpoint();

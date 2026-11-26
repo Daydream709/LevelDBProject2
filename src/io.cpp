@@ -2,6 +2,7 @@
 #include "encoding.hpp"
 #include "memory.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -9,8 +10,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <thread>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <vector>
 
@@ -38,11 +41,14 @@ size_t test_write_size(size_t requested){
 void test_write_account(ssize_t written){if(written>0&&test_write_state.enospc_active)test_write_state.bytes+=uint64_t(written);}
 ssize_t write_once(int fd,const void* p,size_t n){size_t allowed=test_write_size(n);if(!allowed){errno=ENOSPC;return -1;}ssize_t written=::write(fd,p,allowed);test_write_account(written);return written;}
 ssize_t pwrite_once(int fd,const void* p,size_t n,off_t offset){size_t allowed=test_write_size(n);if(!allowed){errno=ENOSPC;return -1;}ssize_t written=::pwrite(fd,p,allowed,offset);test_write_account(written);return written;}
+ssize_t writev_once(int fd,const struct iovec* vectors,size_t count){constexpr size_t max_vectors=192;if(count>max_vectors){errno=EINVAL;return -1;}size_t total=0;for(size_t i=0;i<count;++i){if(vectors[i].iov_len>std::numeric_limits<size_t>::max()-total){errno=EINVAL;return -1;}total+=vectors[i].iov_len;}size_t allowed=test_write_size(total);if(!allowed){errno=ENOSPC;return -1;}std::array<struct iovec,max_vectors> limited{};size_t limited_count=0;for(size_t i=0;i<count&&allowed;++i){size_t n=std::min(vectors[i].iov_len,allowed);if(n){limited[limited_count++]=vectors[i];limited[limited_count-1].iov_len=n;allowed-=n;}}ssize_t written=::writev(fd,limited.data(),int(limited_count));test_write_account(written);return written;}
 #else
 ssize_t write_once(int fd,const void* p,size_t n){return ::write(fd,p,n);}
 ssize_t pwrite_once(int fd,const void* p,size_t n,off_t offset){return ::pwrite(fd,p,n,offset);}
+ssize_t writev_once(int fd,const struct iovec* vectors,size_t count){if(count>192){errno=EINVAL;return -1;}return ::writev(fd,vectors,int(count));}
 #endif
 void write_all(int fd,const uint8_t* p,size_t n) { while(n) { ssize_t k=write_once(fd,p,n); if(k<0 && errno==EINTR) continue; if(k<=0) sysfail("WAL write"); p+=k;n-=size_t(k); } }
+void writev_all(int fd,const struct iovec* vectors,size_t count,size_t offset,size_t length){constexpr size_t max_vectors=192;if(count>max_vectors||offset>std::numeric_limits<size_t>::max()-length)fail("invalid WAL vector range");size_t total=0;for(size_t i=0;i<count;++i){if(vectors[i].iov_len>std::numeric_limits<size_t>::max()-total)fail("WAL vector size overflow");total+=vectors[i].iov_len;}if(offset>total||length>total-offset)fail("invalid WAL vector range");if(!length)return;const size_t range_end=offset+length;std::array<struct iovec,max_vectors> current{};size_t current_count=0,position=0;for(size_t i=0;i<count;++i){size_t segment_end=position+vectors[i].iov_len;size_t begin=std::max(offset,position),end=std::min(range_end,segment_end);if(begin<end){if(!vectors[i].iov_base)fail("null WAL vector data");current[current_count].iov_base=static_cast<uint8_t*>(vectors[i].iov_base)+(begin-position);current[current_count].iov_len=end-begin;++current_count;}position=segment_end;}if(!current_count)fail("empty WAL vector range");size_t first=0,remaining=length;while(remaining){ssize_t written=writev_once(fd,current.data()+first,current_count-first);if(written<0&&errno==EINTR)continue;if(written<=0)sysfail("WAL write");size_t consumed=size_t(written);if(consumed>remaining)fail("invalid WAL vector write size");remaining-=consumed;while(consumed&&first<current_count){if(consumed>=current[first].iov_len){consumed-=current[first].iov_len;++first;}else{current[first].iov_base=static_cast<uint8_t*>(current[first].iov_base)+consumed;current[first].iov_len-=consumed;consumed=0;}}}}
 void pwrite_all(int fd,const uint8_t* p,size_t n,off_t offset){while(n){ssize_t k=pwrite_once(fd,p,n,offset);if(k<0&&errno==EINTR)continue;if(k<=0)sysfail("segment header write");p+=k;n-=size_t(k);offset+=k;}}
 int fdatasync_once(int fd){
 #ifdef TSDB_FAULT_INJECTION

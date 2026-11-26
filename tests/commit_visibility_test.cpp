@@ -28,7 +28,7 @@ int main() {
   Options options;
   options.background_maintenance = false;
   auto db = DB::open(dir.string(), options);
-  assert(db->put({1, 10, 10}) == 1);
+  assert(db->put({1, 10, 10}, tsdb::WriteOptions{true}) == 1);
 
   int notify[2], resume[2];
   assert(pipe(notify) == 0 && pipe(resume) == 0);
@@ -39,7 +39,7 @@ int main() {
   std::exception_ptr writer_error, checkpoint_error;
   std::thread writer([&] {
     try {
-      assert(db->put({1, 20, 20}) == 2);
+      assert(db->put({1, 20, 20}, tsdb::WriteOptions{true}) == 2);
     } catch (...) {
       writer_error = std::current_exception();
     }

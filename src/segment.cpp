@@ -53,7 +53,7 @@ uint64_t Segment::lower_bound(const SegmentEntry& entry,int64_t timestamp,std::a
  while(lo<hi){uint64_t middle=lo+(hi-lo)/2;const auto& block=blocks.at(size_t(entry.first_block+middle));if(block.last<timestamp)lo=middle+1;else hi=middle;}
  if(lo==entry.block_count){count=0;if(cached)cached->reset();return entry.count;}
  std::shared_ptr<DecodedBlock> block_data;
- if(cache){SegmentBlockKey key{file_id,entry.first_block+lo};block_data=cache->find(key);if(!block_data){auto candidate=cache->create();if(candidate){candidate->count=read_block(entry,lo,candidate->items,requests,bytes);block_data=cache->publish(key,std::move(candidate));}}}
+ if(cache){SegmentBlockKey key{file_id,entry.first_block+lo};block_data=cache->find(key);if(!block_data){auto candidate=cache->create(key);if(candidate){candidate->count=read_block(entry,lo,candidate->items,requests,bytes);block_data=cache->publish(key,std::move(candidate));}}}
  if(block_data)count=block_data->count;else count=read_block(entry,lo,scratch,requests,bytes);
  if(cached)*cached=block_data;
  const Item* items=block_data?block_data->items.data():scratch.data();

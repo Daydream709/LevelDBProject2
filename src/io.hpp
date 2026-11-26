@@ -3,10 +3,12 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <sys/uio.h>
 #include <sys/types.h>
 namespace tsdb::internal {
 void sysfail(const char*);
 void write_all(int, const uint8_t*, size_t);
+void writev_all(int, const struct iovec*, size_t, size_t, size_t);
 void pwrite_all(int, const uint8_t*, size_t, off_t);
 int fdatasync_once(int);
 int fsync_once(int);

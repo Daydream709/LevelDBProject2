@@ -1,9 +1,10 @@
+> 写入模式更新：`put` 和 `write_batch` 默认 `sync=false`，可通过 `WriteOptions{true}` 要求同步。异步写入在 WAL 追加、内存安装和版本发布完成后返回，但机器断电或系统崩溃可能丢失最近已确认的写入；进程单独崩溃时，已写入操作系统的 WAL 通常仍可恢复。`expire_before` 保持同步。队列按连续相同同步模式分组，后续同步或 checkpoint 可以持久化此前的异步写入。下文涉及同步的描述适用于同步组。
+
 # Commit ordering and group sync
 
 All Put, WriteBatch and ExpireBefore calls enter one FIFO coordinator. A caller
-becomes leader when it reaches the head; it immediately takes the available queue
-prefix, up to 64 requests and 65,536 points per group. There is no fixed delay to
-wait for more work. `Options::group_commit=false` limits each group to one
+becomes leader when it reaches the head; it uses bounded arrival windows and selects
+a ready FIFO prefix with the same sync setting, up to 64 requests and 65,536 points per group. `Options::group_commit=false` limits each group to one
 request for comparison. At most 64 additional requests and 262,144 points may
 wait in the queue; exceeding either returns an error before WAL append. Each
 request reserves estimated bytes for its input, encoded payload, per-series
@@ -47,9 +48,10 @@ survives another reopen without increasing the WAL.
 
 The coordinator holds the state mutex for ordered validation and WAL-frame
 assembly, partitions accepted points into 64 stable in-memory shards, then marks
-a commit pending and releases the mutex for serialized WAL append and
-`fdatasync`. Queries can run during this I/O and see the last published version.
-After sync, up to four workers append disjoint shards concurrently. Each shard
+a commit pending and releases the mutex for serialized WAL append. Synchronous groups
+then call `fdatasync`; asynchronous groups do not. Queries can run during this I/O
+and see the last published version. After append and any required sync, up to four
+workers append disjoint shards concurrently. Each shard
 has its own mutex, so a query takes a shard lock only while finding or copying
 one item. Every item carries its transaction version. The coordinator publishes
 the batch's final version, high-watermarks and expiration boundary under the
@@ -75,7 +77,8 @@ and publication. Retrying an uncertain transaction may encounter a timestamp
 conflict if it was recovered.
 
 `metrics()` exposes successful WAL sync calls, transactions in synced groups,
-maximum accepted group size and cumulative `fdatasync` microseconds. Queue
+maximum synced group size and cumulative `fdatasync` microseconds. Async groups do
+not increment these counters. Queue
 request count, cumulative and maximum queue-wait microseconds are also reported.
 Queue wait is measured from submission to selection, including queue-mutex
 acquisition and input preparation, but excludes subsequent state-mutex wait,

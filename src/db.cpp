@@ -4,9 +4,11 @@ namespace tsdb {
 using namespace internal;
 DB::DB(std::shared_ptr<State> s):state_(std::move(s)){}
 DB::~DB(){if(worker_.joinable()||compaction_worker_.joinable()){{std::lock_guard<std::mutex> lock(state_->mu);state_->background_stop=true;}state_->background_cv.notify_one();state_->compaction_cv.notify_one();if(worker_.joinable())worker_.join();if(compaction_worker_.joinable())compaction_worker_.join();}}
-Version DB::put(Point p) { return write_batch({p}); }
-Version DB::write_batch(const std::vector<Point>& points) {return state_->submit(1,&points,0);}
-Version DB::expire_before(int64_t cutoff) {return state_->submit(2,nullptr,cutoff);}
+Version DB::put(Point p) { return put(p,WriteOptions{}); }
+Version DB::put(Point p,WriteOptions options) { return state_->submit(1,&p,1,0,options.sync); }
+Version DB::write_batch(const std::vector<Point>& points) {return write_batch(points,WriteOptions{});}
+Version DB::write_batch(const std::vector<Point>& points,WriteOptions options) {return state_->submit(1,points.data(),points.size(),0,options.sync);}
+Version DB::expire_before(int64_t cutoff) {return state_->submit(2,nullptr,0,cutoff,true);}
 
 size_t DB::pending_writes() const {std::lock_guard<std::mutex> lock(state_->queue_mu);return state_->queue.size();}
 RecoveryStats DB::recovery_stats() const {return state_->recovery;}

@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
     auto db = DB::open(dir.string(), options);
     std::vector<Point> seed;
     for (int i = 0; i < kWriters; ++i) seed.push_back({10000u + uint64_t(i), 0, 0.0});
-    db->write_batch(seed);
+    db->write_batch(seed, WriteOptions{true});
 
     // Let several mixed-load syncs succeed, then fail this and all later WAL syncs.
     if (setenv("TSDB_TEST_FDATASYNC_ERROR_AFTER", "12", 1) != 0)
@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
           for (uint64_t k = 0; k < kBatch; ++k)
             batch.push_back({id, timestamp + int64_t(k), double(timestamp + int64_t(k))});
           try {
-            db->write_batch(batch);
+            db->write_batch(batch, WriteOptions{true});
             ++successful_transactions[i];
             timestamp += int64_t(kBatch);
           } catch (const std::exception& e) {

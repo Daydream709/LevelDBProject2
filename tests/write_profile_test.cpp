@@ -23,10 +23,10 @@ int main() {
   {
     auto db=DB::open((root/"profiled").string(),options);
     std::vector<Point> initial{{0,0,1.0},{1,0,2.0},{2,0,3.0},{3,0,4.0}};
-    assert(db->write_batch(initial)==1);
+    assert(db->write_batch(initial, tsdb::WriteOptions{true})==1);
     std::array<std::thread,4> writers;
     for(uint64_t w=0;w<writers.size();++w)writers[w]=std::thread([&,w]{
-      for(int64_t t=1;t<=8;++t)db->put({w,t,double(w*100+t)});
+      for(int64_t t=1;t<=8;++t)db->put({w,t,double(w*100+t)}, tsdb::WriteOptions{true});
     });
     for(auto& writer:writers)writer.join();
     auto metrics=db->metrics();const auto& p=metrics.write_profile;
@@ -54,7 +54,7 @@ int main() {
   Options disabled=options;disabled.write_profiling=false;
   {
     auto db=DB::open((root/"unprofiled").string(),disabled);
-    assert(db->put({7,0,7.0})==1);
+    assert(db->put({7,0,7.0}, tsdb::WriteOptions{true})==1);
     const auto p=db->metrics().write_profile;
     assert(!p.enabled);
     assert(p.request_prepare.count==0&&p.wal_sync.count==0);

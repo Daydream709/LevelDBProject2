@@ -161,6 +161,8 @@ static int load_mode(int argc,char** argv,bool fixture) {
   require((write_api=="put"||write_api=="batch")&&!(write_api=="put"&&batch!=1),
           "write API must be batch, or put with batch size one");
   Options o=options_for(mem); o.group_commit=grouped;
+  const char* sync_env=std::getenv("TSDB_BENCH_SYNC");
+  const WriteOptions write_options{sync_env && std::string(sync_env)=="1"};
   auto db=DB::open(dbpath.string(),o);
   std::ofstream metrics_stream;std::atomic<bool> metrics_stop{false};std::thread metrics_sampler;
   struct MetricsSamplerStop {std::atomic<bool>& stop;std::thread& thread;~MetricsSamplerStop(){stop.store(true,std::memory_order_relaxed);if(thread.joinable())thread.join();}} metrics_sampler_stop{metrics_stop,metrics_sampler};
@@ -243,9 +245,9 @@ static int load_mode(int argc,char** argv,bool fixture) {
       std::vector<Point> buf;buf.reserve(batch);
       auto submit=[&](const std::vector<Point>& values){
         if(write_api=="put"){
-          for(const auto& point:values){reserve_periodic_checkpoint_space(1);auto a=Clock::now();try{db->put(point);}catch(...){complete_periodic_checkpoint_reservation(1,false);throw;}auto b=Clock::now();latencies[w].push_back(micros(a,b));complete_periodic_checkpoint_reservation(1,true);}
+          for(const auto& point:values){reserve_periodic_checkpoint_space(1);auto a=Clock::now();try{db->put(point,write_options);}catch(...){complete_periodic_checkpoint_reservation(1,false);throw;}auto b=Clock::now();latencies[w].push_back(micros(a,b));complete_periodic_checkpoint_reservation(1,true);}
         }else{
-          reserve_periodic_checkpoint_space(values.size());auto a=Clock::now();try{db->write_batch(values);}catch(...){complete_periodic_checkpoint_reservation(values.size(),false);throw;}auto b=Clock::now();latencies[w].push_back(micros(a,b));complete_periodic_checkpoint_reservation(values.size(),true);
+          reserve_periodic_checkpoint_space(values.size());auto a=Clock::now();try{db->write_batch(values,write_options);}catch(...){complete_periodic_checkpoint_reservation(values.size(),false);throw;}auto b=Clock::now();latencies[w].push_back(micros(a,b));complete_periodic_checkpoint_reservation(values.size(),true);
         }
       };
       const uint64_t first_series=w*per_writer+std::min(w,extra_series);
@@ -289,10 +291,10 @@ static int load_mode(int argc,char** argv,bool fixture) {
     out.flush();require(bool(out),"failed to write latency samples");
     std::cout<<"{\"scenario\":\"load\",\"series\":"<<series<<",\"timestamps\":"<<timestamps
       <<",\"points\":"<<count<<",\"writers\":"<<writers<<",\"batch_points\":"<<batch
-      <<",\"write_api\":\""<<write_api<<"\",\"group_commit\":"<<(grouped?"true":"false")<<",\"write_seconds\":"<<seconds(start,end)
+      <<",\"write_api\":\""<<write_api<<"\",\"group_commit\":"<<(grouped?"true":"false")<<",\"sync\":"<<(write_options.sync?"true":"false")<<",\"write_seconds\":"<<seconds(start,end)
       <<",\"points_per_second\":"<<count/seconds(start,end)<<",\"transactions_per_second\":"<<all.size()/seconds(start,end)
       <<",\"final_flush_seconds\":"<<final_flush_seconds<<",\"explicit_compaction_seconds\":"<<explicit_compaction_seconds
-      <<",\"durable_import_seconds\":"<<(seconds(start,end)+final_flush_seconds+explicit_compaction_seconds)
+      <<",\"durable_import_seconds\":"<<((write_options.sync||std::getenv("TSDB_BENCH_FINALIZE_IMPORT"))?std::to_string(seconds(start,end)+final_flush_seconds+explicit_compaction_seconds):"null")
       <<",\"write_calls\":"<<all.size()<<",\"latency_samples\":"<<all.size()<<",\"latency_p50_us\":"<<percentile(all,.50)
       <<",\"latency_p95_us\":"<<percentile(all,.95)<<",\"latency_p99_us\":"<<percentile(all,.99)
       <<",\"failed_batches\":0,\"wal_syncs\":"<<m.wal_syncs<<",\"wal_transactions\":"<<m.wal_synced_transactions

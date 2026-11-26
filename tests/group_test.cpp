@@ -13,17 +13,17 @@ static void wait_depth(DB& db,size_t n){auto until=std::chrono::steady_clock::no
 static int count(DB& db){auto c=db.scan({1,2,3,4,5,6,7,8,9},-100,100);Point p;int n=0;while(c->next(p))++n;return n;}
 int main(){alarm(90);auto base=fs::temp_directory_path()/("tsdb-group-"+std::to_string(getpid()));fs::remove_all(base);fs::create_directory(base);
  for(int scenario=0;scenario<2;++scenario){auto dir=base/std::to_string(scenario);Options options;options.background_maintenance=false;auto db=DB::open(dir.string(),options);int notify[2],resume[2];assert(pipe(notify)==0&&pipe(resume)==0);auto a=std::to_string(notify[1]),b=std::to_string(resume[0]);setenv("TSDB_TEST_GROUP_NOTIFY_FD",a.c_str(),1);setenv("TSDB_TEST_GROUP_RESUME_FD",b.c_str(),1);if(scenario)setenv("TSDB_TEST_FAIL_MULTI_SYNC","1",1);
-  Version first=0;std::thread leader([&]{first=db->put({1,0,1});});char c;assert(read(notify[0],&c,1)==1);std::array<Version,5> versions{};std::array<bool,5> errors{};std::vector<std::thread> waiters;
+  Version first=0;std::thread leader([&]{first=db->put({1,0,1}, tsdb::WriteOptions{true});});char c;assert(read(notify[0],&c,1)==1);std::array<Version,5> versions{};std::array<bool,5> errors{};std::vector<std::thread> waiters;
   if(!scenario){
-   waiters.emplace_back([&]{try{versions[0]=db->put({2,1,2});}catch(...){errors[0]=true;}});wait_depth(*db,1);
+   waiters.emplace_back([&]{try{versions[0]=db->put({2,1,2}, tsdb::WriteOptions{true});}catch(...){errors[0]=true;}});wait_depth(*db,1);
    waiters.emplace_back([&]{try{versions[1]=db->expire_before(2);}catch(...){errors[1]=true;}});wait_depth(*db,2);
-   waiters.emplace_back([&]{try{versions[2]=db->put({3,1,3});}catch(...){errors[2]=true;}});wait_depth(*db,3);
-   waiters.emplace_back([&]{try{versions[3]=db->write_batch({});}catch(...){errors[3]=true;}});wait_depth(*db,4);
-   waiters.emplace_back([&]{try{versions[4]=db->put({2,2,4});}catch(...){errors[4]=true;}});wait_depth(*db,5);
-  }else for(int i=0;i<4;++i){waiters.emplace_back([&,i]{try{versions[i]=db->write_batch({{uint64_t(i+2),1,1},{uint64_t(i+2),2,2}});}catch(...){errors[i]=true;}});wait_depth(*db,i+1);}
+   waiters.emplace_back([&]{try{versions[2]=db->put({3,1,3}, tsdb::WriteOptions{true});}catch(...){errors[2]=true;}});wait_depth(*db,3);
+   waiters.emplace_back([&]{try{versions[3]=db->write_batch({}, tsdb::WriteOptions{true});}catch(...){errors[3]=true;}});wait_depth(*db,4);
+   waiters.emplace_back([&]{try{versions[4]=db->put({2,2,4}, tsdb::WriteOptions{true});}catch(...){errors[4]=true;}});wait_depth(*db,5);
+  }else for(int i=0;i<4;++i){waiters.emplace_back([&,i]{try{versions[i]=db->write_batch({{uint64_t(i+2),1,1},{uint64_t(i+2),2,2}}, tsdb::WriteOptions{true});}catch(...){errors[i]=true;}});wait_depth(*db,i+1);}
   assert(write(resume[1],"x",1)==1);leader.join();for(auto& t:waiters)t.join();unsetenv("TSDB_TEST_GROUP_NOTIFY_FD");unsetenv("TSDB_TEST_GROUP_RESUME_FD");unsetenv("TSDB_TEST_FAIL_MULTI_SYNC");for(int fd:notify)close(fd);for(int fd:resume)close(fd);assert(first==1);
   if(!scenario){assert(!errors[0]&&!errors[1]&&errors[2]&&!errors[3]&&!errors[4]);assert(versions[0]==2&&versions[1]==3&&versions[3]==3&&versions[4]==4);auto m=db->metrics();assert(m.wal_syncs==2&&m.wal_synced_transactions==4&&m.wal_max_group==3);assert(count(*db)==1);db.reset();db=DB::open(dir.string(),options);assert(count(*db)==1);}
-  else {for(int i=0;i<4;++i)assert(errors[i]);bool poisoned=false;try{db->put({8,1,0});}catch(...){poisoned=true;}assert(poisoned);db.reset();db=DB::open(dir.string(),options);int recovered=count(*db);assert(recovered>=1&&recovered<=9&&(recovered-1)%2==0);}
+  else {for(int i=0;i<4;++i)assert(errors[i]);bool poisoned=false;try{db->put({8,1,0}, tsdb::WriteOptions{true});}catch(...){poisoned=true;}assert(poisoned);db.reset();db=DB::open(dir.string(),options);int recovered=count(*db);assert(recovered>=1&&recovered<=9&&(recovered-1)%2==0);}
   db.reset();fs::remove_all(dir);
  }
  fs::remove_all(base);

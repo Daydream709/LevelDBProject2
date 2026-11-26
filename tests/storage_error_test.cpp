@@ -14,7 +14,7 @@ template<class F> static void must_fail(F f){bool failed=false;try{f();}catch(co
 static size_t count(DB& db){auto cursor=db.scan({1,2,3},-10,100);Point point;size_t n=0;while(cursor->next(point))++n;return n;}
 static void run_checkpoint_enospc(const fs::path& dir,const char* bytes){
  Options options;options.background_maintenance=false;
- auto db=DB::open(dir.string(),options);db->write_batch({{1,1,1},{2,1,2}});
+ auto db=DB::open(dir.string(),options);db->write_batch({{1,1,1},{2,1,2}}, tsdb::WriteOptions{true});
  setenv("TSDB_TEST_ENOSPC_AFTER",bytes,1);must_fail([&]{db->checkpoint();});unsetenv("TSDB_TEST_ENOSPC_AFTER");
  assert(count(*db)==2);db->checkpoint();db.reset();
  db=DB::open(dir.string(),options);assert(count(*db)==2);assert(!fs::exists(dir/"SEG.tmp"));db.reset();
@@ -28,23 +28,23 @@ int main(){
  // repeated successful short writes, then verify the durable database.
  auto short_dir=base/"short-writes";setenv("TSDB_TEST_SHORT_WRITE_MAX","7",1);
  Options options;options.background_maintenance=false;
- auto db=DB::open(short_dir.string(),options);db->write_batch({{1,1,1},{1,2,2},{2,1,3}});db->checkpoint();db.reset();
+ auto db=DB::open(short_dir.string(),options);db->write_batch({{1,1,1},{1,2,2},{2,1,3}}, tsdb::WriteOptions{true});db->checkpoint();db.reset();
  db=DB::open(short_dir.string(),options);assert(count(*db)==3);db.reset();unsetenv("TSDB_TEST_SHORT_WRITE_MAX");
 
  // A partial WAL record followed by ENOSPC poisons the live writer. Reopen
  // must discard only that incomplete tail, after which new writes can proceed.
  auto wal_dir=base/"wal-enospc";db=DB::open(wal_dir.string(),options);
- setenv("TSDB_TEST_ENOSPC_AFTER","5",1);must_fail([&]{db->write_batch({{1,1,1},{2,1,2}});});unsetenv("TSDB_TEST_ENOSPC_AFTER");
- must_fail([&]{db->put({3,1,3});});db.reset();
+ setenv("TSDB_TEST_ENOSPC_AFTER","5",1);must_fail([&]{db->write_batch({{1,1,1},{2,1,2}}, tsdb::WriteOptions{true});});unsetenv("TSDB_TEST_ENOSPC_AFTER");
+ must_fail([&]{db->put({3,1,3}, tsdb::WriteOptions{true});});db.reset();
  db=DB::open(wal_dir.string(),options);assert(count(*db)==0);assert(fs::file_size(wal_dir/"WAL")==0);
- assert(db->put({3,1,3})==1);db.reset();db=DB::open(wal_dir.string(),options);assert(count(*db)==1);db.reset();
+ assert(db->put({3,1,3}, tsdb::WriteOptions{true})==1);db.reset();db=DB::open(wal_dir.string(),options);assert(count(*db)==1);db.reset();
 
  // Make fdatasync itself report EIO after a complete WAL append. The caller
  // sees failure and must reopen; recovery decides the uncertain write outcome.
  auto sync_dir=base/"wal-sync-eio";db=DB::open(sync_dir.string(),options);
- setenv("TSDB_TEST_FDATASYNC_ERROR","1",1);must_fail([&]{db->put({1,1,1});});unsetenv("TSDB_TEST_FDATASYNC_ERROR");
- must_fail([&]{db->put({2,1,2});});db.reset();db=DB::open(sync_dir.string(),options);
- assert(count(*db)==1);assert(db->put({1,2,2})==2);db.reset();db=DB::open(sync_dir.string(),options);assert(count(*db)==2);db.reset();
+ setenv("TSDB_TEST_FDATASYNC_ERROR","1",1);must_fail([&]{db->put({1,1,1}, tsdb::WriteOptions{true});});unsetenv("TSDB_TEST_FDATASYNC_ERROR");
+ must_fail([&]{db->put({2,1,2}, tsdb::WriteOptions{true});});db.reset();db=DB::open(sync_dir.string(),options);
+ assert(count(*db)==1);assert(db->put({1,2,2}, tsdb::WriteOptions{true})==2);db.reset();db=DB::open(sync_dir.string(),options);assert(count(*db)==2);db.reset();
 
  // Fail after a partial data write (50 total bytes: 48-byte segment header
  // and two bytes of the first record), and during positional index output

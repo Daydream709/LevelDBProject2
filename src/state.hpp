@@ -66,7 +66,7 @@ struct Segment {
 std::shared_ptr<Segment> load_segment(const std::string&,uint64_t,size_t,const std::shared_ptr<IndexBudget>&,IndexReservation* reserved=nullptr);
 std::string segment_path(const std::string&,uint64_t);
 struct SegmentRef {std::shared_ptr<Segment> segment;uint32_t level=0;};
-struct BatchSeries {uint64_t id;int64_t first,last;};
+struct BatchSeries {uint64_t id;int64_t first,last;size_t payload_count=0,payload_cursor=0;};
 struct Manifest {
  Version version=0;bool has_cutoff=false;int64_t cutoff=0,time_window_ticks=0;uint64_t next_file_id=1;
  std::vector<SegmentRef> segments;std::unordered_map<uint64_t,int64_t> high;
@@ -88,13 +88,13 @@ struct DB::State {
  std::string directory; std::shared_ptr<Series> series; std::vector<std::shared_ptr<Series>> frozen;
  std::unordered_map<uint64_t,int64_t> high,checkpoint_high;std::vector<SegmentRef> segments;Version checkpoint_version=0;uint64_t next_file_id=1;
  struct Request {
-  uint8_t type;const std::vector<Point>* points;int64_t cutoff;Version result=0;std::exception_ptr error;bool done=false,ready=false;
+  uint8_t type;const Point* points;size_t point_count;int64_t cutoff;bool sync;Version result=0;std::exception_ptr error;bool done=false,ready=false;
   std::chrono::steady_clock::time_point enqueued,ready_at;uint64_t wait_us=0,prepare_us=0,ready_wait_us=0;
   std::vector<uint8_t> payload;std::vector<BatchSeries> batch_series;MemoryCharge request_memory;
-  Request(uint8_t t,const std::vector<Point>* p,int64_t c):type(t),points(p),cutoff(c),enqueued(std::chrono::steady_clock::now()){}
+  Request(uint8_t t,const Point* p,size_t n,int64_t c,bool s):type(t),points(p),point_count(n),cutoff(c),sync(s),enqueued(std::chrono::steady_clock::now()){}
  };
  std::mutex queue_mu;std::condition_variable queue_cv;std::deque<Request*> queue;size_t queued_points=0;bool queue_active=false;bool test_group_pause_used=false;
- Version submit(uint8_t type,const std::vector<Point>* points,int64_t cutoff);
+ Version submit(uint8_t type,const Point* points,size_t point_count,int64_t cutoff,bool sync);
  void process_group(Request** requests,size_t count) noexcept;
  void record_write_stage(TimingMetrics WriteProfileMetrics::*stage,uint64_t elapsed_us){
   if(!write_profiling)return;

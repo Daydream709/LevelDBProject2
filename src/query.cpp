@@ -41,7 +41,7 @@ class ScanImpl final:public ScanCursor {
    stream.cached=s->segment_block_cache.find(key);
    size_t count=0;
    if(stream.cached)count=stream.cached->count;
-   else if(auto candidate=s->segment_block_cache.create()){
+   else if(auto candidate=s->segment_block_cache.create(key)){
     candidate->count=stream.segment->read_block(*stream.entry,local_block,candidate->items);
     stream.cached=s->segment_block_cache.publish(key,std::move(candidate));count=stream.cached->count;
    }else{
