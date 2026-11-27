@@ -47,15 +47,17 @@ static uint64_t directory_bytes(const fs::path& p) {
     if (e.is_regular_file()) n += e.file_size();
   return n;
 }
+static bool is_segment_name(const std::string& name) {
+#if defined(TSDB_ENTERPRISE_BACKEND)
+  return name.rfind("SEG4-",0)==0 || name.rfind("SEG5-",0)==0;
+#else
+  return name.rfind("SEG-",0)==0;
+#endif
+}
 static uint64_t segment_files(const fs::path& p) {
   uint64_t n=0;
-#if defined(TSDB_ENTERPRISE_BACKEND)
-  constexpr const char* prefix="SEG4-";
-#else
-  constexpr const char* prefix="SEG-";
-#endif
   for (const auto& e: fs::directory_iterator(p))
-    if (e.is_regular_file() && e.path().filename().string().rfind(prefix,0)==0) ++n;
+    if (e.is_regular_file() && is_segment_name(e.path().filename().string())) ++n;
   return n;
 }
 static double percentile(std::vector<double> x, double q) {
@@ -336,13 +338,7 @@ static int scan_mode(int argc,char** argv) {
       db.reset();db=DB::open(path.string(),options_for());
       for(uint64_t rep=0;rep<iterations;++rep){
         int advice=0;
-        if(rep==0){for(const auto& e:fs::directory_iterator(path))if(e.path().filename().string().rfind(
-#if defined(TSDB_ENTERPRISE_BACKEND)
-            "SEG4-"
-#else
-            "SEG-"
-#endif
-            ,0)==0){int fd=::open(e.path().c_str(),O_RDONLY|O_CLOEXEC);if(fd>=0){int rc=::posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED);if(rc)advice=rc;::close(fd);}}}
+        if(rep==0){for(const auto& e:fs::directory_iterator(path))if(is_segment_name(e.path().filename().string())){int fd=::open(e.path().c_str(),O_RDONLY|O_CLOEXEC);if(fd>=0){int rc=::posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED);if(rc)advice=rc;::close(fd);}}}
         auto selected=ids(n);uint64_t start=position.start,end=start+span;
         auto begin=Clock::now();auto c=db->scan(selected,start,end);Point p{};uint64_t seen=0;double first=0;bool first_row=true;
         while(c->next(p)){if(first_row){first=micros(begin,Clock::now());first_row=false;}require(p.timestamp>=static_cast<int64_t>(start)&&p.timestamp<static_cast<int64_t>(end),"scan returned boundary point");require(p.value==double(seed+uint64_t(p.timestamp)*series+p.series_id),"scan returned incorrect value");++seen;}

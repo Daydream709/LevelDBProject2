@@ -1,8 +1,9 @@
 #include "state.hpp"
+#include "gorilla.hpp"
 
 namespace tsdb::internal {
 namespace {
-constexpr uint32_t segment_magic=0x34475354; // TSG4
+constexpr uint32_t segment_magic=0x35475354; // TSG5
 constexpr uint32_t manifest_magic=0x34464e4d; // MNF4
 constexpr uint64_t segment_header_bytes=120;
 constexpr uint64_t series_entry_bytes=56;
@@ -27,15 +28,16 @@ size_t Segment::read_block(const SegmentEntry& entry,uint64_t local_block,std::a
  if(local_block>=entry.block_count)fail("segment block index out of bounds");
  const auto& block=blocks.at(size_t(entry.first_block+local_block));
  if(!block.count||block.count>block_points)fail("invalid segment block size");
- std::array<uint8_t,8+block_points*24> raw{};size_t length=8+size_t(block.count)*24;
+ std::array<uint8_t,24+block_points*24> raw{};size_t length=block.payload;
+ if(length<24||length>raw.size())fail("invalid segment block length");
  size_t got=read_at(fd,raw.data(),length,off_t(block.offset));
  if(requests)++*requests;if(bytes)*bytes+=got;
  if(got!=length)fail("truncated segment column block");
  if(get32(raw.data())!=block.count||get32(raw.data()+4)!=block.checksum||crc(raw.data()+8,length-8)!=block.checksum)fail("segment block checksum error");
- const uint8_t* times=raw.data()+8;const uint8_t* values=times+size_t(block.count)*8;const uint8_t* versions=values+size_t(block.count)*8;
+ decode_gorilla_block(raw.data()+8,length-8,block.count,out.data());
  int64_t previous=0;
  for(size_t i=0;i<block.count;++i){
-  uint64_t tb=get64(times+i*8),vb=get64(values+i*8);auto& item=out[i];std::memcpy(&item.t,&tb,8);std::memcpy(&item.v,&vb,8);item.version=get64(versions+i*8);
+  auto& item=out[i];
   // The checksummed block endpoints are validated against the window when
   // the segment index is loaded. With monotonic timestamps, validating every
   // record's window here would repeat an expensive signed 128-bit division
@@ -87,8 +89,8 @@ std::shared_ptr<Segment> load_segment(const std::string& path,uint64_t expected_
  uint64_t data_position=segment_header_bytes,blocks_seen=0;
  for(const auto& indexed:seg->index){const auto& entry=indexed.second;int64_t previous=0;bool first=true;uint64_t series_points=0;
   for(uint64_t local=0;local<entry.block_count;++local){uint8_t row[block_entry_bytes];if(read_at(seg->fd,row,sizeof row,off_t(block_offset+blocks_seen*block_entry_bytes))!=sizeof row||get32(row+36)!=crc(row,36))fail("segment block index checksum error");
-   SegmentBlock block;block.offset=get64(row);uint64_t first_bits=get64(row+8),last_bits=get64(row+16);std::memcpy(&block.first,&first_bits,8);std::memcpy(&block.last,&last_bits,8);block.count=get32(row+24);block.checksum=get32(row+28);uint32_t payload=get32(row+32);
-   if(block.offset!=data_position||!block.count||block.count>Segment::block_points||payload!=8+block.count*24||block.first>block.last||(!first&&block.first<=previous)||window_id(block.first,seg->time_window_ticks)!=seg->window_id||window_id(block.last,seg->time_window_ticks)!=seg->window_id)fail("invalid segment block index entry");
+   SegmentBlock block;block.offset=get64(row);uint64_t first_bits=get64(row+8),last_bits=get64(row+16);std::memcpy(&block.first,&first_bits,8);std::memcpy(&block.last,&last_bits,8);block.count=get32(row+24);block.checksum=get32(row+28);uint32_t payload=get32(row+32);block.payload=payload;
+   if(block.offset!=data_position||!block.count||block.count>Segment::block_points||(payload<24||payload>24+block.count*24)||block.first>block.last||(!first&&block.first<=previous)||window_id(block.first,seg->time_window_ticks)!=seg->window_id||window_id(block.last,seg->time_window_ticks)!=seg->window_id)fail("invalid segment block index entry");
    if(uint64_t(payload)>series_offset-data_position)fail("segment block extends into its index");data_position+=payload;
    if(first)first=false;previous=block.last;series_points+=block.count;seg->blocks.push_back(block);++blocks_seen;
   }
@@ -100,7 +102,7 @@ std::shared_ptr<Segment> load_segment(const std::string& path,uint64_t expected_
  return seg;
 }
 
-std::string segment_path(const std::string& dir,uint64_t id){return dir+"/SEG4-"+std::to_string(id);}
+std::string segment_path(const std::string& dir,uint64_t id){return dir+"/SEG5-"+std::to_string(id);}
 
 Manifest load_manifest(const std::string& dir,int64_t expected_window_ticks,size_t max_series,const std::shared_ptr<IndexBudget>& budget) {
  Manifest result;result.time_window_ticks=expected_window_ticks;auto path=dir+"/MANIFEST";int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC);if(fd<0){if(errno==ENOENT)return result;sysfail("open manifest");}

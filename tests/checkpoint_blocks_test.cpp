@@ -28,7 +28,7 @@ int main() {
   }
   auto metrics = db->metrics();
   assert(metrics.completed_flushes == 2);
-  assert(metrics.flush_bytes_written > 2 * 1000 * sizeof(Point));
+  assert(metrics.flush_bytes_written > 0);
   assert(metrics.checkpoint_segment_read_requests == 0);
   assert(metrics.checkpoint_segment_read_bytes == 0);
   db.reset();
@@ -50,8 +50,8 @@ int main() {
   db->checkpoint();
   db.reset();
   {
-    constexpr std::streamoff value_offset = 120 + 8 + 256 * 8 + 10 * 8;
-    std::fstream file(dir / "SEG4-1", std::ios::in | std::ios::out | std::ios::binary);
+    constexpr std::streamoff value_offset = 120 + 8 + 16;
+    std::fstream file(dir / "SEG5-1", std::ios::in | std::ios::out | std::ios::binary);
     assert(file);
     file.seekg(value_offset);
     char byte;

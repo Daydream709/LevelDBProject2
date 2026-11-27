@@ -157,7 +157,7 @@ void ensure_directory(const std::filesystem::path& directory) {
    sync_directory(i->parent_path());
  }
 }
-constexpr char root_signature[] = "TSDBROOT2";
+constexpr char root_signature[] = "TSDBROOT3";
 constexpr size_t root_identity_bytes = sizeof(root_signature) - 1 + 4 + 8 + 4;
 bool root_exists(const std::string& dir, int64_t time_window_ticks) {
  auto root=dir+"/IDENTITY";
@@ -165,7 +165,7 @@ bool root_exists(const std::string& dir, int64_t time_window_ticks) {
  if(fd<0) {if(errno==ENOENT)return false;sysfail("open identity");}
  struct stat st;if(fstat(fd,&st)<0){int e=errno;::close(fd);errno=e;sysfail("stat identity");}
  uint8_t bytes[root_identity_bytes];size_t n=read_at(fd,bytes,sizeof bytes,0);::close(fd);
- if(n>=sizeof(root_signature)-1&&std::memcmp(bytes,"TSDBROOT1",sizeof(root_signature)-1)==0)fail("legacy database format; open it with the previous version and export the data before creating a new database");
+ if(n>=sizeof(root_signature)-1&&(std::memcmp(bytes,"TSDBROOT1",sizeof(root_signature)-1)==0||std::memcmp(bytes,"TSDBROOT2",sizeof(root_signature)-1)==0))fail("legacy database format; open it with the previous version and export the data before creating a new database");
  if(st.st_size!=off_t(root_identity_bytes)||n!=root_identity_bytes||std::memcmp(bytes,root_signature,sizeof(root_signature)-1)!=0||get32(bytes+9)!=1||get32(bytes+21)!=crc(bytes,21))fail("invalid database identity");
  uint64_t width_bits=get64(bytes+13);int64_t stored_width;std::memcpy(&stored_width,&width_bits,sizeof stored_width);
  if(stored_width!=time_window_ticks)fail("database time-window width does not match its persisted identity");

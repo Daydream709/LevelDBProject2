@@ -38,7 +38,7 @@ def load_soak_helpers():
 def clone_database(source, target):
     target.mkdir()
     names = {entry.name for entry in source.iterdir()}
-    if not {'IDENTITY', 'MANIFEST', 'WAL'} <= names or not any(n.startswith('SEG4-') for n in names):
+    if not {'IDENTITY', 'MANIFEST', 'WAL'} <= names or not any(n.startswith('SEG5-') for n in names):
         raise RuntimeError('source missing DB files')
     for entry in source.iterdir():
         if entry.name == 'LOCK':

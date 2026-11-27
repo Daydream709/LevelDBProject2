@@ -1,10 +1,11 @@
 #include "state.hpp"
+#include "gorilla.hpp"
 
 namespace tsdb {
 using namespace internal;
 using State=DB::State;
 namespace {
-constexpr uint32_t segment_magic=0x34475354;
+constexpr uint32_t segment_magic=0x35475354;
 constexpr uint64_t segment_header_bytes=120,series_row_bytes=56,block_row_bytes=40;
 constexpr size_t writer_series_limit=8192;
 
@@ -46,19 +47,16 @@ class SegmentWriter {
  void flush_block(){
   if(!pending_count_)return;
   if(blocks_.size()==std::numeric_limits<uint32_t>::max())fail("segment block count exhausted");
-  const size_t column_bytes=pending_count_*24;uint8_t* columns=block_buffer_.data()+8;
-  for(size_t i=0;i<pending_count_;++i){uint64_t bits;std::memcpy(&bits,&pending_[i].t,8);put64(columns+i*8,bits);}
-  for(size_t i=0;i<pending_count_;++i){uint64_t bits;std::memcpy(&bits,&pending_[i].v,8);put64(columns+pending_count_*8+i*8,bits);}
-  for(size_t i=0;i<pending_count_;++i)put64(columns+pending_count_*16+i*8,pending_[i].version);
-  uint32_t sum=checksum(columns,column_bytes);off_t position=::lseek(fd_,0,SEEK_CUR);if(position<0)sysfail("locate segment block");
-  put32(block_buffer_.data(),uint32_t(pending_count_));put32(block_buffer_.data()+4,sum);write_all(fd_,block_buffer_.data(),8+column_bytes);
-  workspace_.reserve_more(state_.memory,block_row_bytes);body_bytes_+=8+column_bytes;blocks_.push_back({uint64_t(position),pending_[0].t,pending_[pending_count_-1].t,uint32_t(pending_count_),sum});
+  auto encoded=encode_gorilla_block(pending_.data(),pending_count_);
+  uint32_t sum=checksum(encoded.data(),encoded.size());off_t position=::lseek(fd_,0,SEEK_CUR);if(position<0)sysfail("locate segment block");
+  put32(block_buffer_.data(),uint32_t(pending_count_));put32(block_buffer_.data()+4,sum);write_all(fd_,block_buffer_.data(),8);write_all(fd_,encoded.data(),encoded.size());
+  uint32_t payload=uint32_t(8+encoded.size());workspace_.reserve_more(state_.memory,block_row_bytes);body_bytes_+=payload;blocks_.push_back({uint64_t(position),pending_[0].t,pending_[pending_count_-1].t,uint32_t(pending_count_),sum,payload});
   reclaim_compaction_file_cache();
   auto& series=series_.back();series.count+=pending_count_;series.high=pending_[pending_count_-1].t;++series.block_count;point_count_+=pending_count_;pending_count_=0;
  }
  public:
  SegmentWriter(State& state,int64_t window,uint32_t level,bool compaction,size_t target_bytes):state_(state),window_(window),level_(level),compaction_(compaction),target_bytes_(target_bytes){
-  workspace_.acquire(state_.memory,8192+block_buffer_.size());
+  workspace_.acquire(state_.memory,65536+block_buffer_.size());
   open_file();
  }
  ~SegmentWriter(){if(fd_>=0)::close(fd_);if(!tmp_.empty())::unlink(tmp_.c_str());if(renamed_&&!completed_&&!final_.empty())::unlink(final_.c_str());}
@@ -81,7 +79,7 @@ class SegmentWriter {
   off_t series_offset=::lseek(fd_,0,SEEK_CUR);if(series_offset<0)sysfail("locate segment series index");
   for(const auto& entry:series_){std::vector<uint8_t> row;row.reserve(series_row_bytes);u64(row,entry.id);put_i64(row,entry.low);put_i64(row,entry.high);u64(row,entry.count);u64(row,entry.first_block);u32(row,entry.block_count);u32(row,0);u32(row,crc(row.data(),row.size()));u32(row,0);if(row.size()!=series_row_bytes)fail("invalid segment series index encoding");write_all(fd_,row.data(),row.size());}
   off_t block_offset=::lseek(fd_,0,SEEK_CUR);if(block_offset<0)sysfail("locate segment block index");
-  for(const auto& entry:blocks_){std::vector<uint8_t> row;row.reserve(block_row_bytes);u64(row,entry.offset);put_i64(row,entry.first);put_i64(row,entry.last);u32(row,entry.count);u32(row,entry.checksum);u32(row,uint32_t(8+entry.count*24));u32(row,crc(row.data(),row.size()));write_all(fd_,row.data(),row.size());}
+  for(const auto& entry:blocks_){std::vector<uint8_t> row;row.reserve(block_row_bytes);u64(row,entry.offset);put_i64(row,entry.first);put_i64(row,entry.last);u32(row,entry.count);u32(row,entry.checksum);u32(row,entry.payload);u32(row,crc(row.data(),row.size()));write_all(fd_,row.data(),row.size());}
   off_t end=::lseek(fd_,0,SEEK_CUR);if(end<0)sysfail("locate segment end");
   std::vector<uint8_t> header;header.reserve(segment_header_bytes);u32(header,segment_magic);u32(header,1);u64(header,id_);put_i64(header,window_);u64(header,min_version_);u64(header,max_version_);u64(header,series_.size());u64(header,point_count_);u64(header,uint64_t(series_offset));u64(header,uint64_t(block_offset));u64(header,blocks_.size());u64(header,uint64_t(end));put_i64(header,state_.time_window_ticks);put_i64(header,min_timestamp_);put_i64(header,max_timestamp_);u32(header,0);u32(header,crc(header.data(),header.size()));if(header.size()!=segment_header_bytes)fail("invalid segment header encoding");
   pwrite_all(fd_,header.data(),header.size(),0);

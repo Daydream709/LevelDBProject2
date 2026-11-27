@@ -16,7 +16,7 @@ static size_t segment_temps(const fs::path& dir) {
   size_t count = 0;
   for (const auto& entry : fs::directory_iterator(dir)) {
     auto name = entry.path().filename().string();
-    if (name.rfind("SEG4-", 0) == 0 && name.size() > 4 && name.substr(name.size()-4) == ".tmp") ++count;
+    if (name.rfind("SEG5-", 0) == 0 && name.size() > 4 && name.substr(name.size()-4) == ".tmp") ++count;
   }
   return count;
 }

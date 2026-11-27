@@ -62,7 +62,7 @@ struct DeletedSegments {
 };
 
 static DeletedSegments deleted_segment_fds(const fs::path& database) {
-  const std::string prefix = fs::absolute(database).string() + "/SEG4-";
+  const std::string prefix = fs::absolute(database).string() + "/SEG5-";
   DeletedSegments result;
   std::set<std::pair<uint64_t, uint64_t>> seen;
   for (const auto& entry : fs::directory_iterator("/proc/self/fd")) {

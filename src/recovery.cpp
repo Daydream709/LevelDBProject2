@@ -4,11 +4,11 @@ namespace tsdb {
 using namespace internal;
 namespace {
 void cleanup_orphan_segment_files(const std::string& directory,const std::vector<SegmentRef>& segments){
- std::unordered_set<std::string> live;for(const auto& ref:segments)live.insert("SEG4-"+std::to_string(ref.segment->file_id));bool removed=false;
- for(const auto& entry:std::filesystem::directory_iterator(directory)){auto name=entry.path().filename().string();if(name.rfind("SEG4-",0)!=0)continue;bool orphan=name.size()>9&&name.substr(name.size()-4)==".tmp";if(!orphan&&name.size()>5){bool numeric=true;for(size_t i=5;i<name.size();++i)if(name[i]<'0'||name[i]>'9'){numeric=false;break;}orphan=numeric&&!live.count(name);}if(orphan){if(::unlink(entry.path().c_str())<0&&errno!=ENOENT)sysfail("remove orphan segment");removed=true;}}
+ std::unordered_set<std::string> live;for(const auto& ref:segments)live.insert("SEG5-"+std::to_string(ref.segment->file_id));bool removed=false;
+ for(const auto& entry:std::filesystem::directory_iterator(directory)){auto name=entry.path().filename().string();if(name.rfind("SEG5-",0)!=0)continue;bool orphan=name.size()>9&&name.substr(name.size()-4)==".tmp";if(!orphan&&name.size()>5){bool numeric=true;for(size_t i=5;i<name.size();++i)if(name[i]<'0'||name[i]>'9'){numeric=false;break;}orphan=numeric&&!live.count(name);}if(orphan){if(::unlink(entry.path().c_str())<0&&errno!=ENOENT)sysfail("remove orphan segment");removed=true;}}
  if(removed)sync_directory(directory);
 }
-void reject_legacy_segment_names(const std::string& directory){for(const auto& entry:std::filesystem::directory_iterator(directory)){auto name=entry.path().filename().string();if(name.rfind("SEG-",0)==0)fail("legacy database segment files found; open the previous version and export the data before creating a new database");}}
+void reject_legacy_segment_names(const std::string& directory){for(const auto& entry:std::filesystem::directory_iterator(directory)){auto name=entry.path().filename().string();if(name.rfind("SEG-",0)==0||name.rfind("SEG4-",0)==0||name=="MANIFEST"||(name=="WAL"&&std::filesystem::file_size(entry.path())!=0))fail("legacy database segment files found; open the previous version and export the data before creating a new database");}}
 }
 std::unique_ptr<DB> DB::open(const std::string& dir){return open(dir,Options{});}
 std::unique_ptr<DB> DB::open(const std::string& dir,const Options& options) {

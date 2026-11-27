@@ -137,7 +137,7 @@ struct Series {
 struct SegmentBlock {
  uint64_t offset=0;
  int64_t first=0,last=0;
- uint32_t count=0,checksum=0;
+ uint32_t count=0,checksum=0,payload=0;
 };
 struct SegmentEntry {
  uint64_t count=0,first_block=0,block_count=0;
