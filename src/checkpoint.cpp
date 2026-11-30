@@ -118,10 +118,9 @@ class SegmentWriter {
  }
 };
 
-struct FlushCursor {uint64_t id=0;const std::vector<Item>* items=nullptr;size_t pos=0;};
+struct FlushCursor {uint64_t id=0;const std::vector<Item>* items=nullptr;size_t pos=0;int64_t window=0;};
 struct FlushGreater {
- int64_t width;
- bool operator()(const FlushCursor& a,const FlushCursor& b)const{const auto& x=(*a.items)[a.pos];const auto& y=(*b.items)[b.pos];int64_t wx=window_id(x.t,width),wy=window_id(y.t,width);if(wx!=wy)return wx>wy;if(a.id!=b.id)return a.id>b.id;if(x.t!=y.t)return x.t>y.t;return a.pos>b.pos;}
+ bool operator()(const FlushCursor& a,const FlushCursor& b)const{const auto& x=(*a.items)[a.pos];const auto& y=(*b.items)[b.pos];if(a.window!=b.window)return a.window>b.window;if(a.id!=b.id)return a.id>b.id;if(x.t!=y.t)return x.t>y.t;return a.pos>b.pos;}
 };
 
 void publish_manifest(State& s,const std::string& phase,Version version,bool has_cutoff,int64_t cutoff,uint64_t next_id,const std::vector<SegmentRef>& refs,const std::unordered_map<uint64_t,int64_t>& high,bool& rename_attempted){
@@ -268,14 +267,18 @@ void DB::checkpoint(){
   workspace.reserve_more(s.memory,stream_count*128+4096);
   std::vector<std::vector<std::pair<uint64_t,const std::vector<Item>*>>> snapshots;snapshots.reserve(frozen.size());
   for(const auto& generation:frozen){auto snapshot=generation->snapshot();std::sort(snapshot.begin(),snapshot.end(),[](const auto& a,const auto& b){return a.first<b.first;});snapshots.push_back(std::move(snapshot));}
-  std::vector<FlushCursor> heap;heap.reserve(stream_count);for(const auto& generation:snapshots)for(const auto& entry:generation)if(!entry.second->empty())heap.push_back({entry.first,entry.second,0});FlushGreater greater{s.time_window_ticks};std::make_heap(heap.begin(),heap.end(),greater);
+  std::vector<FlushCursor> heap;heap.reserve(stream_count);for(const auto& generation:snapshots)for(const auto& entry:generation)if(!entry.second->empty())heap.push_back({entry.first,entry.second,0,window_id(entry.second->front().t,s.time_window_ticks)});FlushGreater greater;std::make_heap(heap.begin(),heap.end(),greater);
   fault("checkpoint_before_segment");std::unique_ptr<SegmentWriter> writer;int64_t current_window=0;bool have_writer=false;
   while(!heap.empty()){
-   std::pop_heap(heap.begin(),heap.end(),greater);auto cursor=heap.back();heap.pop_back();const Item item=(*cursor.items)[cursor.pos];int64_t current=window_id(item.t,s.time_window_ticks);
+   std::pop_heap(heap.begin(),heap.end(),greater);auto cursor=heap.back();heap.pop_back();
+   for(;;){const Item item=(*cursor.items)[cursor.pos];int64_t current=cursor.window;
    if(!has_cutoff||item.t>=cutoff){if(!writer||current!=current_window){if(writer){auto output=writer->finish();write_bytes+=output.segment->file_bytes;outputs.push_back(std::move(output));writer.reset();}current_window=current;writer=std::make_unique<SegmentWriter>(s,current_window,0,false,s.segment_target_bytes);have_writer=true;}
     writer->append(cursor.id,item);if(writer->should_roll()){auto output=writer->finish();write_bytes+=output.segment->file_bytes;outputs.push_back(std::move(output));writer.reset();}
    }else ++expired_points;
-   ++cursor.pos;if(cursor.pos<cursor.items->size()){heap.push_back(cursor);std::push_heap(heap.begin(),heap.end(),greater);}
+   ++cursor.pos;if(cursor.pos==cursor.items->size())break;
+   cursor.window=window_id((*cursor.items)[cursor.pos].t,s.time_window_ticks);
+   if(!heap.empty()&&greater(cursor,heap.front())){heap.push_back(cursor);std::push_heap(heap.begin(),heap.end(),greater);break;}
+   }
   }
   if(writer){auto output=writer->finish();write_bytes+=output.segment->file_bytes;outputs.push_back(std::move(output));writer.reset();}if(!have_writer)fault("checkpoint_segment_data");else fault("checkpoint_segment_data"); } pause_checkpoint_for_test();
   std::vector<SegmentRef> replacement;replacement.reserve(old_segments.size()+outputs.size());for(const auto& ref:old_segments){if(!has_cutoff||ref.segment->max_timestamp>=cutoff)replacement.push_back(ref);else for(const auto& entry:ref.segment->index)expired_points+=entry.second.count;}replacement.insert(replacement.end(),outputs.begin(),outputs.end());std::sort(replacement.begin(),replacement.end(),[](const auto& a,const auto& b){if(a.segment->window_id!=b.segment->window_id)return a.segment->window_id<b.segment->window_id;return a.segment->file_id<b.segment->file_id;});

@@ -14,7 +14,8 @@ namespace tsdb::internal {
 inline std::vector<uint8_t> encode_gorilla_block(const Item* items, size_t count) {
  if (!count || count > 256) fail("invalid compression block count");
  std::vector<uint8_t> raw[3], compressed[3];
- for(size_t i=0;i<count;++i){uint64_t t,v;std::memcpy(&t,&items[i].t,8);std::memcpy(&v,&items[i].v,8);u64(raw[0],t);u64(raw[1],v);u64(raw[2],items[i].version);}
+ for(auto& column:raw)column.resize(count*8);
+ for(size_t i=0;i<count;++i){uint64_t t,v;std::memcpy(&t,&items[i].t,8);std::memcpy(&v,&items[i].v,8);put64(raw[0].data()+i*8,t);put64(raw[1].data()+i*8,v);put64(raw[2].data()+i*8,items[i].version);}
  // First two timestamps are stored in full; subsequent differences of
  // differences use signed two's complement. Wide arithmetic avoids overflow.
  bool time_ok=true;

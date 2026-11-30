@@ -1,6 +1,7 @@
 /build/
 __pycache__/
 *.py[cod]
+/results/
 
 # Local benchmark databases, raw latency traces, and copied build artifacts.
 /results/**/database/
