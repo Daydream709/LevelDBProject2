@@ -29,5 +29,15 @@ int main(){
   m=db->metrics();assert(m.segment_index_entries==4&&m.memory_used_bytes<=o.max_memory_bytes);
   pinned->close();db.reset();db=DB::open(dir.string(),o);m=db->metrics();assert(m.segment_index_entries==4&&m.memory_used_bytes<=o.max_memory_bytes);
  }
+ {
+  // The index batch is charged independently; a failed reserve must not leak
+  // its reservation on repeated checkpoint attempts.
+  Options o;o.background_maintenance=false;o.max_memory_bytes=100*1024;o.max_buffer_points=100;o.flush_points=100;
+  auto db=DB::open((root/"index-batch-budget").string(),o);db->put({1,0,1});
+  auto first=error([&]{db->checkpoint();});assert(first.find("memory byte budget")!=std::string::npos);
+  auto retained=db->metrics().memory_used_bytes;assert(retained<=o.max_memory_bytes);
+  for(int i=0;i<3;++i){auto next=error([&]{db->checkpoint();});assert(next.find("memory byte budget")!=std::string::npos);assert(db->metrics().memory_used_bytes==retained);}
+  auto cursor=db->scan({1},0,1);Point point;assert(cursor->next(point)&&point.value==1);cursor->close();
+ }
  fs::remove_all(root);
 }

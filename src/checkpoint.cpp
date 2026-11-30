@@ -14,10 +14,28 @@ size_t compaction_bytes_at_level(size_t base,uint32_t level){size_t value=base;f
 void put_i64(std::vector<uint8_t>& bytes,int64_t value){uint64_t bits;std::memcpy(&bits,&value,8);u64(bytes,bits);}
 uint32_t checksum(const uint8_t* bytes,size_t length){return crc(bytes,length);}
 
+// Thread-local capture makes checkpoint stages exclusive without mixing concurrent compaction.
+struct CheckpointCapture { CheckpointEvent event; uint64_t* child_ns=nullptr; };
+thread_local CheckpointCapture* checkpoint_capture=nullptr;
+struct CaptureScope { CheckpointCapture* previous; CaptureScope(CheckpointCapture* p):previous(checkpoint_capture){checkpoint_capture=p;} ~CaptureScope(){checkpoint_capture=previous;} };
+void checkpoint_record_write(State& s,size_t n,CheckpointFileType type){
+ if(!s.write_profiling||!checkpoint_capture)return;auto& w=checkpoint_capture->event.writes[type];++w.calls;w.bytes+=n;constexpr size_t bounds[]={8,64,256,1024,4096,16384,65536};size_t i=0;while(i<7&&n>bounds[i])++i;++w.size_histogram[i];
+}
+void checkpoint_write(State& s,int fd,const uint8_t* data,size_t n,CheckpointFileType type){write_all(fd,data,n);checkpoint_record_write(s,n,type);}
+void checkpoint_pwrite(State& s,int fd,const uint8_t* data,size_t n,off_t offset,CheckpointFileType type){pwrite_all(fd,data,n,offset);checkpoint_record_write(s,n,type);}
+// Aggregate stage times remain inclusive; per-checkpoint stages are exclusive.
+struct MaintenanceSpan {
+ State& state; bool compaction; MaintenanceStage stage; std::chrono::steady_clock::time_point start; uint64_t child=0;uint64_t* parent=nullptr;
+ MaintenanceSpan(State& s,bool c,MaintenanceStage k):state(s),compaction(c),stage(k),start(s.write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{}){if(s.write_profiling&&!c&&checkpoint_capture){parent=checkpoint_capture->child_ns;checkpoint_capture->child_ns=&child;}}
+ ~MaintenanceSpan(){if(!state.write_profiling)return;uint64_t elapsed=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count());if(!compaction&&checkpoint_capture){checkpoint_capture->child_ns=parent;if(parent)*parent+=elapsed;checkpoint_capture->event.exclusive_ns[stage]+=elapsed>=child?elapsed-child:0;}state.record_maintenance(compaction,stage,elapsed);}
+};
+template<class F> auto profile_call(State& s,bool c,MaintenanceStage k,F&& f)->decltype(f()){MaintenanceSpan span(s,c,k);return f();}
+
 class SegmentWriter {
  struct SeriesBuild {uint64_t id=0,count=0,first_block=0;int64_t low=0,high=0;uint32_t block_count=0;};
+ std::array<uint64_t,3> write_calls_{},write_bytes_{};
  State& state_;int fd_=-1;uint64_t id_=0;int64_t window_=0;std::string tmp_,final_;uint32_t level_=0;bool compaction_=false,renamed_=false,completed_=false;
- std::vector<SeriesBuild> series_;std::vector<SegmentBlock> blocks_;std::array<Item,Segment::block_points> pending_{};std::array<uint8_t,8+Segment::block_points*24> block_buffer_{};size_t pending_count_=0;uint64_t body_bytes_=0,point_count_=0,compaction_writeback_offset_=0;Version min_version_=std::numeric_limits<Version>::max(),max_version_=0;int64_t min_timestamp_=std::numeric_limits<int64_t>::max(),max_timestamp_=std::numeric_limits<int64_t>::min();size_t target_bytes_=0;MemoryCharge workspace_;
+ std::vector<SeriesBuild> series_;std::vector<SegmentBlock> blocks_;std::array<Item,Segment::block_points> pending_{};std::array<uint8_t,8+16+Segment::block_points*24> block_buffer_{};size_t pending_count_=0;uint64_t body_bytes_=0,point_count_=0,compaction_writeback_offset_=0;Version min_version_=std::numeric_limits<Version>::max(),max_version_=0;int64_t min_timestamp_=std::numeric_limits<int64_t>::max(),max_timestamp_=std::numeric_limits<int64_t>::min();size_t target_bytes_=0;MemoryCharge workspace_;
  void open_file(){
   std::lock_guard<std::mutex> lock(state_.mu);
   for(;;){
@@ -30,7 +48,7 @@ class SegmentWriter {
    if(errno!=EEXIST)sysfail("create segment temporary file");
    if(id_==std::numeric_limits<uint64_t>::max())fail("segment file ID exhausted");
   }
-  std::array<uint8_t,segment_header_bytes> empty{};try{write_all(fd_,empty.data(),empty.size());}catch(...){int error=errno;::close(fd_);fd_=-1;::unlink(tmp_.c_str());errno=error;throw;}
+  std::array<uint8_t,segment_header_bytes> empty{};try{checkpoint_write(state_,fd_,empty.data(),empty.size(),SegmentHeader);}catch(...){int error=errno;::close(fd_);fd_=-1;::unlink(tmp_.c_str());errno=error;throw;}
  }
  void reclaim_compaction_file_cache(){
   if(!compaction_)return;
@@ -39,7 +57,7 @@ class SegmentWriter {
   long page_size=::sysconf(_SC_PAGESIZE);if(page_size<=0)fail("cannot determine system page size");
   uint64_t end=uint64_t(position);end-=end%uint64_t(page_size);
   if(end<=compaction_writeback_offset_||end-compaction_writeback_offset_<writeback_chunk)return;
-  if(::fdatasync(fd_)<0)sysfail("write back compaction segment data");
+  profile_call(state_,compaction_,FileSync,[&]{if(::fdatasync(fd_)<0)sysfail("write back compaction segment data");});
   int advice=::posix_fadvise(fd_,off_t(compaction_writeback_offset_),off_t(end-compaction_writeback_offset_),POSIX_FADV_DONTNEED);
   if(advice!=0&&advice!=EINVAL){errno=advice;sysfail("release compaction segment page cache");}
   compaction_writeback_offset_=end;
@@ -47,9 +65,9 @@ class SegmentWriter {
  void flush_block(){
   if(!pending_count_)return;
   if(blocks_.size()==std::numeric_limits<uint32_t>::max())fail("segment block count exhausted");
-  auto encoded=encode_gorilla_block(pending_.data(),pending_count_);
+  auto encoded=profile_call(state_,compaction_,GorillaEncode,[&]{return encode_gorilla_block(pending_.data(),pending_count_);});
   uint32_t sum=checksum(encoded.data(),encoded.size());off_t position=::lseek(fd_,0,SEEK_CUR);if(position<0)sysfail("locate segment block");
-  put32(block_buffer_.data(),uint32_t(pending_count_));put32(block_buffer_.data()+4,sum);write_all(fd_,block_buffer_.data(),8);write_all(fd_,encoded.data(),encoded.size());
+  if(encoded.size()>block_buffer_.size()-8)fail("encoded block exceeds output buffer");put32(block_buffer_.data(),uint32_t(pending_count_));put32(block_buffer_.data()+4,sum);std::memcpy(block_buffer_.data()+8,encoded.data(),encoded.size());profile_call(state_,compaction_,FileWrite,[&]{checkpoint_write(state_,fd_,block_buffer_.data(),8+encoded.size(),SegmentBlockData);if(state_.write_profiling){++write_calls_[0];write_bytes_[0]+=8+encoded.size();}});
   uint32_t payload=uint32_t(8+encoded.size());workspace_.reserve_more(state_.memory,block_row_bytes);body_bytes_+=payload;blocks_.push_back({uint64_t(position),pending_[0].t,pending_[pending_count_-1].t,uint32_t(pending_count_),sum,payload});
   reclaim_compaction_file_cache();
   auto& series=series_.back();series.count+=pending_count_;series.high=pending_[pending_count_-1].t;++series.block_count;point_count_+=pending_count_;pending_count_=0;
@@ -59,7 +77,7 @@ class SegmentWriter {
   workspace_.acquire(state_.memory,65536+block_buffer_.size());
   open_file();
  }
- ~SegmentWriter(){if(fd_>=0)::close(fd_);if(!tmp_.empty())::unlink(tmp_.c_str());if(renamed_&&!completed_&&!final_.empty())::unlink(final_.c_str());}
+ ~SegmentWriter(){if(state_.write_profiling){std::lock_guard<std::mutex> lock(state_.write_profile_mu);auto& calls=compaction_?state_.maintenance_profile.compaction_segment_write_calls:state_.maintenance_profile.flush_segment_write_calls;auto& bytes=compaction_?state_.maintenance_profile.compaction_segment_write_bytes:state_.maintenance_profile.flush_segment_write_bytes;for(size_t i=0;i<3;++i){calls[i]+=write_calls_[i];bytes[i]+=write_bytes_[i];}}if(fd_>=0)::close(fd_);if(!tmp_.empty())::unlink(tmp_.c_str());if(renamed_&&!completed_&&!final_.empty())::unlink(final_.c_str());}
  uint64_t file_id()const{return id_;}
  uint64_t estimated_bytes()const{return body_bytes_+pending_count_*24+series_.size()*series_row_bytes+blocks_.size()*block_row_bytes+segment_header_bytes;}
  bool should_roll()const{return estimated_bytes()>=target_bytes_||series_.size()>=(compaction_?state_.max_series:writer_series_limit);}
@@ -76,16 +94,23 @@ class SegmentWriter {
  SegmentRef finish(){
   if(series_.empty())fail("cannot publish an empty segment");
   flush_block();
+  { MaintenanceSpan index_write(state_,compaction_,FileWrite);
+  constexpr size_t index_batch_capacity=16*1024;MemoryCharge index_batch_charge;index_batch_charge.acquire(state_.memory,index_batch_capacity);
+  auto index_batch=std::make_unique<uint8_t[]>(index_batch_capacity);size_t index_batch_used=0;
+  auto flush_index=[&](CheckpointFileType type,size_t category){if(!index_batch_used)return;checkpoint_write(state_,fd_,index_batch.get(),index_batch_used,type);if(state_.write_profiling){++write_calls_[category];write_bytes_[category]+=index_batch_used;}index_batch_used=0;};
+  auto append_index=[&](const std::vector<uint8_t>& row,CheckpointFileType type,size_t category){if(row.size()>index_batch_capacity)fail("index row exceeds batch capacity");if(row.size()>index_batch_capacity-index_batch_used)flush_index(type,category);std::memcpy(index_batch.get()+index_batch_used,row.data(),row.size());index_batch_used+=row.size();};
   off_t series_offset=::lseek(fd_,0,SEEK_CUR);if(series_offset<0)sysfail("locate segment series index");
-  for(const auto& entry:series_){std::vector<uint8_t> row;row.reserve(series_row_bytes);u64(row,entry.id);put_i64(row,entry.low);put_i64(row,entry.high);u64(row,entry.count);u64(row,entry.first_block);u32(row,entry.block_count);u32(row,0);u32(row,crc(row.data(),row.size()));u32(row,0);if(row.size()!=series_row_bytes)fail("invalid segment series index encoding");write_all(fd_,row.data(),row.size());}
+  for(const auto& entry:series_){std::vector<uint8_t> row;row.reserve(series_row_bytes);u64(row,entry.id);put_i64(row,entry.low);put_i64(row,entry.high);u64(row,entry.count);u64(row,entry.first_block);u32(row,entry.block_count);u32(row,0);u32(row,crc(row.data(),row.size()));u32(row,0);if(row.size()!=series_row_bytes)fail("invalid segment series index encoding");append_index(row,SegmentSeriesIndex,1);}
+  flush_index(SegmentSeriesIndex,1);
   off_t block_offset=::lseek(fd_,0,SEEK_CUR);if(block_offset<0)sysfail("locate segment block index");
-  for(const auto& entry:blocks_){std::vector<uint8_t> row;row.reserve(block_row_bytes);u64(row,entry.offset);put_i64(row,entry.first);put_i64(row,entry.last);u32(row,entry.count);u32(row,entry.checksum);u32(row,entry.payload);u32(row,crc(row.data(),row.size()));write_all(fd_,row.data(),row.size());}
+  for(const auto& entry:blocks_){std::vector<uint8_t> row;row.reserve(block_row_bytes);u64(row,entry.offset);put_i64(row,entry.first);put_i64(row,entry.last);u32(row,entry.count);u32(row,entry.checksum);u32(row,entry.payload);u32(row,crc(row.data(),row.size()));append_index(row,SegmentBlockIndex,2);}
+  flush_index(SegmentBlockIndex,2);
   off_t end=::lseek(fd_,0,SEEK_CUR);if(end<0)sysfail("locate segment end");
   std::vector<uint8_t> header;header.reserve(segment_header_bytes);u32(header,segment_magic);u32(header,1);u64(header,id_);put_i64(header,window_);u64(header,min_version_);u64(header,max_version_);u64(header,series_.size());u64(header,point_count_);u64(header,uint64_t(series_offset));u64(header,uint64_t(block_offset));u64(header,blocks_.size());u64(header,uint64_t(end));put_i64(header,state_.time_window_ticks);put_i64(header,min_timestamp_);put_i64(header,max_timestamp_);u32(header,0);u32(header,crc(header.data(),header.size()));if(header.size()!=segment_header_bytes)fail("invalid segment header encoding");
-  pwrite_all(fd_,header.data(),header.size(),0);
-  fault(compaction_?"compaction_before_segment_sync":"checkpoint_before_segment_sync");if(fsync_once(fd_)<0)sysfail("sync segment");
+  checkpoint_pwrite(state_,fd_,header.data(),header.size(),0,SegmentHeader); }
+  fault(compaction_?"compaction_before_segment_sync":"checkpoint_before_segment_sync");profile_call(state_,compaction_,FileSync,[&]{if(fsync_once(fd_)<0)sysfail("sync segment");});
   fault(compaction_?"compaction_after_segment_sync":"checkpoint_after_segment_sync");if(::close(fd_)<0){fd_=-1;sysfail("close segment");}fd_=-1;
-  fault(compaction_?"compaction_before_segment_rename":"checkpoint_before_segment_rename");if(::rename(tmp_.c_str(),final_.c_str())<0)sysfail("publish segment");renamed_=true;sync_directory(state_.directory);
+  fault(compaction_?"compaction_before_segment_rename":"checkpoint_before_segment_rename");if(::rename(tmp_.c_str(),final_.c_str())<0)sysfail("publish segment");renamed_=true;profile_call(state_,compaction_,FileSync,[&]{sync_directory(state_.directory);});
   fault(compaction_?"compaction_after_segment_rename":"checkpoint_after_segment_rename");
   size_t reserved_entries=series_.size()+blocks_.size();if(reserved_entries<series_.size())fail("segment index reservation overflow");IndexReservation reservation;reservation.acquire(state_.index_budget,reserved_entries);
   auto segment=load_segment(final_,id_,state_.max_series,state_.index_budget,&reservation);
@@ -103,7 +128,7 @@ void publish_manifest(State& s,const std::string& phase,Version version,bool has
  size_t estimate=4096;if(high.size()>(std::numeric_limits<size_t>::max()-estimate)/(sizeof(std::pair<uint64_t,int64_t>)+24))fail("manifest memory estimate overflow");estimate+=high.size()*(sizeof(std::pair<uint64_t,int64_t>)+24);if(refs.size()>(std::numeric_limits<size_t>::max()-estimate)/64)fail("manifest memory estimate overflow");estimate+=refs.size()*64;
  MemoryCharge memory;memory.acquire(s.memory,estimate);auto data=encode_manifest(version,has_cutoff,cutoff,s.time_window_ticks,next_id,refs,high);
  auto tmp=s.directory+"/MANIFEST.tmp",path=s.directory+"/MANIFEST";int fd=::open(tmp.c_str(),O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC,0644);if(fd<0)sysfail("create manifest");
- try{write_all(fd,data.data(),data.size());fault((phase+"_before_manifest_sync").c_str());if(fsync_once(fd)<0)sysfail("sync manifest");fault((phase+"_after_manifest_sync").c_str());if(::close(fd)<0){fd=-1;sysfail("close manifest");}fd=-1;fault((phase+"_before_manifest_rename").c_str());rename_attempted=true;if(::rename(tmp.c_str(),path.c_str())<0)sysfail("publish manifest");fault((phase+"_after_manifest_rename").c_str());sync_directory(s.directory);fault((phase+"_after_manifest_dirsync").c_str());}
+ try{checkpoint_write(s,fd,data.data(),data.size(),ManifestFile);fault((phase+"_before_manifest_sync").c_str());if(fsync_once(fd)<0)sysfail("sync manifest");fault((phase+"_after_manifest_sync").c_str());if(::close(fd)<0){fd=-1;sysfail("close manifest");}fd=-1;fault((phase+"_before_manifest_rename").c_str());rename_attempted=true;if(::rename(tmp.c_str(),path.c_str())<0)sysfail("publish manifest");fault((phase+"_after_manifest_rename").c_str());sync_directory(s.directory);fault((phase+"_after_manifest_dirsync").c_str());}
  catch(...){if(fd>=0)::close(fd);throw;}
 }
 
@@ -115,8 +140,8 @@ void remove_obsolete_segments(const std::string& directory,const std::vector<Seg
 
 void rotate_wal(State& s,Version version,off_t wal_cut){
  fault("wal_rotate_before_create");auto tmp=s.directory+"/WAL.tmp",path=s.directory+"/WAL";int fd=::open(tmp.c_str(),O_CREAT|O_TRUNC|O_RDWR|O_APPEND|O_CLOEXEC,0644);if(fd<0)sysfail("create rotated WAL");
- try{std::vector<uint8_t> marker;u32(marker,magic);u32(marker,8);u64(marker,version);u32(marker,3);u32(marker,crc(marker.data(),marker.size()));u64(marker,version);u32(marker,crc(marker.data(),marker.size()));write_all(fd,marker.data(),marker.size());
-  struct stat wal_stat;if(fstat(s.fd,&wal_stat)<0)sysfail("stat WAL for rotation");if(wal_stat.st_size<wal_cut)fail("WAL shrank during checkpoint");std::vector<uint8_t> chunk(65536);for(off_t pos=wal_cut;pos<wal_stat.st_size;){size_t n=size_t(std::min<off_t>(off_t(chunk.size()),wal_stat.st_size-pos));if(read_at(s.fd,chunk.data(),n,pos)!=n)fail("short WAL read during rotation");write_all(fd,chunk.data(),n);pos+=off_t(n);}
+ try{std::vector<uint8_t> marker;u32(marker,magic);u32(marker,8);u64(marker,version);u32(marker,3);u32(marker,crc(marker.data(),marker.size()));u64(marker,version);u32(marker,crc(marker.data(),marker.size()));checkpoint_write(s,fd,marker.data(),marker.size(),RotatedWal);
+  struct stat wal_stat;if(fstat(s.fd,&wal_stat)<0)sysfail("stat WAL for rotation");if(wal_stat.st_size<wal_cut)fail("WAL shrank during checkpoint");std::vector<uint8_t> chunk(65536);for(off_t pos=wal_cut;pos<wal_stat.st_size;){size_t n=size_t(std::min<off_t>(off_t(chunk.size()),wal_stat.st_size-pos));if(read_at(s.fd,chunk.data(),n,pos)!=n)fail("short WAL read during rotation");checkpoint_write(s,fd,chunk.data(),n,RotatedWal);pos+=off_t(n);}
   fault("wal_rotate_after_copy");fault("wal_rotate_before_sync");if(fsync_once(fd)<0)sysfail("sync rotated WAL");fault("wal_rotate_after_sync");fault("wal_rotate_before_rename");if(::rename(tmp.c_str(),path.c_str())<0)sysfail("install rotated WAL");fault("wal_rotate_after_rename");sync_directory(s.directory);fault("wal_rotate_after_dirsync");int previous=s.fd;s.fd=fd;fd=-1;::close(previous);
  }catch(...){if(fd>=0)::close(fd);throw;}
 }
@@ -181,6 +206,7 @@ bool compact_once(State& s){
  try{
   workspace.acquire(s.memory,workspace_bytes);
   fault("compaction_before_merge");pause_compaction_for_test();
+  { MaintenanceSpan merge(s,true,PrepareMerge);
   struct IndexCursor{size_t source=0,index=0;};auto index_greater=[&](const IndexCursor& a,const IndexCursor& b){return inputs[a.source].segment->index[a.index].first>inputs[b.source].segment->index[b.index].first;};std::vector<IndexCursor> index_heap;index_heap.reserve(inputs.size());for(size_t i=0;i<inputs.size();++i)if(!inputs[i].segment->index.empty())index_heap.push_back({i,0});std::make_heap(index_heap.begin(),index_heap.end(),index_greater);
   std::unique_ptr<SegmentWriter> writer;auto append_output=[&](uint64_t id,const Item& item){if(!writer)writer=std::make_unique<SegmentWriter>(s,selected_window,output_level,true,output_target);writer->append(id,item);if(writer->should_roll()){outputs.push_back(writer->finish());writer.reset();}};
   while(!index_heap.empty()){
@@ -190,15 +216,15 @@ bool compact_once(State& s){
    while(!index_heap.empty()&&inputs[index_heap.front().source].segment->index[index_heap.front().index].first==id){std::pop_heap(index_heap.begin(),index_heap.end(),index_greater);auto cursor=index_heap.back();index_heap.pop_back();same.push_back(cursor);advance_index(cursor);}
    struct Source {const Segment* segment=nullptr;const SegmentEntry* entry=nullptr;uint64_t position=0,block_start=0;size_t block_count=0;std::array<Item,Segment::block_points> cache{};};
    struct PointHead {uint64_t source=0;Item item{};};auto point_greater=[](const PointHead& a,const PointHead& b){return a.item.t>b.item.t;};std::vector<Source> sources;sources.reserve(same.size());std::vector<PointHead> heap;heap.reserve(same.size());
-   for(const auto& cursor:same){const auto& ref=inputs[cursor.source];Source source;source.segment=ref.segment.get();source.entry=&ref.segment->index[cursor.index].second;source.block_count=source.segment->read_block(*source.entry,0,source.cache,&read_requests,&read_bytes);source.position=0;source.block_start=0;heap.push_back({sources.size(),source.cache[0]});sources.push_back(std::move(source));}
+   for(const auto& cursor:same){const auto& ref=inputs[cursor.source];Source source;source.segment=ref.segment.get();source.entry=&ref.segment->index[cursor.index].second;source.block_count=profile_call(s,true,ReadDecode,[&]{return source.segment->read_block(*source.entry,0,source.cache,&read_requests,&read_bytes);});source.position=0;source.block_start=0;heap.push_back({sources.size(),source.cache[0]});sources.push_back(std::move(source));}
    std::make_heap(heap.begin(),heap.end(),point_greater);int64_t previous_time=std::numeric_limits<int64_t>::min();bool have_previous=false;
    while(!heap.empty()){
     std::pop_heap(heap.begin(),heap.end(),point_greater);auto head=heap.back();heap.pop_back();auto& source=sources[head.source];if(have_previous&&head.item.t==previous_time)fail("duplicate timestamp found during compaction");previous_time=head.item.t;have_previous=true;
     if(!has_cutoff||head.item.t>=cutoff)append_output(id,head.item);else ++expired;
-    ++source.position;if(source.position<source.entry->count){uint64_t block=source.position/Segment::block_points;if(source.position-source.block_start>=source.block_count){source.block_count=source.segment->read_block(*source.entry,block,source.cache,&read_requests,&read_bytes);source.block_start=block*Segment::block_points;}Item next=source.cache[size_t(source.position-source.block_start)];heap.push_back({head.source,next});std::push_heap(heap.begin(),heap.end(),point_greater);}
+    ++source.position;if(source.position<source.entry->count){uint64_t block=source.position/Segment::block_points;if(source.position-source.block_start>=source.block_count){source.block_count=profile_call(s,true,ReadDecode,[&]{return source.segment->read_block(*source.entry,block,source.cache,&read_requests,&read_bytes);});source.block_start=block*Segment::block_points;}Item next=source.cache[size_t(source.position-source.block_start)];heap.push_back({head.source,next});std::push_heap(heap.begin(),heap.end(),point_greater);}
    }
   }
-  if(writer){outputs.push_back(writer->finish());writer.reset();}for(const auto& ref:outputs)saturating_add(output_bytes,ref.segment->file_bytes);fault("compaction_after_merge");if(!expiration_cleanup&&outputs.size()>=inputs.size())fail("compaction did not reduce the segment file count");
+  if(writer){outputs.push_back(writer->finish());writer.reset();}for(const auto& ref:outputs)saturating_add(output_bytes,ref.segment->file_bytes);fault("compaction_after_merge"); } if(!expiration_cleanup&&outputs.size()>=inputs.size())fail("compaction did not reduce the segment file count");
   std::unordered_set<uint64_t> input_ids;for(const auto& ref:inputs)input_ids.insert(ref.segment->file_id);
   {
    std::lock_guard<std::mutex> checkpoint_lock(s.checkpoint_mu);std::vector<SegmentRef> replacement;bool stale=false;uint64_t next_id=0;
@@ -208,11 +234,11 @@ bool compact_once(State& s){
     if(!stale){replacement.reserve(s.segments.size()-inputs.size()+outputs.size());for(const auto& ref:s.segments)if(!input_ids.count(ref.segment->file_id))replacement.push_back(ref);for(const auto& ref:outputs)replacement.push_back(ref);std::sort(replacement.begin(),replacement.end(),[](const auto& a,const auto& b){if(a.segment->window_id!=b.segment->window_id)return a.segment->window_id<b.segment->window_id;return a.segment->file_id<b.segment->file_id;});next_id=s.next_file_id;}
    }
    if(stale){for(const auto& ref:outputs){auto path=segment_path(s.directory,ref.segment->file_id);if(::unlink(path.c_str())<0&&errno!=ENOENT)sysfail("discard stale compaction output");}if(!outputs.empty())sync_directory(s.directory);return true;}
-   publish_manifest(s,"compaction",s.checkpoint_version,s.checkpoint_has_cutoff,s.checkpoint_cutoff,next_id,replacement,s.checkpoint_high,manifest_attempted);
+   profile_call(s,true,ManifestPublish,[&]{publish_manifest(s,"compaction",s.checkpoint_version,s.checkpoint_has_cutoff,s.checkpoint_cutoff,next_id,replacement,s.checkpoint_high,manifest_attempted);});
    {
     std::lock_guard<std::mutex> lock(s.mu);if(s.failed)fail("engine poisoned during compaction publication");
     for(const auto& input:inputs){auto found=std::find_if(s.segments.begin(),s.segments.end(),[&](const auto& ref){return ref.segment->file_id==input.segment->file_id;});if(found==s.segments.end()||found->segment!=input.segment)fail("compaction input set changed during publication");}
-    s.segments=std::move(replacement);++s.completed_compactions;saturating_add(s.compaction_microseconds,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-operation_start).count()));saturating_add(s.compaction_bytes_read,read_bytes);saturating_add(s.compaction_bytes_written,output_bytes);saturating_add(s.segment_bytes_written,output_bytes);saturating_add(s.checkpoint_segment_read_requests,read_requests);saturating_add(s.checkpoint_segment_read_bytes,read_bytes);saturating_add(s.expired_points_filtered,expired);if(s.background_error.rfind("compaction failed:",0)==0)s.background_error.clear();s.maintenance_cv.notify_all();
+    MaintenanceSpan install(s,true,MetadataInstall);s.segments=std::move(replacement);++s.completed_compactions;saturating_add(s.compaction_microseconds,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-operation_start).count()));saturating_add(s.compaction_bytes_read,read_bytes);saturating_add(s.compaction_bytes_written,output_bytes);saturating_add(s.segment_bytes_written,output_bytes);saturating_add(s.checkpoint_segment_read_requests,read_requests);saturating_add(s.checkpoint_segment_read_bytes,read_bytes);saturating_add(s.expired_points_filtered,expired);if(s.background_error.rfind("compaction failed:",0)==0)s.background_error.clear();s.maintenance_cv.notify_all();
    }
   }
   for(const auto& ref:inputs){fault("compaction_before_file_gc");auto path=segment_path(s.directory,ref.segment->file_id);if(::unlink(path.c_str())<0&&errno!=ENOENT)sysfail("remove compacted segment");}sync_directory(s.directory);fault("compaction_after_file_gc");
@@ -223,10 +249,12 @@ bool compact_once(State& s){
 } // namespace
 
 void DB::checkpoint(){
- auto keep=state_;auto& s=*keep;std::lock_guard<std::mutex> checkpoint_lock(s.checkpoint_mu);MemoryCharge workspace;Running running(s);auto operation_start=std::chrono::steady_clock::now();
+ auto keep=state_;auto& s=*keep;auto lock_start=s.write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};std::lock_guard<std::mutex> checkpoint_lock(s.checkpoint_mu);
+ uint64_t lock_wait_us=0;if(s.write_profiling){lock_wait_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-lock_start).count());s.record_checkpoint_timing(&MaintenanceProfile::checkpoint_lock_wait,lock_wait_us);}
+ MemoryCharge workspace;Running running(s);auto operation_start=std::chrono::steady_clock::now();CheckpointCapture capture;CaptureScope capture_scope(s.write_profiling?&capture:nullptr);
  Version version=0;bool has_cutoff=false;int64_t cutoff=0;off_t wal_cut=0;std::vector<std::shared_ptr<Series>> frozen;std::vector<SegmentRef> old_segments;std::unordered_map<uint64_t,int64_t> high_snapshot;MemoryCharge high_snapshot_charge;
  {
-  std::unique_lock<std::mutex> lock(s.mu);s.commit_cv.wait(lock,[&]{return !s.commit_pending||s.failed;});if(s.failed)fail("engine poisoned; reopen required");if(s.version==0||s.checkpoint_version==s.version)return;
+  MaintenanceSpan freeze(s,false,FreezePrepare);std::unique_lock<std::mutex> lock(s.mu);s.commit_cv.wait(lock,[&]{return !s.commit_pending||s.failed;});if(s.failed)fail("engine poisoned; reopen required");if(s.version==0||s.checkpoint_version==s.version)return;
   fault("checkpoint_before_freeze");size_t series_count=s.high.size();if(series_count>std::numeric_limits<size_t>::max()/memory_high_charge)fail("checkpoint high-watermark memory overflow");high_snapshot_charge.acquire(s.memory,series_count*memory_high_charge);high_snapshot=s.high;
   auto new_active=std::make_shared<Series>(s.budget,s.memory);old_segments=s.segments;frozen=s.frozen;if(s.series->points.load(std::memory_order_relaxed))frozen.push_back(s.series);
   struct stat wal_stat;if(fstat(s.fd,&wal_stat)<0)sysfail("stat WAL at checkpoint");wal_cut=wal_stat.st_size;version=s.version;has_cutoff=s.has_cutoff;cutoff=s.cutoff;
@@ -234,6 +262,7 @@ void DB::checkpoint(){
  }
  bool manifest_attempted=false,durable_installed=false;uint64_t write_bytes=0,expired_points=0;std::vector<SegmentRef> outputs;
  try{
+  { MaintenanceSpan prepare(s,false,PrepareMerge);
   size_t stream_count=0;for(const auto& generation:frozen){size_t n=generation->size();if(n>std::numeric_limits<size_t>::max()-stream_count)fail("flush stream count overflow");stream_count+=n;}
   if(stream_count>(std::numeric_limits<size_t>::max()-4096)/128)fail("flush workspace estimate overflow");
   workspace.reserve_more(s.memory,stream_count*128+4096);
@@ -248,17 +277,18 @@ void DB::checkpoint(){
    }else ++expired_points;
    ++cursor.pos;if(cursor.pos<cursor.items->size()){heap.push_back(cursor);std::push_heap(heap.begin(),heap.end(),greater);}
   }
-  if(writer){auto output=writer->finish();write_bytes+=output.segment->file_bytes;outputs.push_back(std::move(output));writer.reset();}if(!have_writer)fault("checkpoint_segment_data");else fault("checkpoint_segment_data");pause_checkpoint_for_test();
+  if(writer){auto output=writer->finish();write_bytes+=output.segment->file_bytes;outputs.push_back(std::move(output));writer.reset();}if(!have_writer)fault("checkpoint_segment_data");else fault("checkpoint_segment_data"); } pause_checkpoint_for_test();
   std::vector<SegmentRef> replacement;replacement.reserve(old_segments.size()+outputs.size());for(const auto& ref:old_segments){if(!has_cutoff||ref.segment->max_timestamp>=cutoff)replacement.push_back(ref);else for(const auto& entry:ref.segment->index)expired_points+=entry.second.count;}replacement.insert(replacement.end(),outputs.begin(),outputs.end());std::sort(replacement.begin(),replacement.end(),[](const auto& a,const auto& b){if(a.segment->window_id!=b.segment->window_id)return a.segment->window_id<b.segment->window_id;return a.segment->file_id<b.segment->file_id;});
   uint64_t next_id;{std::lock_guard<std::mutex> lock(s.mu);next_id=s.next_file_id;}
-  publish_manifest(s,"checkpoint",version,has_cutoff,cutoff,next_id,replacement,high_snapshot,manifest_attempted);
+  profile_call(s,false,ManifestPublish,[&]{publish_manifest(s,"checkpoint",version,has_cutoff,cutoff,next_id,replacement,high_snapshot,manifest_attempted);});
   {
    std::lock_guard<std::mutex> lock(s.mu);std::lock_guard<std::mutex> wal_lock(s.wal_mu);if(s.failed)fail("WAL failed during flush; reopen required");
-   s.segments=replacement;s.checkpoint_version=version;s.checkpoint_has_cutoff=has_cutoff;s.checkpoint_cutoff=cutoff;s.checkpoint_high=std::move(high_snapshot);s.checkpoint_high_memory=std::move(high_snapshot_charge);s.frozen.clear();
-   rotate_wal(s,version,wal_cut);if(s.background_error.rfind("checkpoint failed:",0)==0)s.background_error.clear();s.checkpoint_index_retry_waiting=false;s.index_retry_waiting=s.compaction_index_retry_waiting;durable_installed=true;++s.completed_checkpoints;++s.completed_flushes;saturating_add(s.flush_microseconds,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-operation_start).count()));saturating_add(s.flush_bytes_written,write_bytes);saturating_add(s.segment_bytes_written,write_bytes);saturating_add(s.expired_points_filtered,expired_points);s.maintenance_cv.notify_all();
+   MaintenanceSpan install(s,false,MetadataInstall);s.segments=replacement;s.checkpoint_version=version;s.checkpoint_has_cutoff=has_cutoff;s.checkpoint_cutoff=cutoff;s.checkpoint_high=std::move(high_snapshot);s.checkpoint_high_memory=std::move(high_snapshot_charge);s.frozen.clear();
+   profile_call(s,false,WalRotate,[&]{rotate_wal(s,version,wal_cut);});if(s.background_error.rfind("checkpoint failed:",0)==0)s.background_error.clear();s.checkpoint_index_retry_waiting=false;s.index_retry_waiting=s.compaction_index_retry_waiting;durable_installed=true;++s.completed_checkpoints;++s.completed_flushes;saturating_add(s.flush_microseconds,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-operation_start).count()));saturating_add(s.flush_bytes_written,write_bytes);saturating_add(s.segment_bytes_written,write_bytes);saturating_add(s.expired_points_filtered,expired_points);s.maintenance_cv.notify_all();
   }
   remove_obsolete_segments(s.directory,old_segments,replacement);
   schedule_compaction(s);
+  if(s.write_profiling){auto end=std::chrono::steady_clock::now();uint64_t elapsed=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(end-operation_start).count());s.record_checkpoint_timing(&MaintenanceProfile::checkpoint_completed,elapsed);capture.event.start_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(lock_start.time_since_epoch()).count());capture.event.lock_wait_us=lock_wait_us;capture.event.elapsed_us=elapsed;s.record_checkpoint_event(capture.event);}
  }catch(...){std::string cleanup_error;if(!manifest_attempted)cleanup_error=discard_unpublished_outputs(s.directory,outputs);std::lock_guard<std::mutex> lock(s.mu);if(manifest_attempted&&!durable_installed)s.failed=true;if(!cleanup_error.empty()&&s.background_error.empty())s.background_error=std::string("checkpoint failed: ")+cleanup_error;throw;}
 }
 

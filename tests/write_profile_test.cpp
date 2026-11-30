@@ -29,7 +29,35 @@ int main() {
       for(int64_t t=1;t<=8;++t)db->put({w,t,double(w*100+t)}, tsdb::WriteOptions{true});
     });
     for(auto& writer:writers)writer.join();
+    db->checkpoint();
     auto metrics=db->metrics();const auto& p=metrics.write_profile;
+    assert(metrics.maintenance_profile.enabled);
+    assert(metrics.maintenance_profile.checkpoint_lock_wait.count>=1);
+    assert(metrics.maintenance_profile.checkpoint_completed.count==1);
+    assert(metrics.maintenance_profile.checkpoints.size()==1);
+    assert(metrics.maintenance_profile.checkpoint_dropped==0);
+    const auto& checkpoint=metrics.maintenance_profile.checkpoints.front();
+    uint64_t exclusive_ns=0;for(auto ns:checkpoint.exclusive_ns)exclusive_ns+=ns;
+    assert(exclusive_ns<=checkpoint.elapsed_us*1000+1000);
+    assert(checkpoint.exclusive_ns[FreezePrepare]>0);
+    assert(checkpoint.exclusive_ns[GorillaEncode]>0);
+    assert(checkpoint.exclusive_ns[ManifestPublish]>0);
+    assert(checkpoint.exclusive_ns[WalRotate]>0);
+    for(size_t i=0;i<CheckpointFileTypeCount;++i){const auto& write=checkpoint.writes[i];uint64_t count=0;for(auto n:write.size_histogram)count+=n;assert(count==write.calls);assert(write.calls>0&&write.bytes>0);}
+    assert(checkpoint.writes[SegmentSeriesIndex].calls==1);
+    assert(checkpoint.writes[SegmentBlockIndex].calls==1);
+    assert(checkpoint.writes[SegmentHeader].calls==2);
+
+    assert(metrics.maintenance_profile.flush_segment_write_calls[0]==4);
+    assert(metrics.maintenance_profile.flush_segment_write_calls[1]==1);
+    assert(metrics.maintenance_profile.flush_segment_write_calls[2]==1);
+    for(size_t i=0;i<3;++i)assert(metrics.maintenance_profile.flush_segment_write_bytes[i]>0);
+    assert(metrics.maintenance_profile.flush_ns[GorillaEncode]>0);
+    assert(metrics.maintenance_profile.flush_ns[FileWrite]>0);
+    assert(metrics.maintenance_profile.flush_ns[FileSync]>0);
+    assert(metrics.maintenance_profile.flush_ns[ManifestPublish]>0);
+    assert(metrics.maintenance_profile.flush_ns[WalRotate]>0);
+    assert(metrics.backpressure_profile.events.empty());
     assert(p.enabled);
     assert(p.request_prepare.count==33);
     assert(p.queue_lock_wait.count==66);
@@ -55,7 +83,13 @@ int main() {
   {
     auto db=DB::open((root/"unprofiled").string(),disabled);
     assert(db->put({7,0,7.0}, tsdb::WriteOptions{true})==1);
-    const auto p=db->metrics().write_profile;
+    db->checkpoint();
+    const auto metrics=db->metrics();
+    assert(!metrics.maintenance_profile.enabled);
+    assert(metrics.maintenance_profile.checkpoint_lock_wait.count==0);
+    assert(metrics.maintenance_profile.flush_segment_write_calls[0]==0);
+    assert(metrics.maintenance_profile.flush_ns[GorillaEncode]==0);
+    const auto p=metrics.write_profile;
     assert(!p.enabled);
     assert(p.request_prepare.count==0&&p.wal_sync.count==0);
   }

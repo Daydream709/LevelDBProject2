@@ -60,6 +60,15 @@ struct WriteProfileMetrics {
   TimingMetrics publish;
   TimingMetrics backpressure_wait;
 };
+enum BackpressureReason : uint32_t { BufferFull=1, CheckpointRunning=2, FrozenLimit=4, PendingFlushLimit=8, SegmentLimit=16 };
+struct BackpressureEvent { uint64_t start_us=0, duration_us=0; uint32_t reasons=0, wake_reasons=0; bool wake_failed=false,wake_background_error=false; size_t buffered_points=0, frozen_generations=0, pending_bytes=0, affected_window_files=0; };
+struct BackpressureProfile { static constexpr size_t capacity=65536; uint64_t dropped=0; std::array<TimingMetrics,5> reasons{}; std::vector<BackpressureEvent> events; };
+enum MaintenanceStage : size_t { PrepareMerge, ReadDecode, GorillaEncode, FileWrite, FileSync, ManifestPublish, MetadataInstall, WalRotate, FreezePrepare, StageCount };
+// Size buckets: <=8, 64, 256, 1K, 4K, 16K, 64K, and >64K bytes.
+struct CheckpointWriteStats { uint64_t calls=0, bytes=0; std::array<uint64_t,8> size_histogram{}; };
+enum CheckpointFileType : size_t { SegmentBlockData, SegmentSeriesIndex, SegmentBlockIndex, ManifestFile, RotatedWal, SegmentHeader, CheckpointFileTypeCount };
+struct CheckpointEvent { uint64_t start_us=0, lock_wait_us=0, elapsed_us=0; std::array<uint64_t,StageCount> exclusive_ns{}; std::array<CheckpointWriteStats,CheckpointFileTypeCount> writes{}; };
+struct MaintenanceProfile { static constexpr size_t checkpoint_capacity=65536; uint64_t checkpoint_dropped=0; std::vector<CheckpointEvent> checkpoints; bool enabled=false; TimingMetrics checkpoint_lock_wait; TimingMetrics checkpoint_completed; std::array<uint64_t,3> flush_segment_write_calls{},flush_segment_write_bytes{},compaction_segment_write_calls{},compaction_segment_write_bytes{}; std::array<uint64_t,StageCount> flush_ns{}; std::array<uint64_t,StageCount> compaction_ns{}; };
 struct RecoveryStats {
   uint64_t wal_size_bytes = 0;
   uint64_t wal_read_bytes = 0;
@@ -116,6 +125,8 @@ struct Metrics {
   size_t memory_used_bytes;
   size_t memory_limit_bytes;
   WriteProfileMetrics write_profile;
+  BackpressureProfile backpressure_profile;
+  MaintenanceProfile maintenance_profile;
 };
 enum class Operation { Count, Sum, Min, Max, Avg };
 struct AggregateResult { uint64_t series_id; int64_t bucket_start, bucket_end; uint64_t count; double value; };
@@ -152,6 +163,9 @@ class DB {
   RecoveryStats recovery_stats() const;
   std::unique_ptr<ScanCursor> scan(const std::vector<uint64_t>& series, int64_t start, int64_t end);
   std::unique_ptr<AggregateCursor> aggregate(const std::vector<uint64_t>& series, int64_t start, int64_t end, int64_t window, Operation op);
+#ifdef TSDB_FAULT_INJECTION
+  void test_notify_maintenance();
+#endif
  private:
   explicit DB(std::shared_ptr<State> state);
   std::shared_ptr<State> state_;

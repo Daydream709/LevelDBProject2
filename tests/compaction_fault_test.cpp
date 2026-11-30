@@ -14,6 +14,7 @@ namespace fs = std::filesystem;
 
 static Options test_options() {
   Options options;
+  options.write_profiling = true;
   options.background_maintenance = false;
   options.time_window_ticks = 100;
   options.segment_target_bytes = 4096;

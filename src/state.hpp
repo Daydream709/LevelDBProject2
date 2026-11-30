@@ -77,12 +77,22 @@ int64_t window_id(int64_t,int64_t);
 
 }
 using namespace internal;
+inline uint32_t generation_backpressure_mask(bool freeze,bool checkpoint,size_t frozen,size_t frozen_limit,size_t pending,size_t pending_limit,bool files){
+ uint32_t mask=0;if(freeze){if(checkpoint)mask|=CheckpointRunning;if(frozen>=frozen_limit)mask|=FrozenLimit;if(pending>pending_limit)mask|=PendingFlushLimit;}if(files)mask|=SegmentLimit;return mask;
+}
 struct DB::State {
  std::mutex mu; std::mutex checkpoint_mu,compaction_mu,wal_mu; std::condition_variable background_cv,compaction_cv,commit_cv,maintenance_cv;
  std::mutex query_mu;size_t active_queries=0,active_query_series=0,active_query_heads=0,max_active_queries=0,max_query_series=0,max_active_query_series=0,max_active_query_heads=0;
  bool background_requested=false,compaction_requested=false,background_stop=false,checkpoint_running=false,compaction_running=false,index_retry_waiting=false,checkpoint_index_retry_waiting=false,compaction_index_retry_waiting=false,commit_pending=false;uint64_t background_index_capacity_failures=0;
  std::string background_error;size_t flush_points=0,max_frozen_generations=0,max_pending_flush_bytes=0;int64_t time_window_ticks=1000000;size_t segment_target_bytes=0,compaction_trigger_files=0,compaction_backpressure_files=0,compaction_max_input_bytes=0;bool group_commit=true,background_maintenance=true,checkpoint_has_cutoff=false;int64_t checkpoint_cutoff=0;uint64_t completed_checkpoints=0,completed_flushes=0,flush_microseconds=0,flush_bytes_written=0,completed_compactions=0,compaction_microseconds=0,compaction_bytes_read=0,compaction_bytes_written=0,segment_bytes_written=0,checkpoint_segment_read_requests=0,checkpoint_segment_read_bytes=0,expired_points_filtered=0,write_transactions_during_checkpoint=0,queries_started_during_checkpoint=0,write_transactions_during_compaction=0,queries_started_during_compaction=0,write_backpressure_events=0,wal_syncs=0,wal_synced_transactions=0,wal_max_group=0,wal_sync_microseconds=0,queue_requests=0,queue_wait_microseconds=0,max_queue_wait_microseconds=0;RecoveryStats recovery;
- bool write_profiling=false;std::mutex write_profile_mu;WriteProfileMetrics write_profile;
+ bool write_profiling=false;std::mutex write_profile_mu;WriteProfileMetrics write_profile; BackpressureProfile backpressure_profile; MaintenanceProfile maintenance_profile;
+ void record_checkpoint_event(CheckpointEvent e){if(!write_profiling)return;std::lock_guard<std::mutex> lock(write_profile_mu);if(maintenance_profile.checkpoints.size()<MaintenanceProfile::checkpoint_capacity){try{maintenance_profile.checkpoints.push_back(e);}catch(const std::bad_alloc&){++maintenance_profile.checkpoint_dropped;}}else ++maintenance_profile.checkpoint_dropped;}
+ void record_checkpoint_timing(TimingMetrics MaintenanceProfile::*field,uint64_t us){
+  if(!write_profiling)return;static constexpr uint64_t upper[11]={0,1,2,5,10,25,50,100,250,500,1000};
+  std::lock_guard<std::mutex> lock(write_profile_mu);auto& t=maintenance_profile.*field;++t.count;t.total_microseconds+=us;t.max_microseconds=std::max(t.max_microseconds,us);size_t i=0;while(i<11&&us>upper[i])++i;++t.histogram[i];
+ }
+ void record_maintenance(bool compaction,MaintenanceStage stage,uint64_t ns){if(!write_profiling)return;std::lock_guard<std::mutex> lock(write_profile_mu);auto& values=compaction?maintenance_profile.compaction_ns:maintenance_profile.flush_ns;values[size_t(stage)]+=ns;}
+ void record_backpressure(BackpressureEvent e){if(!write_profiling)return;static constexpr uint64_t upper[11]={0,1,2,5,10,25,50,100,250,500,1000};for(size_t i=0;i<5;++i)if(e.reasons&(1u<<i)){auto& t=backpressure_profile.reasons[i];++t.count;t.total_microseconds+=e.duration_us;t.max_microseconds=std::max(t.max_microseconds,e.duration_us);size_t b=0;while(b<11&&e.duration_us>upper[b])++b;++t.histogram[b];}if(backpressure_profile.events.size()<BackpressureProfile::capacity){try{backpressure_profile.events.push_back(e);}catch(const std::bad_alloc&){++backpressure_profile.dropped;}}else ++backpressure_profile.dropped;}
  std::shared_ptr<MemoryBudget> memory=std::make_shared<MemoryBudget>();SegmentBlockCache segment_block_cache;MemoryCharge high_memory,checkpoint_high_memory;
  std::shared_ptr<BufferBudget> budget=std::make_shared<BufferBudget>();std::shared_ptr<IndexBudget> index_budget=std::make_shared<IndexBudget>(); size_t max_series=0; int fd=-1; int lock_fd=-1; bool failed=false; Version version=0; bool has_cutoff=false; int64_t cutoff=0;
  std::string directory; std::shared_ptr<Series> series; std::vector<std::shared_ptr<Series>> frozen;
