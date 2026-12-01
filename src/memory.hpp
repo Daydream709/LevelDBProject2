@@ -105,7 +105,7 @@ class SegmentBlockCache {
   SegmentBlockCacheStats result{};for(const auto& shard:shards){std::lock_guard<std::mutex> lock(shard.mu);result.bytes+=shard.cached_bytes;result.hits+=shard.hits;result.misses+=shard.misses;result.evictions+=shard.evictions;}return result;
  }
 };
-struct BufferBudget {std::atomic<size_t> points{0};size_t maximum=0;};
+struct BufferBudget {std::atomic<size_t> points{0};std::atomic<uint64_t> generation_releases{0};size_t maximum=0;};
 constexpr size_t series_shards=64;
 constexpr size_t memory_point_charge=64;
 constexpr size_t memory_series_charge=128;
@@ -113,8 +113,9 @@ constexpr size_t memory_high_charge=64;
 struct Series {
  struct Shard { mutable std::mutex mu;std::unordered_map<uint64_t,std::vector<Item>> data; };
  std::shared_ptr<BufferBudget> budget;std::shared_ptr<MemoryBudget> memory;std::array<Shard,series_shards> shards;std::atomic<size_t> points{0},resident_bytes{0};
+ uint64_t profiling_generation_id=0,profiling_frozen_us=0;
  explicit Series(std::shared_ptr<BufferBudget> b,std::shared_ptr<MemoryBudget> m):budget(std::move(b)),memory(std::move(m)){constexpr size_t base=sizeof(Series)+64;memory->reserve(base);resident_bytes.store(base,std::memory_order_relaxed);}
- ~Series(){budget->points.fetch_sub(points.load(std::memory_order_relaxed),std::memory_order_relaxed);memory->release(resident_bytes.load(std::memory_order_relaxed));}
+ ~Series(){auto count=points.load(std::memory_order_relaxed);budget->points.fetch_sub(count,std::memory_order_relaxed);if(count)budget->generation_releases.fetch_add(1,std::memory_order_release);memory->release(resident_bytes.load(std::memory_order_relaxed));}
  static size_t shard_for(uint64_t id){id^=id>>33;id*=0xff51afd7ed558ccdULL;id^=id>>33;return size_t(id%series_shards);}
  bool contains(uint64_t id) const {auto& shard=shards[shard_for(id)];std::lock_guard<std::mutex> lock(shard.mu);return shard.data.find(id)!=shard.data.end();}
  size_t size() const {size_t result=0;for(const auto& shard:shards){std::lock_guard<std::mutex> lock(shard.mu);result+=shard.data.size();}return result;}

@@ -14,9 +14,9 @@ using Version = uint64_t;
 struct WriteOptions { bool sync = false; };
 struct Options {
   size_t max_memory_bytes = 448 * 1024 * 1024;
-  size_t max_buffer_points = 262144;
+  size_t max_buffer_points = 524288;
   size_t flush_points = 131072;
-  size_t max_frozen_generations = 2;
+  size_t max_frozen_generations = 3;
   size_t max_pending_flush_bytes = 128 * 1024 * 1024;
   int64_t time_window_ticks = 1000000;
   size_t segment_target_bytes = 16 * 1024 * 1024;
@@ -68,7 +68,9 @@ enum MaintenanceStage : size_t { PrepareMerge, ReadDecode, GorillaEncode, FileWr
 struct CheckpointWriteStats { uint64_t calls=0, bytes=0; std::array<uint64_t,8> size_histogram{}; };
 enum CheckpointFileType : size_t { SegmentBlockData, SegmentSeriesIndex, SegmentBlockIndex, ManifestFile, RotatedWal, SegmentHeader, CheckpointFileTypeCount };
 struct CheckpointEvent { uint64_t start_us=0, lock_wait_us=0, elapsed_us=0; std::array<uint64_t,StageCount> exclusive_ns{}; std::array<CheckpointWriteStats,CheckpointFileTypeCount> writes{}; };
-struct MaintenanceProfile { static constexpr size_t checkpoint_capacity=65536; uint64_t checkpoint_dropped=0; std::vector<CheckpointEvent> checkpoints; bool enabled=false; TimingMetrics checkpoint_lock_wait; TimingMetrics checkpoint_completed; std::array<uint64_t,3> flush_segment_write_calls{},flush_segment_write_bytes{},compaction_segment_write_calls{},compaction_segment_write_bytes{}; std::array<uint64_t,StageCount> flush_ns{}; std::array<uint64_t,StageCount> compaction_ns{}; };
+struct GenerationEvent { uint64_t id=0, frozen_us=0, flush_start_us=0, flush_end_us=0; size_t points=0, charged_bytes=0; };
+struct CompactionEvent { uint64_t start_us=0,end_us=0,publication_wait_us=0; };
+struct MaintenanceProfile { static constexpr size_t checkpoint_capacity=65536, generation_capacity=65536, compaction_capacity=65536; uint64_t checkpoint_dropped=0,generation_dropped=0,compaction_dropped=0; std::vector<CheckpointEvent> checkpoints; std::vector<GenerationEvent> generations; std::vector<CompactionEvent> compactions; bool enabled=false; TimingMetrics checkpoint_lock_wait; TimingMetrics checkpoint_completed; std::array<uint64_t,3> flush_segment_write_calls{},flush_segment_write_bytes{},compaction_segment_write_calls{},compaction_segment_write_bytes{}; std::array<uint64_t,StageCount> flush_ns{}; std::array<uint64_t,StageCount> compaction_ns{}; };
 struct RecoveryStats {
   uint64_t wal_size_bytes = 0;
   uint64_t wal_read_bytes = 0;
@@ -80,6 +82,7 @@ struct RecoveryStats {
   uint64_t total_us = 0;
 };
 struct Metrics {
+  size_t active_points, active_charged_bytes, frozen_points, frozen_charged_bytes;
   size_t buffered_points;
   bool checkpoint_running;
   bool compaction_running;

@@ -151,9 +151,9 @@ struct Running {
  ~Running(){std::lock_guard<std::mutex> lock(state.mu);state.checkpoint_running=false;state.maintenance_cv.notify_all();state.background_cv.notify_all();}
 };
 struct CompactionRunning {
- State& state;
- explicit CompactionRunning(State& s):state(s){std::lock_guard<std::mutex> lock(state.mu);state.compaction_running=true;}
- ~CompactionRunning(){std::lock_guard<std::mutex> lock(state.mu);state.compaction_running=false;state.maintenance_cv.notify_all();state.compaction_cv.notify_all();}
+ State& state;CompactionEvent event;
+ explicit CompactionRunning(State& s):state(s){if(state.write_profiling)event.start_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());std::lock_guard<std::mutex> lock(state.mu);state.compaction_running=true;}
+ ~CompactionRunning(){{std::lock_guard<std::mutex> lock(state.mu);state.compaction_running=false;state.maintenance_cv.notify_all();state.compaction_cv.notify_all();}if(state.write_profiling){event.end_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());state.record_compaction(event);}}
 };
 
 void schedule_compaction(State& s){
@@ -226,7 +226,7 @@ bool compact_once(State& s){
   if(writer){outputs.push_back(writer->finish());writer.reset();}for(const auto& ref:outputs)saturating_add(output_bytes,ref.segment->file_bytes);fault("compaction_after_merge"); } if(!expiration_cleanup&&outputs.size()>=inputs.size())fail("compaction did not reduce the segment file count");
   std::unordered_set<uint64_t> input_ids;for(const auto& ref:inputs)input_ids.insert(ref.segment->file_id);
   {
-   std::lock_guard<std::mutex> checkpoint_lock(s.checkpoint_mu);std::vector<SegmentRef> replacement;bool stale=false;uint64_t next_id=0;
+   auto publication_start=s.write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};std::lock_guard<std::mutex> checkpoint_lock(s.checkpoint_mu);if(s.write_profiling)running.event.publication_wait_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-publication_start).count());std::vector<SegmentRef> replacement;bool stale=false;uint64_t next_id=0;
    {
     std::lock_guard<std::mutex> lock(s.mu);if(s.failed)fail("engine poisoned during compaction publication");
     for(const auto& input:inputs){auto found=std::find_if(s.segments.begin(),s.segments.end(),[&](const auto& ref){return ref.segment->file_id==input.segment->file_id;});if(found==s.segments.end()||found->segment!=input.segment){stale=true;break;}}
@@ -255,12 +255,15 @@ void DB::checkpoint(){
  {
   MaintenanceSpan freeze(s,false,FreezePrepare);std::unique_lock<std::mutex> lock(s.mu);s.commit_cv.wait(lock,[&]{return !s.commit_pending||s.failed;});if(s.failed)fail("engine poisoned; reopen required");if(s.version==0||s.checkpoint_version==s.version)return;
   fault("checkpoint_before_freeze");size_t series_count=s.high.size();if(series_count>std::numeric_limits<size_t>::max()/memory_high_charge)fail("checkpoint high-watermark memory overflow");high_snapshot_charge.acquire(s.memory,series_count*memory_high_charge);high_snapshot=s.high;
-  auto new_active=std::make_shared<Series>(s.budget,s.memory);old_segments=s.segments;frozen=s.frozen;if(s.series->points.load(std::memory_order_relaxed))frozen.push_back(s.series);
+  auto new_active=std::make_shared<Series>(s.budget,s.memory);old_segments=s.segments;frozen=s.frozen;bool freeze_active=s.series->points.load(std::memory_order_relaxed)!=0;if(freeze_active)frozen.push_back(s.series);
   struct stat wal_stat;if(fstat(s.fd,&wal_stat)<0)sysfail("stat WAL at checkpoint");wal_cut=wal_stat.st_size;version=s.version;has_cutoff=s.has_cutoff;cutoff=s.cutoff;
-  s.frozen=frozen;s.series=std::move(new_active);fault("checkpoint_after_freeze");
+  s.frozen=frozen;if(freeze_active)s.profile_freeze(s.series);s.series=std::move(new_active);fault("checkpoint_after_freeze");
  }
  bool manifest_attempted=false,durable_installed=false;uint64_t write_bytes=0,expired_points=0;std::vector<SegmentRef> outputs;
  try{
+#ifdef TSDB_FAULT_INJECTION
+  if(const char* notify=std::getenv("TSDB_TEST_EARLY_FLUSH_NOTIFY_FD")){const char* resume=std::getenv("TSDB_TEST_EARLY_FLUSH_RESUME_FD");if(!resume)fail("missing early flush resume fd");char byte='x';if(::write(std::atoi(notify),&byte,1)!=1||::read(std::atoi(resume),&byte,1)!=1)fail("early flush pause failed");}
+#endif
   { MaintenanceSpan prepare(s,false,PrepareMerge);
   size_t stream_count=0;for(const auto& generation:frozen){size_t n=generation->size();if(n>std::numeric_limits<size_t>::max()-stream_count)fail("flush stream count overflow");stream_count+=n;}
   if(stream_count>(std::numeric_limits<size_t>::max()-4096)/128)fail("flush workspace estimate overflow");
@@ -282,16 +285,17 @@ void DB::checkpoint(){
   }
   if(writer){auto output=writer->finish();write_bytes+=output.segment->file_bytes;outputs.push_back(std::move(output));writer.reset();}if(!have_writer)fault("checkpoint_segment_data");else fault("checkpoint_segment_data"); } pause_checkpoint_for_test();
   std::vector<SegmentRef> replacement;replacement.reserve(old_segments.size()+outputs.size());for(const auto& ref:old_segments){if(!has_cutoff||ref.segment->max_timestamp>=cutoff)replacement.push_back(ref);else for(const auto& entry:ref.segment->index)expired_points+=entry.second.count;}replacement.insert(replacement.end(),outputs.begin(),outputs.end());std::sort(replacement.begin(),replacement.end(),[](const auto& a,const auto& b){if(a.segment->window_id!=b.segment->window_id)return a.segment->window_id<b.segment->window_id;return a.segment->file_id<b.segment->file_id;});
-  uint64_t next_id;{std::lock_guard<std::mutex> lock(s.mu);next_id=s.next_file_id;}
+  uint64_t next_id;{std::lock_guard<std::mutex> lock(s.mu);if(s.frozen.size()<frozen.size()||!std::equal(frozen.begin(),frozen.end(),s.frozen.begin()))fail("checkpoint frozen generation prefix changed");next_id=s.next_file_id;}
   profile_call(s,false,ManifestPublish,[&]{publish_manifest(s,"checkpoint",version,has_cutoff,cutoff,next_id,replacement,high_snapshot,manifest_attempted);});
   {
    std::lock_guard<std::mutex> lock(s.mu);std::lock_guard<std::mutex> wal_lock(s.wal_mu);if(s.failed)fail("WAL failed during flush; reopen required");
-   MaintenanceSpan install(s,false,MetadataInstall);s.segments=replacement;s.checkpoint_version=version;s.checkpoint_has_cutoff=has_cutoff;s.checkpoint_cutoff=cutoff;s.checkpoint_high=std::move(high_snapshot);s.checkpoint_high_memory=std::move(high_snapshot_charge);s.frozen.clear();
+   if(s.frozen.size()<frozen.size()||!std::equal(frozen.begin(),frozen.end(),s.frozen.begin()))fail("checkpoint frozen generation prefix changed; reopen required");
+   fault("checkpoint_before_frozen_remove");MaintenanceSpan install(s,false,MetadataInstall);s.segments=replacement;s.checkpoint_version=version;s.checkpoint_has_cutoff=has_cutoff;s.checkpoint_cutoff=cutoff;s.checkpoint_high=std::move(high_snapshot);s.checkpoint_high_memory=std::move(high_snapshot_charge);s.frozen.erase(s.frozen.begin(),s.frozen.begin()+frozen.size());fault("checkpoint_after_frozen_remove");
    profile_call(s,false,WalRotate,[&]{rotate_wal(s,version,wal_cut);});if(s.background_error.rfind("checkpoint failed:",0)==0)s.background_error.clear();s.checkpoint_index_retry_waiting=false;s.index_retry_waiting=s.compaction_index_retry_waiting;durable_installed=true;++s.completed_checkpoints;++s.completed_flushes;saturating_add(s.flush_microseconds,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-operation_start).count()));saturating_add(s.flush_bytes_written,write_bytes);saturating_add(s.segment_bytes_written,write_bytes);saturating_add(s.expired_points_filtered,expired_points);s.maintenance_cv.notify_all();
   }
   remove_obsolete_segments(s.directory,old_segments,replacement);
   schedule_compaction(s);
-  if(s.write_profiling){auto end=std::chrono::steady_clock::now();uint64_t elapsed=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(end-operation_start).count());s.record_checkpoint_timing(&MaintenanceProfile::checkpoint_completed,elapsed);capture.event.start_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(lock_start.time_since_epoch()).count());capture.event.lock_wait_us=lock_wait_us;capture.event.elapsed_us=elapsed;s.record_checkpoint_event(capture.event);}
+  if(s.write_profiling){auto end=std::chrono::steady_clock::now();uint64_t elapsed=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(end-operation_start).count());s.record_checkpoint_timing(&MaintenanceProfile::checkpoint_completed,elapsed);capture.event.start_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(lock_start.time_since_epoch()).count());capture.event.lock_wait_us=lock_wait_us;capture.event.elapsed_us=elapsed;s.record_checkpoint_event(capture.event);auto start_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(operation_start.time_since_epoch()).count());auto end_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(end.time_since_epoch()).count());for(const auto& generation:frozen)s.record_generation({generation->profiling_generation_id,generation->profiling_frozen_us,start_us,end_us,generation->points.load(std::memory_order_relaxed),generation->resident_bytes.load(std::memory_order_relaxed)});}
  }catch(...){std::string cleanup_error;if(!manifest_attempted)cleanup_error=discard_unpublished_outputs(s.directory,outputs);std::lock_guard<std::mutex> lock(s.mu);if(manifest_attempted&&!durable_installed)s.failed=true;if(!cleanup_error.empty()&&s.background_error.empty())s.background_error=std::string("checkpoint failed: ")+cleanup_error;throw;}
 }
 

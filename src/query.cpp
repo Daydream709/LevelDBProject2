@@ -68,7 +68,7 @@ class ScanImpl final:public ScanCursor {
  }
  public:
  ~ScanImpl() override{close();}
- ScanImpl(std::shared_ptr<DB::State> state,std::shared_ptr<QueryLease> ticket,const std::vector<uint64_t>& ids,int64_t start,int64_t finish):lease(std::move(ticket)),s(std::move(state)),end(finish){
+ ScanImpl(std::shared_ptr<DB::State> state,std::shared_ptr<QueryLease> ticket,const std::vector<uint64_t>& ids,int64_t start,int64_t finish):lease(std::move(ticket)),s(std::move(state)),end(finish){try{
   auto sorted=ids;std::sort(sorted.begin(),sorted.end());sorted.erase(std::unique(sorted.begin(),sorted.end()),sorted.end());int64_t first_window=0,last_window=-1;
   {
    std::lock_guard<std::mutex> lock(s->mu);if(s->checkpoint_running)++s->queries_started_during_checkpoint;if(s->compaction_running)++s->queries_started_during_compaction;view=s->version;memory=s->frozen;memory.push_back(s->series);segments=s->segments;
@@ -81,12 +81,15 @@ class ScanImpl final:public ScanCursor {
   }
   // Segment files and indexes are immutable and pinned by this cursor.
   pause_query_for_test("open");
+#ifdef TSDB_FAULT_INJECTION
+  fault("query_after_memory_capture");
+#endif
   for(auto id:sorted)for(size_t source=0;source<segments.size();++source){auto& segment=*segments[source].segment;if(segment.window_id<first_window||segment.window_id>last_window)continue;auto entry=segment.find_index(id);if(entry){const auto& e=*entry;
    // A series entry's high watermark is its last timestamp (or its historical
    // high for an empty, fully expired entry), so these sources cannot match.
    if(!e.count||e.high<start||e.low>=end)continue;
    std::array<Item,Segment::block_points> primed{};size_t primed_count=0;std::shared_ptr<DecodedBlock> primed_block;uint64_t position=segment.lower_bound(e,start,primed,primed_count,&s->segment_block_cache,&primed_block);add_disk(source,id,position,primed_count?&primed:nullptr,primed_count,std::move(primed_block));}}
-  initializing=false;
+  initializing=false;}catch(...){close();throw;}
  }
  bool next(Point& out)override{
   if(closed)return false;
@@ -102,7 +105,10 @@ class ScanImpl final:public ScanCursor {
    return true;
   }catch(...){close();throw;}
  }
- void close()override{if(closed)return;closed=true;auto releases=s->index_budget->releases.load(std::memory_order_acquire);heap={};std::deque<DiskStream>().swap(disk_streams);std::vector<std::shared_ptr<Series>>().swap(memory);std::vector<SegmentRef>().swap(segments);s.reset();if(lease){lease->release_heads();lease->finish_scan(releases);}lease.reset();}
+ // Drop pinned generations before taking mu, then notify under the same
+ // mutex used by buffer waiters. This avoids both long frees under mu and a
+ // lost wake between a waiter's predicate check and condition-variable wait.
+ void close()override{if(closed)return;closed=true;auto releases=s->index_budget->releases.load(std::memory_order_acquire);heap={};std::deque<DiskStream>().swap(disk_streams);const auto generations_before=s->budget->generation_releases.load(std::memory_order_acquire);std::vector<std::shared_ptr<Series>>().swap(memory);if(s->budget->generation_releases.load(std::memory_order_acquire)!=generations_before){std::lock_guard<std::mutex> lock(s->mu);s->maintenance_cv.notify_all();}std::vector<SegmentRef>().swap(segments);s.reset();if(lease){lease->release_heads();lease->finish_scan(releases);}lease.reset();}
 };
 class AggregateImpl final:public AggregateCursor {
  std::shared_ptr<QueryLease> lease;std::unique_ptr<ScanCursor> scan; int64_t start,end,window;Operation op;bool have=false,closed=false; Point pending{}; std::vector<AggregateResult> ready;size_t index=0;
