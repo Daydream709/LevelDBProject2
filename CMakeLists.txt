@@ -2,10 +2,16 @@ cmake_minimum_required(VERSION 3.16)
 project(project2_tsdb LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+option(TSDB_EXPERIMENTAL_QUERY_RUNS "Enable isolated experimental floating aggregation (not approved for default use)" OFF)
+set(TSDB_QUERY_SOURCES src/query.cpp)
+if(TSDB_EXPERIMENTAL_QUERY_RUNS)
+  set(TSDB_QUERY_SOURCES src/query.cpp src/query_isolated.cpp)
+  set_source_files_properties(src/query.cpp PROPERTIES COMPILE_DEFINITIONS TSDB_QUERY_ISOLATED)
+endif()
 set(TSDB_CORE_SOURCES
   src/db.cpp
   src/io.cpp
-  src/query.cpp
+  ${TSDB_QUERY_SOURCES}
   src/wal.cpp
   src/checkpoint.cpp
   src/segment.cpp
@@ -16,12 +22,46 @@ target_include_directories(tsdb PUBLIC include)
 target_compile_options(tsdb PRIVATE -Wall -Wextra)
 target_link_libraries(tsdb PUBLIC pthread)
 enable_testing()
-foreach(test_name IN ITEMS test crc_test gorilla_test format_identity_test compressed_database_test model_test checkpoint_test levels_test expiration_test expiration_level_test expiration_noop_test expiration_suffix_test expiration_suffix_matrix_test checkpoint_blocks_test time_window_backend_test query_cache_test write_profile_test backpressure_accounting_test many_series_test query_mode_test query_budget_test flat_index_test memory_budget_test)
+foreach(test_name IN ITEMS
+  merge_block_test
+  aggregate_order_test
+  count_path_test
+  query_wakeup_test
+  query_range_batch_test
+  query_exception_lifetime_test
+  query_isolated_paths_test
+  test
+  crc_test
+  gorilla_test
+  format_identity_test
+  compressed_database_test
+  model_test
+  checkpoint_test
+  levels_test
+  expiration_test
+  expiration_level_test
+  expiration_noop_test
+  expiration_suffix_test
+  expiration_suffix_matrix_test
+  checkpoint_blocks_test
+  time_window_backend_test
+  query_cache_test
+  write_profile_test
+  many_series_test
+  query_mode_test
+  query_budget_test
+  flat_index_test
+  memory_budget_test
+)
+
   add_executable(tsdb_${test_name} tests/${test_name}.cpp)
   target_compile_options(tsdb_${test_name} PRIVATE -UNDEBUG)
   target_link_libraries(tsdb_${test_name} PRIVATE tsdb)
   add_test(NAME tsdb_${test_name} COMMAND tsdb_${test_name})
 endforeach()
+# The exception-lifetime regression inspects internal resource accounting.
+target_include_directories(tsdb_query_exception_lifetime_test PRIVATE src)
+
 # Build fault hooks separately so the public library never contains them.
 add_library(tsdb_fault STATIC ${TSDB_CORE_SOURCES})
 target_include_directories(tsdb_fault PUBLIC include)
