@@ -61,6 +61,16 @@ python3 benchmarks/native/compare.py \
 
 该套件测量进程内 C++ 调用。旧版与新版的 API 一致，但 checkpoint 含义已变化；它不代表远程数据库客户端／网络协议开销。设备缓存状态若无法验证，会如实标记而不推断冷缓存。性能报告按场景分别给出吞吐、p50/p95/p99、失败数、资源峰值和重复轮差异，不预设后端必须全面提升。
 
+高水位索引可用独立进程测试写入和恢复：
+
+```bash
+cmake --build build --target tsdb_watermark_scale_bench
+build/tsdb_watermark_scale_bench load /tmp/tsdb-watermark-example 100000 1048576
+build/tsdb_watermark_scale_bench reopen /tmp/tsdb-watermark-example 100000 1048576
+```
+
+`load` 要求目标路径不存在；`reopen` 测量打开时的 RSS 峰值、引擎记账和 1000 次分散序列写入延迟。文件系统页缓存状态没有清理或验证，不能把这些写入当成冷磁盘读取。程序保留数据库目录，方便检查结果。
+
 原生 `tsdb_native_suite_bench load` 支持环境变量 `TSDB_BENCH_SYNC=1` 使用同步写入；缺省为异步。输出的 `sync` 字段记录写入模式，比较吞吐时须分别说明持久化语义。
 
 `tsdb_compression_shapes_bench` 以固定种子分别生成等间隔常数值和不规则间隔随机位模式两种数据，每种 32 条序列、每条 4096 点。它分别计时写入、四次 checkpoint、实际 compaction 和全量 scan，检查每个点，并输出 segment 大小和 compaction I/O。运行时指定不存在的数据库路径和 `regular` 或 `random`，在相同 cgroup 限制下对两版本重复运行；运行结束后数据库目录会保留，以便核对文件大小。

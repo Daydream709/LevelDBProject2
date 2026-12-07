@@ -22,8 +22,20 @@ historical series count fails, including during WAL replay; reopen with a
 sufficient limit to use the database. The option is not persisted in the file
 format and changing it does not delete data.
 
-This is a cardinality limit. The shared byte budget separately charges the
-historical watermark map and every pinned segment index. A separate loaded-index
+This is a cardinality limit. Historical watermarks live in a sorted disk index;
+one in-memory LRU table holds dirty updates and recently used watermarks.
+`Options::high_watermark_cache_bytes` defaults to 16 MiB of estimated admission
+charges and is part of the shared memory budget. When all entries are dirty,
+new writes request a checkpoint and wait; with background maintenance disabled
+they return a recoverable error. A batch whose distinct series cannot fit is
+rejected before WAL append. Recovery checkpoints complete WAL prefixes when
+the table or buffer fills, preserving the unprocessed WAL suffix.
+`metrics()` reports cache entries, estimated bytes, dirty entries, hits, misses,
+disk lookups, evictions, and watermark backpressure events. Checkpoint snapshot
+memory is charged separately. Allocator RSS and OS page cache can differ from
+these estimates.
+
+The shared byte budget separately charges every pinned segment index. A separate loaded-index
 entry limit is described in CHECKPOINT.md. Each loaded segment is checked
 against the series limit before its index is allocated, but several segments
 may each contain the same series. Test cardinality semantics with

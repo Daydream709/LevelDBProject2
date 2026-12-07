@@ -30,6 +30,7 @@ struct Options {
   size_t max_series = 1000000;
   size_t max_segment_index_entries = 8000000;
   size_t segment_block_cache_bytes = 16 * 1024 * 1024;
+  size_t high_watermark_cache_bytes = 16 * 1024 * 1024;
   bool group_commit = true;
   bool background_maintenance = true;
   bool write_profiling = false;
@@ -123,6 +124,9 @@ struct Metrics {
   size_t active_query_series;
   size_t active_query_heads;
   size_t historical_series;
+  size_t watermark_cache_entries, watermark_cache_bytes, watermark_dirty_entries;
+  uint64_t watermark_cache_hits, watermark_cache_misses, watermark_disk_lookups;
+  uint64_t watermark_cache_evictions, watermark_backpressure_events;
   size_t segment_index_entries;
   uint64_t background_index_capacity_failures;
   size_t memory_used_bytes;

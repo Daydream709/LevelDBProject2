@@ -1,5 +1,6 @@
 #include "state.hpp"
 #include "gorilla.hpp"
+#include "watermark.hpp"
 
 namespace tsdb {
 using namespace internal;
@@ -123,9 +124,9 @@ struct FlushGreater {
  bool operator()(const FlushCursor& a,const FlushCursor& b)const{const auto& x=(*a.items)[a.pos];const auto& y=(*b.items)[b.pos];if(a.window!=b.window)return a.window>b.window;if(a.id!=b.id)return a.id>b.id;if(x.t!=y.t)return x.t>y.t;return a.pos>b.pos;}
 };
 
-void publish_manifest(State& s,const std::string& phase,Version version,bool has_cutoff,int64_t cutoff,uint64_t next_id,const std::vector<SegmentRef>& refs,const std::unordered_map<uint64_t,int64_t>& high,bool& rename_attempted){
- size_t estimate=4096;if(high.size()>(std::numeric_limits<size_t>::max()-estimate)/(sizeof(std::pair<uint64_t,int64_t>)+24))fail("manifest memory estimate overflow");estimate+=high.size()*(sizeof(std::pair<uint64_t,int64_t>)+24);if(refs.size()>(std::numeric_limits<size_t>::max()-estimate)/64)fail("manifest memory estimate overflow");estimate+=refs.size()*64;
- MemoryCharge memory;memory.acquire(s.memory,estimate);auto data=encode_manifest(version,has_cutoff,cutoff,s.time_window_ticks,next_id,refs,high);
+void publish_manifest(State& s,const std::string& phase,Version version,bool has_cutoff,int64_t cutoff,uint64_t next_id,const std::vector<SegmentRef>& refs,size_t high_count,bool& rename_attempted){
+ size_t estimate=4096;if(refs.size()>(std::numeric_limits<size_t>::max()-estimate)/64)fail("manifest memory estimate overflow");estimate+=refs.size()*64;
+ MemoryCharge memory;memory.acquire(s.memory,estimate);auto data=encode_manifest(version,has_cutoff,cutoff,s.time_window_ticks,next_id,refs,high_count);
  auto tmp=s.directory+"/MANIFEST.tmp",path=s.directory+"/MANIFEST";int fd=::open(tmp.c_str(),O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC,0644);if(fd<0)sysfail("create manifest");
  try{checkpoint_write(s,fd,data.data(),data.size(),ManifestFile);fault((phase+"_before_manifest_sync").c_str());if(fsync_once(fd)<0)sysfail("sync manifest");fault((phase+"_after_manifest_sync").c_str());if(::close(fd)<0){fd=-1;sysfail("close manifest");}fd=-1;fault((phase+"_before_manifest_rename").c_str());rename_attempted=true;if(::rename(tmp.c_str(),path.c_str())<0)sysfail("publish manifest");fault((phase+"_after_manifest_rename").c_str());sync_directory(s.directory);fault((phase+"_after_manifest_dirsync").c_str());}
  catch(...){if(fd>=0)::close(fd);throw;}
@@ -233,7 +234,7 @@ bool compact_once(State& s){
     if(!stale){replacement.reserve(s.segments.size()-inputs.size()+outputs.size());for(const auto& ref:s.segments)if(!input_ids.count(ref.segment->file_id))replacement.push_back(ref);for(const auto& ref:outputs)replacement.push_back(ref);std::sort(replacement.begin(),replacement.end(),[](const auto& a,const auto& b){if(a.segment->window_id!=b.segment->window_id)return a.segment->window_id<b.segment->window_id;return a.segment->file_id<b.segment->file_id;});next_id=s.next_file_id;}
    }
    if(stale){for(const auto& ref:outputs){auto path=segment_path(s.directory,ref.segment->file_id);if(::unlink(path.c_str())<0&&errno!=ENOENT)sysfail("discard stale compaction output");}if(!outputs.empty())sync_directory(s.directory);return true;}
-   profile_call(s,true,ManifestPublish,[&]{publish_manifest(s,"compaction",s.checkpoint_version,s.checkpoint_has_cutoff,s.checkpoint_cutoff,next_id,replacement,s.checkpoint_high,manifest_attempted);});
+   profile_call(s,true,ManifestPublish,[&]{publish_manifest(s,"compaction",s.checkpoint_version,s.checkpoint_has_cutoff,s.checkpoint_cutoff,next_id,replacement,s.checkpoint_high_count,manifest_attempted);});
    {
     std::lock_guard<std::mutex> lock(s.mu);if(s.failed)fail("engine poisoned during compaction publication");
     for(const auto& input:inputs){auto found=std::find_if(s.segments.begin(),s.segments.end(),[&](const auto& ref){return ref.segment->file_id==input.segment->file_id;});if(found==s.segments.end()||found->segment!=input.segment)fail("compaction input set changed during publication");}
@@ -251,15 +252,16 @@ void DB::checkpoint(){
  auto keep=state_;auto& s=*keep;auto lock_start=s.write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};std::lock_guard<std::mutex> checkpoint_lock(s.checkpoint_mu);
  uint64_t lock_wait_us=0;if(s.write_profiling){lock_wait_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-lock_start).count());s.record_checkpoint_timing(&MaintenanceProfile::checkpoint_lock_wait,lock_wait_us);}
  MemoryCharge workspace;Running running(s);auto operation_start=std::chrono::steady_clock::now();CheckpointCapture capture;CaptureScope capture_scope(s.write_profiling?&capture:nullptr);
- Version version=0;bool has_cutoff=false;int64_t cutoff=0;off_t wal_cut=0;std::vector<std::shared_ptr<Series>> frozen;std::vector<SegmentRef> old_segments;std::unordered_map<uint64_t,int64_t> high_snapshot;MemoryCharge high_snapshot_charge;
+ Version version=0,old_checkpoint_version=0;size_t old_high_count=0,new_high_count=0;bool has_cutoff=false;int64_t cutoff=0;off_t wal_cut=0;std::vector<std::shared_ptr<Series>> frozen;std::vector<SegmentRef> old_segments;WatermarkCache::Snapshot high_snapshot;
  {
   MaintenanceSpan freeze(s,false,FreezePrepare);std::unique_lock<std::mutex> lock(s.mu);s.commit_cv.wait(lock,[&]{return !s.commit_pending||s.failed;});if(s.failed)fail("engine poisoned; reopen required");if(s.version==0||s.checkpoint_version==s.version)return;
-  fault("checkpoint_before_freeze");size_t series_count=s.high.size();if(series_count>std::numeric_limits<size_t>::max()/memory_high_charge)fail("checkpoint high-watermark memory overflow");high_snapshot_charge.acquire(s.memory,series_count*memory_high_charge);high_snapshot=s.high;
+  fault("checkpoint_before_freeze");high_snapshot=s.high->snapshot(s.version);
   auto new_active=std::make_shared<Series>(s.budget,s.memory);old_segments=s.segments;frozen=s.frozen;bool freeze_active=s.series->points.load(std::memory_order_relaxed)!=0;if(freeze_active)frozen.push_back(s.series);
-  struct stat wal_stat;if(fstat(s.fd,&wal_stat)<0)sysfail("stat WAL at checkpoint");wal_cut=wal_stat.st_size;version=s.version;has_cutoff=s.has_cutoff;cutoff=s.cutoff;
+  struct stat wal_stat;if(fstat(s.fd,&wal_stat)<0)sysfail("stat WAL at checkpoint");wal_cut=s.recovery_wal_cut>=0?s.recovery_wal_cut:wal_stat.st_size;if(wal_cut>wal_stat.st_size)fail("invalid WAL recovery checkpoint boundary");version=s.version;old_checkpoint_version=s.checkpoint_version;old_high_count=s.checkpoint_high_count;has_cutoff=s.has_cutoff;cutoff=s.cutoff;
   s.frozen=frozen;if(freeze_active)s.profile_freeze(s.series);s.series=std::move(new_active);fault("checkpoint_after_freeze");
  }
- bool manifest_attempted=false,durable_installed=false;uint64_t write_bytes=0,expired_points=0;std::vector<SegmentRef> outputs;
+ bool manifest_attempted=false,durable_installed=false,watermark_published=false;int new_watermark_fd=-1;uint64_t write_bytes=0,expired_points=0;std::vector<SegmentRef> outputs;
+ const auto watermark_path=s.directory+"/WATERMARK-"+std::to_string(version);
  try{
 #ifdef TSDB_FAULT_INJECTION
   if(const char* notify=std::getenv("TSDB_TEST_EARLY_FLUSH_NOTIFY_FD")){const char* resume=std::getenv("TSDB_TEST_EARLY_FLUSH_RESUME_FD");if(!resume)fail("missing early flush resume fd");char byte='x';if(::write(std::atoi(notify),&byte,1)!=1||::read(std::atoi(resume),&byte,1)!=1)fail("early flush pause failed");}
@@ -286,17 +288,22 @@ void DB::checkpoint(){
   if(writer){auto output=writer->finish();write_bytes+=output.segment->file_bytes;outputs.push_back(std::move(output));writer.reset();}if(!have_writer)fault("checkpoint_segment_data");else fault("checkpoint_segment_data"); } pause_checkpoint_for_test();
   std::vector<SegmentRef> replacement;replacement.reserve(old_segments.size()+outputs.size());for(const auto& ref:old_segments){if(!has_cutoff||ref.segment->max_timestamp>=cutoff)replacement.push_back(ref);else for(const auto& entry:ref.segment->index)expired_points+=entry.second.count;}replacement.insert(replacement.end(),outputs.begin(),outputs.end());std::sort(replacement.begin(),replacement.end(),[](const auto& a,const auto& b){if(a.segment->window_id!=b.segment->window_id)return a.segment->window_id<b.segment->window_id;return a.segment->file_id<b.segment->file_id;});
   uint64_t next_id;{std::lock_guard<std::mutex> lock(s.mu);if(s.frozen.size()<frozen.size()||!std::equal(frozen.begin(),frozen.end(),s.frozen.begin()))fail("checkpoint frozen generation prefix changed");next_id=s.next_file_id;}
-  profile_call(s,false,ManifestPublish,[&]{publish_manifest(s,"checkpoint",version,has_cutoff,cutoff,next_id,replacement,high_snapshot,manifest_attempted);});
   {
-   std::lock_guard<std::mutex> lock(s.mu);std::lock_guard<std::mutex> wal_lock(s.wal_mu);if(s.failed)fail("WAL failed during flush; reopen required");
+   int old_fd=-1;if(old_checkpoint_version){auto old_path=s.directory+"/WATERMARK-"+std::to_string(old_checkpoint_version);old_fd=::open(old_path.c_str(),O_RDONLY|O_CLOEXEC);if(old_fd<0)sysfail("open previous watermark index");}
+   try{auto info=publish_watermark_index(s.directory,watermark_path,old_fd,old_high_count,version,high_snapshot.entries);new_high_count=size_t(info.count);watermark_published=true;if(old_fd>=0)::close(old_fd);}catch(...){if(old_fd>=0)::close(old_fd);throw;}}
+  new_watermark_fd=::open(watermark_path.c_str(),O_RDONLY|O_CLOEXEC);if(new_watermark_fd<0)sysfail("open new watermark index");
+  profile_call(s,false,ManifestPublish,[&]{publish_manifest(s,"checkpoint",version,has_cutoff,cutoff,next_id,replacement,new_high_count,manifest_attempted);});
+  {
+   std::unique_lock<std::mutex> lock(s.mu);s.commit_cv.wait(lock,[&]{return !s.commit_pending||s.failed;});std::lock_guard<std::mutex> wal_lock(s.wal_mu);if(s.failed)fail("WAL failed during flush; reopen required");
    if(s.frozen.size()<frozen.size()||!std::equal(frozen.begin(),frozen.end(),s.frozen.begin()))fail("checkpoint frozen generation prefix changed; reopen required");
-   fault("checkpoint_before_frozen_remove");MaintenanceSpan install(s,false,MetadataInstall);s.segments=replacement;s.checkpoint_version=version;s.checkpoint_has_cutoff=has_cutoff;s.checkpoint_cutoff=cutoff;s.checkpoint_high=std::move(high_snapshot);s.checkpoint_high_memory=std::move(high_snapshot_charge);s.frozen.erase(s.frozen.begin(),s.frozen.begin()+frozen.size());fault("checkpoint_after_frozen_remove");
+   fault("checkpoint_before_frozen_remove");MaintenanceSpan install(s,false,MetadataInstall);s.segments=replacement;s.checkpoint_version=version;s.checkpoint_has_cutoff=has_cutoff;s.checkpoint_cutoff=cutoff;s.checkpoint_high_count=new_high_count;int old_watermark_fd=s.watermark_fd;s.watermark_fd=new_watermark_fd;new_watermark_fd=-1;if(old_watermark_fd>=0)::close(old_watermark_fd);s.high->mark_persisted(high_snapshot.entries);s.frozen.erase(s.frozen.begin(),s.frozen.begin()+frozen.size());fault("checkpoint_after_frozen_remove");
    profile_call(s,false,WalRotate,[&]{rotate_wal(s,version,wal_cut);});if(s.background_error.rfind("checkpoint failed:",0)==0)s.background_error.clear();s.checkpoint_index_retry_waiting=false;s.index_retry_waiting=s.compaction_index_retry_waiting;durable_installed=true;++s.completed_checkpoints;++s.completed_flushes;saturating_add(s.flush_microseconds,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-operation_start).count()));saturating_add(s.flush_bytes_written,write_bytes);saturating_add(s.segment_bytes_written,write_bytes);saturating_add(s.expired_points_filtered,expired_points);s.maintenance_cv.notify_all();
   }
   remove_obsolete_segments(s.directory,old_segments,replacement);
+  if(old_checkpoint_version){auto previous=s.directory+"/WATERMARK-"+std::to_string(old_checkpoint_version);if(::unlink(previous.c_str())<0&&errno!=ENOENT)sysfail("remove obsolete watermark");sync_directory(s.directory);}
   schedule_compaction(s);
   if(s.write_profiling){auto end=std::chrono::steady_clock::now();uint64_t elapsed=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(end-operation_start).count());s.record_checkpoint_timing(&MaintenanceProfile::checkpoint_completed,elapsed);capture.event.start_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(lock_start.time_since_epoch()).count());capture.event.lock_wait_us=lock_wait_us;capture.event.elapsed_us=elapsed;s.record_checkpoint_event(capture.event);auto start_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(operation_start.time_since_epoch()).count());auto end_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(end.time_since_epoch()).count());for(const auto& generation:frozen)s.record_generation({generation->profiling_generation_id,generation->profiling_frozen_us,start_us,end_us,generation->points.load(std::memory_order_relaxed),generation->resident_bytes.load(std::memory_order_relaxed)});}
- }catch(...){std::string cleanup_error;if(!manifest_attempted)cleanup_error=discard_unpublished_outputs(s.directory,outputs);std::lock_guard<std::mutex> lock(s.mu);if(manifest_attempted&&!durable_installed)s.failed=true;if(!cleanup_error.empty()&&s.background_error.empty())s.background_error=std::string("checkpoint failed: ")+cleanup_error;throw;}
+ }catch(...){if(new_watermark_fd>=0)::close(new_watermark_fd);std::string cleanup_error;if(!manifest_attempted){cleanup_error=discard_unpublished_outputs(s.directory,outputs);if(watermark_published){if(::unlink(watermark_path.c_str())<0&&errno!=ENOENT)cleanup_error+="; cannot remove unpublished watermark";else try{sync_directory(s.directory);}catch(...){cleanup_error+="; cannot sync watermark cleanup";}}}std::lock_guard<std::mutex> lock(s.mu);if(manifest_attempted&&!durable_installed)s.failed=true;if(!cleanup_error.empty()&&s.background_error.empty())s.background_error=std::string("checkpoint failed: ")+cleanup_error;throw;}
 }
 
 void DB::compact(){

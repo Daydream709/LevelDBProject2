@@ -82,7 +82,12 @@ int main(int argc,char** argv){
      <<",\"memory_used_bytes\":"<<m.memory_used_bytes<<",\"wal_syncs\":"<<m.wal_syncs
      <<",\"background_error_active\":"<<(!m.background_error.empty()?"true":"false");
 #if defined(TSDB_ENTERPRISE_BACKEND)
-    metrics<<",\"completed_flushes\":"<<m.completed_flushes<<",\"flush_microseconds\":"<<m.flush_microseconds
+    metrics<<",\"historical_series\":"<<m.historical_series
+     <<",\"watermark_cache_entries\":"<<m.watermark_cache_entries<<",\"watermark_cache_bytes\":"<<m.watermark_cache_bytes
+     <<",\"watermark_dirty_entries\":"<<m.watermark_dirty_entries<<",\"watermark_cache_hits\":"<<m.watermark_cache_hits
+     <<",\"watermark_cache_misses\":"<<m.watermark_cache_misses<<",\"watermark_disk_lookups\":"<<m.watermark_disk_lookups
+     <<",\"watermark_cache_evictions\":"<<m.watermark_cache_evictions<<",\"watermark_backpressure_events\":"<<m.watermark_backpressure_events
+     <<",\"completed_flushes\":"<<m.completed_flushes<<",\"flush_microseconds\":"<<m.flush_microseconds
      <<",\"flush_bytes_written\":"<<m.flush_bytes_written<<",\"completed_compactions\":"<<m.completed_compactions
      <<",\"compaction_microseconds\":"<<m.compaction_microseconds<<",\"compaction_bytes_read\":"<<m.compaction_bytes_read
      <<",\"compaction_bytes_written\":"<<m.compaction_bytes_written<<",\"segment_files\":"<<m.segment_files

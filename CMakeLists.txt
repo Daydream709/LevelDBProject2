@@ -62,6 +62,18 @@ endforeach()
 # The exception-lifetime regression inspects internal resource accounting.
 target_include_directories(tsdb_query_exception_lifetime_test PRIVATE src)
 
+add_executable(tsdb_watermark_index_test tests/watermark_index_test.cpp)
+target_include_directories(tsdb_watermark_index_test PRIVATE src)
+target_compile_options(tsdb_watermark_index_test PRIVATE -UNDEBUG)
+target_link_libraries(tsdb_watermark_index_test PRIVATE tsdb)
+add_test(NAME tsdb_watermark_index_test COMMAND tsdb_watermark_index_test)
+add_executable(tsdb_watermark_database_test tests/watermark_database_test.cpp)
+target_include_directories(tsdb_watermark_database_test PRIVATE src)
+target_compile_options(tsdb_watermark_database_test PRIVATE -UNDEBUG)
+target_link_libraries(tsdb_watermark_database_test PRIVATE tsdb)
+add_test(NAME tsdb_watermark_database_test COMMAND tsdb_watermark_database_test)
+set_tests_properties(tsdb_watermark_database_test PROPERTIES TIMEOUT 30)
+
 # Build fault hooks separately so the public library never contains them.
 add_library(tsdb_fault STATIC ${TSDB_CORE_SOURCES})
 target_include_directories(tsdb_fault PUBLIC include)
@@ -82,6 +94,16 @@ target_compile_options(tsdb_mixed_io_failure_test PRIVATE -UNDEBUG)
 target_link_libraries(tsdb_mixed_io_failure_test PRIVATE tsdb_fault)
 add_test(NAME tsdb_mixed_io_failure_test
   COMMAND tsdb_mixed_io_failure_test "${CMAKE_CURRENT_BINARY_DIR}/mixed-io-failure-ctest")
+add_executable(tsdb_watermark_recovery_fault_test tests/watermark_recovery_fault_test.cpp)
+target_include_directories(tsdb_watermark_recovery_fault_test PRIVATE src)
+target_compile_options(tsdb_watermark_recovery_fault_test PRIVATE -UNDEBUG)
+target_link_libraries(tsdb_watermark_recovery_fault_test PRIVATE tsdb_fault)
+add_test(NAME tsdb_watermark_recovery_fault_test COMMAND tsdb_watermark_recovery_fault_test)
+add_executable(tsdb_watermark_checkpoint_concurrent_test tests/watermark_checkpoint_concurrent_test.cpp)
+target_include_directories(tsdb_watermark_checkpoint_concurrent_test PRIVATE src)
+target_compile_options(tsdb_watermark_checkpoint_concurrent_test PRIVATE -UNDEBUG)
+target_link_libraries(tsdb_watermark_checkpoint_concurrent_test PRIVATE tsdb_fault)
+add_test(NAME tsdb_watermark_checkpoint_concurrent_test COMMAND tsdb_watermark_checkpoint_concurrent_test)
 set_tests_properties(tsdb_mixed_io_failure_test PROPERTIES TIMEOUT 120)
 
 add_executable(tsdb_smoke_bench bench/smoke.cpp)
@@ -141,3 +163,6 @@ target_link_libraries(tsdb_maintenance_backlog_bench PRIVATE tsdb_fault)
 
 add_executable(tsdb_compression_shapes_bench bench/compression_shapes.cpp)
 target_link_libraries(tsdb_compression_shapes_bench PRIVATE tsdb)
+
+add_executable(tsdb_watermark_scale_bench bench/watermark_scale.cpp)
+target_link_libraries(tsdb_watermark_scale_bench PRIVATE tsdb)

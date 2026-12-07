@@ -1,0 +1,348 @@
+#pragma once
+
+#include "encoding.hpp"
+#include "io.hpp"
+#include "memory.hpp"
+
+#include <array>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+namespace tsdb::internal {
+
+// Access is serialized by State::mu. Dirty entries must never be evicted.
+class WatermarkCache {
+ public:
+  struct SnapshotEntry { uint64_t id; int64_t timestamp; Version version; };
+  struct Snapshot {
+    MemoryCharge charge;
+    std::vector<SnapshotEntry> entries;
+  };
+  // Includes an allowance for the hash node, buckets and LRU node. This is an
+  // admission estimate, not a promise about allocator RSS.
+  static constexpr size_t entry_charge = 192;
+
+ private:
+  struct Entry {
+    int64_t timestamp;
+    Version version;
+    bool dirty;
+    bool reserved;
+    std::list<uint64_t>::iterator position;
+  };
+  std::unordered_map<uint64_t, Entry> entries_;
+  // All entries have a node allocated at insertion. This makes checkpoint
+  // publication allocation-free even when dirty entries become clean.
+  std::list<uint64_t> lru_;
+  std::shared_ptr<MemoryBudget> budget_;
+  MemoryCharge charge_;
+  size_t limit_;
+  size_t dirty_ = 0;
+  size_t reserved_ = 0;
+  uint64_t evictions_ = 0;
+
+ public:
+  WatermarkCache(std::shared_ptr<MemoryBudget> budget, size_t limit)
+      : budget_(std::move(budget)), limit_(limit / entry_charge) {
+    if (!limit_) fail("watermark cache capacity is too small");
+  }
+  WatermarkCache(const WatermarkCache&) = delete;
+  WatermarkCache& operator=(const WatermarkCache&) = delete;
+
+  size_t size() const { return entries_.size(); }
+  size_t capacity() const { return limit_; }
+  size_t dirty_count() const { return dirty_; }
+  size_t charged_bytes() const { return charge_.bytes; }
+  uint64_t evictions() const { return evictions_; }
+  bool contains(uint64_t id) const { auto it=entries_.find(id);return it!=entries_.end()&&!it->second.reserved; }
+
+  bool get(uint64_t id, int64_t& timestamp) {
+    auto it = entries_.find(id);
+    if (it == entries_.end() || it->second.reserved) return false;
+    lru_.splice(lru_.begin(), lru_, it->second.position);
+    timestamp = it->second.timestamp;
+    return true;
+  }
+
+  // Makes room only by evicting durable entries. A false return means the
+  // caller must checkpoint before it can admit all requested new entries.
+  bool make_room(size_t count) {
+    if (count > limit_) return false;
+    size_t clean=entries_.size()-dirty_-reserved_;
+    if (count > limit_ - entries_.size() + clean) return false;
+    auto cursor = lru_.end();
+    while (entries_.size() > limit_ - count) {
+      --cursor;
+      auto it = entries_.find(*cursor);
+      if (it->second.dirty || it->second.reserved) continue;
+      entries_.erase(it);
+      cursor = lru_.erase(cursor);
+      charge_.release(entry_charge);
+      ++evictions_;
+    }
+    return true;
+  }
+
+  // Reserve/insert new entries before WAL append; callers must not expose
+  // these values to other commits until the WAL write has succeeded.
+  void insert_dirty(uint64_t id, int64_t timestamp, Version version) {
+    auto it = entries_.find(id);
+    if (it != entries_.end()) {
+      if (!it->second.dirty) {
+        it->second.dirty = true;
+        ++dirty_;
+      }
+      if (it->second.reserved) {it->second.reserved=false;--reserved_;}
+      lru_.splice(lru_.begin(), lru_, it->second.position);
+      it->second.timestamp = timestamp;
+      it->second.version = version;
+      return;
+    }
+    if (entries_.size() >= limit_) fail("watermark cache capacity exceeded");
+    charge_.reserve_more(budget_, entry_charge);
+    try {
+      lru_.push_front(id);
+      try { entries_.emplace(id, Entry{timestamp, version, true, false, lru_.begin()}); }
+      catch (...) { lru_.pop_front(); throw; }
+    } catch (...) {
+      charge_.release(entry_charge);
+      throw;
+    }
+    ++dirty_;
+  }
+
+  // ids must be sorted and unique. Existing clean entries in the batch are
+  // protected from eviction. Reserved placeholders have no visible value;
+  // abort_reservations removes them if preparation fails before WAL append.
+  bool reserve_batch(const std::vector<uint64_t>& ids) {
+    if (ids.size() > limit_) return false;
+    for (size_t i=1;i<ids.size();++i)
+      if (ids[i-1]>=ids[i]) fail("watermark batch ids must be sorted and unique");
+    if (reserved_) fail("watermark batch reservation already active");
+    size_t missing=0, protected_clean=0;
+    for (auto id:ids) {auto it=entries_.find(id);if(it==entries_.end())++missing;else if(!it->second.dirty)++protected_clean;}
+    const size_t evictable=entries_.size()-dirty_-protected_clean;
+    if (missing > limit_-entries_.size()+evictable) return false;
+    auto cursor=lru_.end();
+    while (missing > limit_-entries_.size()) {
+      --cursor;auto it=entries_.find(*cursor);
+      if (it->second.dirty || it->second.reserved ||
+          std::binary_search(ids.begin(),ids.end(),it->first)) continue;
+      entries_.erase(it);cursor=lru_.erase(cursor);charge_.release(entry_charge);++evictions_;
+    }
+    try {
+      for (auto id:ids) if (entries_.find(id)==entries_.end()) {
+        charge_.reserve_more(budget_,entry_charge);
+        try {
+          lru_.push_front(id);
+          try { entries_.emplace(id,Entry{0,0,false,true,lru_.begin()});++reserved_; }
+          catch (...) { lru_.pop_front(); throw; }
+        } catch (...) { charge_.release(entry_charge); throw; }
+      }
+    } catch (...) { abort_reservations(ids); throw; }
+    return true;
+  }
+  void abort_reservations(const std::vector<uint64_t>& ids) noexcept {
+    for (auto id:ids) {
+      auto it=entries_.find(id);
+      if (it==entries_.end()||!it->second.reserved) continue;
+      lru_.erase(it->second.position);entries_.erase(it);charge_.release(entry_charge);--reserved_;
+    }
+  }
+  // Requires a successful reservation. No allocation is performed after WAL.
+  void publish_reserved(uint64_t id,int64_t timestamp,Version version) {
+    auto it=entries_.find(id);
+    if (it==entries_.end()) fail("watermark batch was not reserved");
+    if (!it->second.dirty) {it->second.dirty=true;++dirty_;}
+    if(it->second.reserved){it->second.reserved=false;--reserved_;}it->second.timestamp=timestamp;it->second.version=version;
+    lru_.splice(lru_.begin(),lru_,it->second.position);
+  }
+
+  Snapshot snapshot(Version version) const {
+    Snapshot result;
+    if (dirty_ > std::numeric_limits<size_t>::max() / sizeof(SnapshotEntry))
+      fail("watermark snapshot memory overflow");
+    result.charge.acquire(budget_, dirty_ * sizeof(SnapshotEntry));
+    result.entries.reserve(dirty_);
+    for (const auto& item : entries_)
+      if (item.second.dirty && item.second.version <= version)
+        result.entries.push_back({item.first, item.second.timestamp, item.second.version});
+    std::sort(result.entries.begin(), result.entries.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    return result;
+  }
+
+  // A concurrent update must remain dirty when the older snapshot commits.
+  void mark_persisted(const std::vector<SnapshotEntry>& snapshot) {
+    for (const auto& saved : snapshot) {
+      auto it = entries_.find(saved.id);
+      if (it == entries_.end() || !it->second.dirty || it->second.version != saved.version) continue;
+      it->second.dirty = false;
+      --dirty_;
+    }
+  }
+};
+
+// Fixed-width records allow a watermark to be found without loading the index.
+// The caller owns the descriptor and validates the index's header and length.
+struct WatermarkRow {
+  uint64_t series_id;
+  int64_t timestamp;
+};
+
+constexpr size_t watermark_row_bytes = 24;
+constexpr size_t watermark_header_bytes = 32;
+constexpr uint32_t watermark_magic = 0x314d5754; // TWM1
+
+struct WatermarkIndexInfo { uint64_t version; uint64_t count; };
+
+inline std::array<uint8_t, watermark_row_bytes> encode_watermark_row(WatermarkRow row) {
+  std::array<uint8_t, watermark_row_bytes> data{};
+  uint64_t bits;
+  std::memcpy(&bits, &row.timestamp, sizeof(bits));
+  put64(data.data(), row.series_id);
+  put64(data.data() + 8, bits);
+  put32(data.data() + 16, crc(data.data(), 16));
+  return data;
+}
+
+inline WatermarkRow read_watermark_row(int fd, off_t start, uint64_t index) {
+  const auto max_offset = uint64_t(std::numeric_limits<off_t>::max());
+  if (start < 0 || uint64_t(start) > max_offset - (watermark_row_bytes - 1) ||
+      index > (max_offset - (watermark_row_bytes - 1) - uint64_t(start)) / watermark_row_bytes)
+    throw std::runtime_error("watermark index offset overflow");
+  std::array<uint8_t, watermark_row_bytes> data{};
+  const auto offset = off_t(uint64_t(start) + index * watermark_row_bytes);
+  if (read_at(fd, data.data(), data.size(), offset) != data.size())
+    throw std::runtime_error("truncated watermark index");
+  if (get32(data.data() + 16) != crc(data.data(), 16) || get32(data.data() + 20) != 0)
+    throw std::runtime_error("watermark index record checksum error");
+  auto bits = get64(data.data() + 8);
+  int64_t timestamp;
+  std::memcpy(&timestamp, &bits, sizeof(timestamp));
+  return {get64(data.data()), timestamp};
+}
+
+inline bool find_watermark(int fd, off_t start, uint64_t count, uint64_t id, int64_t& timestamp) {
+  uint64_t lo = 0, hi = count;
+  while (lo < hi) {
+    const auto mid = lo + (hi - lo) / 2;
+    const auto row = read_watermark_row(fd, start, mid);
+    if (row.series_id < id) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo == count) return false;
+  const auto row = read_watermark_row(fd, start, lo);
+  if (row.series_id != id) return false;
+  timestamp = row.timestamp;
+  return true;
+}
+
+// Validate the complete index on open. Per-row checksums then protect later
+// lookups without retaining the rows in memory.
+inline WatermarkIndexInfo validate_watermark_index(int fd, uint64_t expected_version) {
+  std::array<uint8_t, watermark_header_bytes> header{};
+  if (read_at(fd, header.data(), header.size(), 0) != header.size())
+    throw std::runtime_error("truncated watermark index header");
+  if (get32(header.data()) != watermark_magic || get32(header.data()+4) != 1 ||
+      get32(header.data()+24) != crc(header.data(), 24) || get32(header.data()+28) != 0)
+    throw std::runtime_error("invalid watermark index header");
+  WatermarkIndexInfo info{get64(header.data()+8), get64(header.data()+16)};
+  if (info.version != expected_version) throw std::runtime_error("watermark index version mismatch");
+  const auto max_offset = uint64_t(std::numeric_limits<off_t>::max());
+  if (info.count > (max_offset - watermark_header_bytes) / watermark_row_bytes)
+    throw std::runtime_error("watermark index length overflow");
+  struct stat st{};
+  if (::fstat(fd, &st) < 0) sysfail("stat watermark index");
+  if (st.st_size < 0 || uint64_t(st.st_size) != watermark_header_bytes + info.count * watermark_row_bytes)
+    throw std::runtime_error("invalid watermark index length");
+  uint64_t previous = 0;
+  for (uint64_t i = 0; i < info.count; ++i) {
+    const auto row = read_watermark_row(fd, watermark_header_bytes, i);
+    if (i && row.series_id <= previous) throw std::runtime_error("watermark index order error");
+    previous = row.series_id;
+  }
+  return info;
+}
+
+// Merge an already validated old index with a sorted, unique snapshot. The
+// destination must be a fresh temporary file. Durability and publication are
+// deliberately left to the caller so the manifest can be committed atomically.
+template<class Snapshot>
+WatermarkIndexInfo write_watermark_index(int fd, int old_fd, uint64_t old_count,
+                                         uint64_t version, const Snapshot& updates) {
+  if (old_count && old_fd < 0) throw std::runtime_error("missing old watermark index");
+  for (size_t i = 1; i < updates.size(); ++i)
+    if (updates[i-1].id >= updates[i].id) throw std::runtime_error("watermark snapshot order error");
+  std::array<uint8_t, watermark_header_bytes> placeholder{};
+  write_all(fd, placeholder.data(), placeholder.size());
+  std::array<uint8_t, watermark_row_bytes * 256> buffer{};
+  size_t used = 0, next = 0;
+  uint64_t pos = 0, count = 0;
+  bool have_old = false;
+  WatermarkRow old{};
+  while (pos < old_count || have_old || next < updates.size()) {
+    if (!have_old && pos < old_count) { old = read_watermark_row(old_fd, watermark_header_bytes, pos++); have_old = true; }
+    WatermarkRow row{};
+    if (!have_old || (next < updates.size() && updates[next].id < old.series_id)) {
+      row = {updates[next].id, updates[next].timestamp}; ++next;
+    } else if (next < updates.size() && updates[next].id == old.series_id) {
+      if (updates[next].timestamp < old.timestamp) throw std::runtime_error("watermark timestamp regression");
+      row = {updates[next].id, updates[next].timestamp}; ++next; have_old = false;
+    } else { row = old; have_old = false; }
+    if (count == std::numeric_limits<uint64_t>::max()) throw std::runtime_error("watermark index count overflow");
+    auto encoded = encode_watermark_row(row);
+    std::memcpy(buffer.data()+used, encoded.data(), encoded.size()); used += encoded.size(); ++count;
+    if (used == buffer.size()) { write_all(fd, buffer.data(), used); used = 0; }
+  }
+  if (used) write_all(fd, buffer.data(), used);
+  std::array<uint8_t, watermark_header_bytes> header{};
+  put32(header.data(), watermark_magic); put32(header.data()+4, 1);
+  put64(header.data()+8, version); put64(header.data()+16, count);
+  put32(header.data()+24, crc(header.data(), 24));
+  pwrite_all(fd, header.data(), header.size(), 0);
+  return {version, count};
+}
+
+// The caller must use a fresh final path and retain the old index until a
+// durable manifest references this file. Linking instead of renaming prevents
+// accidental replacement of an index still referenced by a manifest.
+template<class Snapshot>
+WatermarkIndexInfo publish_watermark_index(const std::string& directory,
+                                          const std::string& final_path,
+                                          int old_fd, uint64_t old_count,
+                                          uint64_t version, const Snapshot& updates) {
+  const std::string temp_path = final_path + ".tmp";
+  int fd = ::open(temp_path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644);
+  if (fd < 0) sysfail("create watermark index");
+  bool linked = false;
+  try {
+    auto info = write_watermark_index(fd, old_fd, old_count, version, updates);
+    fault("watermark_before_sync");
+    if (fsync_once(fd) < 0) sysfail("sync watermark index");
+    fault("watermark_after_sync");
+    if (::close(fd) < 0) { fd = -1; sysfail("close watermark index"); }
+    fd = -1;
+    fault("watermark_before_publish");
+    if (::link(temp_path.c_str(), final_path.c_str()) < 0) sysfail("publish watermark index");
+    linked = true;
+    fault("watermark_after_publish");
+    sync_directory(directory);
+    fault("watermark_after_dirsync");
+    if (::unlink(temp_path.c_str()) < 0) sysfail("unlink temporary watermark index");
+    sync_directory(directory);
+    return info;
+  } catch (...) {
+    if (fd >= 0) ::close(fd);
+    if (linked) ::unlink(final_path.c_str());
+    ::unlink(temp_path.c_str());
+    throw;
+  }
+}
+
+} // namespace tsdb::internal

@@ -39,7 +39,7 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
  request.ready=true;if(write_profiling)request.ready_at=std::chrono::steady_clock::now();queue_cv.notify_all();
  while(!request.done){
   if(!queue_active&&!queue.empty()&&queue.front()==&request&&request.ready){
-   queue_active=true;std::array<Request*,64> selected{};size_t count=0,points_in_group=0,group_charge=0;
+   queue_active=true;std::array<Request*,64> selected{};size_t count=0,points_in_group=0,group_charge=0,group_series_upper=0;
    if(group_commit){
     // Give concurrent writers a short arrival window so a single caller does
     // not start a WAL sync before peers finish preparing their requests.
@@ -58,8 +58,8 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
     auto* next=queue.front();size_t n=next->point_count;
     size_t next_charge=n*memory_point_charge+next->batch_series.size()*memory_series_charge;
     const size_t base_charge=2*(sizeof(Series)+64);
-    if(count&&(next->sync!=selected[0]->sync||!group_commit||n>max_batch-points_in_group||points_in_group>budget->maximum||n>budget->maximum-points_in_group||base_charge>max_pending_flush_bytes||group_charge>max_pending_flush_bytes-base_charge||next_charge>max_pending_flush_bytes-base_charge-group_charge))break;
-    queue.pop_front();queued_points-=n;points_in_group+=n;group_charge+=next_charge;auto dequeued=std::chrono::steady_clock::now();next->wait_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dequeued-next->enqueued).count());if(write_profiling){next->ready_wait_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dequeued-next->ready_at).count());record_write_stage(&WriteProfileMetrics::request_prepare,next->prepare_us);record_write_stage(&WriteProfileMetrics::queue_wait_after_ready,next->ready_wait_us);}selected[count++]=next;
+    if(count&&(next->sync!=selected[0]->sync||!group_commit||n>max_batch-points_in_group||points_in_group>budget->maximum||n>budget->maximum-points_in_group||base_charge>max_pending_flush_bytes||group_charge>max_pending_flush_bytes-base_charge||next_charge>max_pending_flush_bytes-base_charge-group_charge||group_series_upper>high->capacity()||next->batch_series.size()>high->capacity()-group_series_upper))break;
+    queue.pop_front();queued_points-=n;points_in_group+=n;group_charge+=next_charge;group_series_upper+=next->batch_series.size();auto dequeued=std::chrono::steady_clock::now();next->wait_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dequeued-next->enqueued).count());if(write_profiling){next->ready_wait_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dequeued-next->ready_at).count());record_write_stage(&WriteProfileMetrics::request_prepare,next->prepare_us);record_write_stage(&WriteProfileMetrics::queue_wait_after_ready,next->ready_wait_us);}selected[count++]=next;
    }
    lock.unlock();process_group(selected.data(),count);lock.lock();
    for(size_t i=0;i<count;++i)selected[i]->done=true;
@@ -73,12 +73,12 @@ void DB::State::process_group(Request** requests,size_t count) noexcept {
  struct Prepared {Request* request;uint8_t type;Version version;std::vector<uint8_t> payload;};
  struct InstallItem {uint64_t id;Item item;};
  std::array<std::array<uint8_t,24>,1> wal_headers;std::array<std::array<uint8_t,4>,1> wal_footers;std::array<struct iovec,3> wal_vectors;size_t wal_vector_count=0,wal_bytes=0;
- auto state_lock_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};std::unique_lock<std::mutex> lock(mu);if(write_profiling)record_write_stage(&WriteProfileMetrics::state_lock_wait,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-state_lock_start).count()));bool pending=false;
+ auto state_lock_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};std::unique_lock<std::mutex> lock(mu);if(write_profiling)record_write_stage(&WriteProfileMetrics::state_lock_wait,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-state_lock_start).count()));bool pending=false,watermark_reserved=false;std::vector<uint64_t> watermark_ids;
  try {
   for(size_t i=0;i<count;++i){++queue_requests;queue_wait_microseconds+=requests[i]->wait_us;max_queue_wait_microseconds=std::max(max_queue_wait_microseconds,requests[i]->wait_us);}
   if(failed)fail("engine poisoned; reopen required");
   std::vector<Prepared> prepared;prepared.reserve(count);std::vector<uint8_t> wal;
-  MemoryCharge wal_memory,install_memory,new_high_memory;std::array<MemoryCharge,series_shards> storage_memory;
+  MemoryCharge wal_memory,install_memory;std::array<MemoryCharge,series_shards> storage_memory;
   std::unordered_map<uint64_t,int64_t> pending_high;
   Version pending_version=version;bool pending_has_cutoff=has_cutoff;int64_t pending_cutoff=cutoff;size_t reserved_points=0,reserved_series=0;bool expiration_changed=false;
   auto reject=[](Request* req,const char* reason){req->error=std::make_exception_ptr(std::runtime_error(reason));};auto validation_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
@@ -99,12 +99,14 @@ void DB::State::process_group(Request** requests,size_t count) noexcept {
     if(req->error)continue;
     if(pending_version==std::numeric_limits<Version>::max()){reject(req,"commit version exhausted");continue;}
     bool valid=true;size_t new_series=0;
-    for(const auto& entry:req->batch_series){auto pending_it=pending_high.find(entry.id);auto old=high.find(entry.id);
-     if((pending_has_cutoff&&entry.first<pending_cutoff)||(pending_it!=pending_high.end()&&entry.first<=pending_it->second)||(pending_it==pending_high.end()&&old!=high.end()&&entry.first<=old->second)){valid=false;break;}
-     if(old==high.end()&&pending_it==pending_high.end())++new_series;
+    for(const auto& entry:req->batch_series){auto pending_it=pending_high.find(entry.id);int64_t old=0;bool exists=pending_it==pending_high.end()&&lookup_high(entry.id,old);
+     if((pending_has_cutoff&&entry.first<pending_cutoff)||(pending_it!=pending_high.end()&&entry.first<=pending_it->second)||(exists&&entry.first<=old)){valid=false;break;}
+     if(!exists&&pending_it==pending_high.end())++new_series;
     }
     if(!valid){reject(req,"timestamp order or expiration violation");continue;}
-    if(high.size()>max_series||reserved_series>max_series-high.size()||new_series>max_series-high.size()-reserved_series){reject(req,"series limit exceeded");continue;}
+    if(historical_series>max_series||reserved_series>max_series-historical_series||new_series>max_series-historical_series-reserved_series){reject(req,"series limit exceeded");continue;}
+    size_t additional=0;for(const auto& entry:req->batch_series)if(pending_high.find(entry.id)==pending_high.end())++additional;
+    if(additional>high->capacity()-std::min(high->capacity(),pending_high.size())){reject(req,"batch exceeds watermark cache capacity");continue;}
     for(const auto& entry:req->batch_series)pending_high[entry.id]=entry.last;
     ++pending_version;reserved_points+=req->point_count;reserved_series+=new_series;req->result=pending_version;prepared.push_back({req,1,pending_version,std::move(req->payload)});
    }else{
@@ -153,11 +155,19 @@ void DB::State::process_group(Request** requests,size_t count) noexcept {
    if(!background_error.empty())fail("maintenance backpressure: "+background_error);
    ++write_backpressure_events;if(background_maintenance){if(generation_pressure()){background_requested=true;background_cv.notify_one();}if(file_pressure()){compaction_requested=true;compaction_cv.notify_one();}}auto pressure_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};BackpressureEvent event;if(write_profiling){event.start_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(pressure_start.time_since_epoch()).count());event.reasons=pressure_mask();event.buffered_points=budget->points.load(std::memory_order_relaxed);event.frozen_generations=frozen.size();event.pending_bytes=pending_bytes(true);event.affected_window_files=max_window_files();}maintenance_cv.wait(lock);if(write_profiling){event.duration_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-pressure_start).count());freeze_after_commit=background_maintenance&&series->points.load(std::memory_order_relaxed)+reserved_points>=flush_points;event.wake_reasons=pressure_mask();event.wake_failed=failed;event.wake_background_error=!background_error.empty();record_backpressure(event);}if(write_profiling)record_write_stage(&WriteProfileMetrics::backpressure_wait,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-pressure_start).count()));freeze_after_commit=background_maintenance&&series->points.load(std::memory_order_relaxed)+reserved_points>=flush_points;
   }
+  watermark_ids.reserve(pending_high.size());for(const auto& entry:pending_high)watermark_ids.push_back(entry.first);std::sort(watermark_ids.begin(),watermark_ids.end());
+  bool waited_for_watermark=false;
+  for(;;){
+   if(waited_for_watermark){if(failed)fail("engine poisoned; reopen required");if(!background_error.empty())fail("maintenance backpressure: "+background_error);}
+   if(high->reserve_batch(watermark_ids))break;
+   if(!background_maintenance)fail("watermark cache capacity exceeded; checkpoint before retry");
+   if(failed)fail("engine poisoned; reopen required");if(!background_error.empty())fail("maintenance backpressure: "+background_error);
+   ++write_backpressure_events;++watermark_backpressure_events;background_requested=true;background_cv.notify_one();waited_for_watermark=true;maintenance_cv.wait(lock);
+  }
+  watermark_reserved=true;
   std::shared_ptr<Series> next_active;if(freeze_after_commit){next_active=std::make_shared<Series>(budget,memory);frozen.reserve(frozen.size()+1);}
   std::array<std::vector<InstallItem>,series_shards> install_shards;auto memory_prepare_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
   if(!prepared.empty()){
-   if(reserved_series>std::numeric_limits<size_t>::max()/memory_high_charge)fail("historical series memory estimate overflow");
-   new_high_memory.acquire(memory,reserved_series*memory_high_charge);
    if(reserved_points>(std::numeric_limits<size_t>::max()-4096)/(sizeof(InstallItem)+48))fail("install memory estimate overflow");
    install_memory.acquire(memory,reserved_points*(sizeof(InstallItem)+48)+(reserved_points?4096:0));
    std::array<size_t,series_shards> shard_points{},shard_series{};std::unordered_set<uint64_t> new_active_ids;if(count>1)new_active_ids.reserve(reserved_points);
@@ -222,12 +232,13 @@ void DB::State::process_group(Request** requests,size_t count) noexcept {
     pause_shard_publish_for_test();
     auto publish_lock_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     lock.lock();if(write_profiling)record_write_stage(&WriteProfileMetrics::publish_lock_wait,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-publish_lock_start).count()));auto publish_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-    high_memory.absorb(std::move(new_high_memory));
+    historical_series+=reserved_series;
     for(auto& item:prepared){
-     if(item.type==1){for(const auto& entry:item.request->batch_series)high[entry.id]=entry.last;if(checkpoint_running)++write_transactions_during_checkpoint;if(compaction_running)++write_transactions_during_compaction;}
+     if(item.type==1){for(const auto& entry:item.request->batch_series)high->publish_reserved(entry.id,entry.last,item.version);if(checkpoint_running)++write_transactions_during_checkpoint;if(compaction_running)++write_transactions_during_compaction;}
      else {int64_t next_cutoff;uint64_t bits=get64(item.payload.data());std::memcpy(&next_cutoff,&bits,8);cutoff=next_cutoff;has_cutoff=true;}
      version=item.version;fault("after_install");multi_group_fault("after_install",prepared.size());
     }
+    watermark_reserved=false;
     if(freeze_after_commit){if(series->points.load(std::memory_order_relaxed)){profile_freeze(series);frozen.push_back(series);series=std::move(next_active);background_requested=true;background_cv.notify_one();}}
     commit_pending=false;pending=false;commit_cv.notify_all();
     if(write_profiling)record_write_stage(&WriteProfileMetrics::publish,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-publish_start).count()));
@@ -235,6 +246,7 @@ void DB::State::process_group(Request** requests,size_t count) noexcept {
   }
   if(background_maintenance&&!index_retry_waiting&&(series->points.load(std::memory_order_relaxed)>=flush_points||expiration_changed)){background_requested=true;background_cv.notify_one();}
  } catch(...) {
+  if(!lock.owns_lock())lock.lock();if(watermark_reserved)high->abort_reservations(watermark_ids);
   if(pending){if(!lock.owns_lock())lock.lock();failed=true;commit_pending=false;commit_cv.notify_all();}
   auto error=std::current_exception();for(size_t i=0;i<count;++i)if(!requests[i]->error)requests[i]->error=error;
  }
