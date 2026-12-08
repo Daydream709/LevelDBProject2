@@ -600,6 +600,14 @@ def case_metrics(case_dir: pathlib.Path, command: list[str], stdout_path: pathli
                                 "compaction_bytes_read", "compaction_bytes_written", "segment_files",
                                 "segment_bytes_pending_compaction", "frozen_generations", "write_backpressure_events",
                                 "time_windows", "active_queries", "memory_used_bytes", "wal_syncs",
+                                "segment_index_entries", "segment_index_cache_bytes", "segment_index_temporary_bytes",
+                                "segment_index_cache_hits", "segment_index_cache_misses", "segment_index_page_reads",
+                                "segment_index_cache_evictions", "segment_index_budget_failures",
+                                "active_points", "active_charged_bytes", "frozen_points", "frozen_charged_bytes",
+                                "active_query_series", "active_query_heads", "historical_series",
+                                "watermark_cache_entries", "watermark_cache_bytes", "watermark_dirty_entries",
+                                "watermark_cache_hits", "watermark_cache_misses", "watermark_disk_lookups",
+                                "watermark_cache_evictions", "watermark_backpressure_events",
                                 "background_error_active"):
                         if key in sample:
                             value = float(sample[key])
@@ -1057,8 +1065,10 @@ class Runner:
                        "TSDB_SOAK_READERS": reader_count, "TSDB_SOAK_METRICS_FILE": metrics,
                        "TSDB_SOAK_FLUSH_POINTS": 16384, "TSDB_SOAK_CHECKPOINT_POINTS": 16384,
                        "TSDB_SOAK_MAX_BUFFER_POINTS": 65536,
+                       "TSDB_SOAK_BATCH_POINTS": int(matrix.get("mixed_batch_points", 16)),
                        "TSDB_SOAK_DISABLE_EXPIRATION": 1}
                 params = {"writers": 4, "readers": reader_count, "seconds": seconds,
+                          "batch_points": int(matrix.get("mixed_batch_points", 16)),
                           "fixture_series": int(self.profile_config.get("series", 10000)), "fixture_timestamps": base_ts,
                           "flush_points": 16384, "base_capacity": self.profile != "soak"}
                 if self.profile == "long":

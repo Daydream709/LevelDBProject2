@@ -28,8 +28,9 @@ struct Options {
   size_t max_active_query_series = 160000;
   size_t max_active_query_heads = 1048576;
   size_t max_series = 1000000;
-  size_t max_segment_index_entries = 8000000;
+  size_t max_segment_index_entries = 8000000; // Deprecated; disk index entries are not capped.
   size_t segment_block_cache_bytes = 16 * 1024 * 1024;
+  size_t segment_index_cache_bytes = 16 * 1024 * 1024;
   size_t high_watermark_cache_bytes = 16 * 1024 * 1024;
   bool group_commit = true;
   bool background_maintenance = true;
@@ -107,6 +108,9 @@ struct Metrics {
   uint64_t segment_block_cache_hits;
   uint64_t segment_block_cache_misses;
   uint64_t segment_block_cache_evictions;
+  size_t segment_index_cache_bytes, segment_index_temporary_bytes;
+  uint64_t segment_index_cache_hits, segment_index_cache_misses;
+  uint64_t segment_index_page_reads, segment_index_cache_evictions, segment_index_budget_failures;
   uint64_t expired_points_filtered;
   uint64_t write_transactions_during_checkpoint;
   uint64_t queries_started_during_checkpoint;

@@ -2,6 +2,7 @@
 #include "tsdb/db.hpp"
 #include "encoding.hpp"
 #include "memory.hpp"
+#include "index_page_cache.hpp"
 #include "io.hpp"
 #include "watermark.hpp"
 #include <algorithm>
@@ -48,23 +49,19 @@ using namespace internal;
 struct Segment {
  static constexpr size_t block_points=256;
  int fd=-1;uint64_t file_id=0;int64_t window_id=0,time_window_ticks=0,min_timestamp=0,max_timestamp=0;Version min_version=0,max_version=0;uint64_t file_bytes=0;
- IndexReservation reservation;
- // Both indexes are packed and immutable. Series entries identify a contiguous
- // run of 256-point columnar blocks; block bounds let scans seek by time.
- std::vector<std::pair<uint64_t,SegmentEntry>> index;
- std::vector<SegmentBlock> blocks;
+ uint64_t series_offset=0,series_count=0,block_offset=0,block_count=0;IndexPageCache* page_cache=nullptr;
  ~Segment(){if(fd>=0)::close(fd);}
- const SegmentEntry* find_index(uint64_t id) const {
-  auto it=std::lower_bound(index.begin(),index.end(),id,[](const auto& entry,uint64_t key){return entry.first<key;});
-  return it!=index.end()&&it->first==id?&it->second:nullptr;
- }
+ std::pair<uint64_t,SegmentEntry> read_series_index(uint64_t row,IndexPageCursor* cursor=nullptr) const;
+ SegmentBlock read_block_index(uint64_t row) const;
+ bool find_disk_index(uint64_t id,SegmentEntry& entry) const;
+ bool find_disk_index_from(uint64_t id,SegmentEntry& entry,uint64_t& next,IndexPageCursor& cursor) const;
  size_t read_block(const SegmentEntry&,uint64_t,std::array<Item,block_points>&,uint64_t* requests=nullptr,uint64_t* bytes=nullptr) const;
  uint64_t lower_bound(const SegmentEntry&,int64_t,std::array<Item,block_points>&,size_t&,SegmentBlockCache* cache=nullptr,std::shared_ptr<DecodedBlock>* cached=nullptr,uint64_t* requests=nullptr,uint64_t* bytes=nullptr) const;
  template<class F>void for_each(const SegmentEntry& e,std::array<Item,block_points>& scratch,uint64_t* requests,uint64_t* bytes,F&& consume) const {
   for(uint64_t block=0;block<e.block_count;++block){size_t n=read_block(e,block,scratch,requests,bytes);for(size_t i=0;i<n;++i)consume(scratch[i]);}
  }
 };
-std::shared_ptr<Segment> load_segment(const std::string&,uint64_t,size_t,const std::shared_ptr<IndexBudget>&,IndexReservation* reserved=nullptr);
+std::shared_ptr<Segment> load_segment(const std::string&,uint64_t,size_t,const std::shared_ptr<IndexBudget>&);
 std::string segment_path(const std::string&,uint64_t);
 struct SegmentRef {std::shared_ptr<Segment> segment;uint32_t level=0;};
 struct BatchSeries {uint64_t id;int64_t first,last;size_t payload_count=0,payload_cursor=0;};
@@ -85,7 +82,7 @@ inline uint32_t generation_backpressure_mask(bool freeze,bool checkpoint,size_t 
 struct DB::State {
  std::mutex mu; std::mutex checkpoint_mu,compaction_mu,wal_mu; std::condition_variable background_cv,compaction_cv,commit_cv,maintenance_cv;
  std::mutex query_mu;size_t active_queries=0,active_query_series=0,active_query_heads=0,max_active_queries=0,max_query_series=0,max_active_query_series=0,max_active_query_heads=0;
- bool background_requested=false,compaction_requested=false,background_stop=false,checkpoint_running=false,compaction_running=false,index_retry_waiting=false,checkpoint_index_retry_waiting=false,compaction_index_retry_waiting=false,commit_pending=false;uint64_t background_index_capacity_failures=0;
+ bool background_requested=false,compaction_requested=false,background_stop=false,checkpoint_running=false,compaction_running=false,commit_pending=false;uint64_t background_index_capacity_failures=0;
  std::string background_error;size_t flush_points=0,max_frozen_generations=0,max_pending_flush_bytes=0;int64_t time_window_ticks=1000000;size_t segment_target_bytes=0,compaction_trigger_files=0,compaction_backpressure_files=0,compaction_max_input_bytes=0;bool group_commit=true,background_maintenance=true,checkpoint_has_cutoff=false;int64_t checkpoint_cutoff=0;uint64_t completed_checkpoints=0,completed_flushes=0,flush_microseconds=0,flush_bytes_written=0,completed_compactions=0,compaction_microseconds=0,compaction_bytes_read=0,compaction_bytes_written=0,segment_bytes_written=0,checkpoint_segment_read_requests=0,checkpoint_segment_read_bytes=0,expired_points_filtered=0,write_transactions_during_checkpoint=0,queries_started_during_checkpoint=0,write_transactions_during_compaction=0,queries_started_during_compaction=0,write_backpressure_events=0,wal_syncs=0,wal_synced_transactions=0,wal_max_group=0,wal_sync_microseconds=0,queue_requests=0,queue_wait_microseconds=0,max_queue_wait_microseconds=0;RecoveryStats recovery;
  bool write_profiling=false;std::mutex write_profile_mu;WriteProfileMetrics write_profile; BackpressureProfile backpressure_profile; MaintenanceProfile maintenance_profile;
  uint64_t next_profiling_generation_id=1;
@@ -99,7 +96,7 @@ struct DB::State {
  }
  void record_maintenance(bool compaction,MaintenanceStage stage,uint64_t ns){if(!write_profiling)return;std::lock_guard<std::mutex> lock(write_profile_mu);auto& values=compaction?maintenance_profile.compaction_ns:maintenance_profile.flush_ns;values[size_t(stage)]+=ns;}
  void record_backpressure(BackpressureEvent e){if(!write_profiling)return;static constexpr uint64_t upper[11]={0,1,2,5,10,25,50,100,250,500,1000};for(size_t i=0;i<5;++i)if(e.reasons&(1u<<i)){auto& t=backpressure_profile.reasons[i];++t.count;t.total_microseconds+=e.duration_us;t.max_microseconds=std::max(t.max_microseconds,e.duration_us);size_t b=0;while(b<11&&e.duration_us>upper[b])++b;++t.histogram[b];}if(backpressure_profile.events.size()<BackpressureProfile::capacity){try{backpressure_profile.events.push_back(e);}catch(const std::bad_alloc&){++backpressure_profile.dropped;}}else ++backpressure_profile.dropped;}
- std::shared_ptr<MemoryBudget> memory=std::make_shared<MemoryBudget>();SegmentBlockCache segment_block_cache;
+ std::shared_ptr<MemoryBudget> memory=std::make_shared<MemoryBudget>();SegmentBlockCache segment_block_cache;IndexPageCache segment_index_cache;
  std::shared_ptr<BufferBudget> budget=std::make_shared<BufferBudget>();std::shared_ptr<IndexBudget> index_budget=std::make_shared<IndexBudget>(); size_t max_series=0; int fd=-1; int lock_fd=-1; int watermark_fd=-1; bool failed=false; Version version=0; bool has_cutoff=false; int64_t cutoff=0;
  std::string directory; std::shared_ptr<Series> series; std::vector<std::shared_ptr<Series>> frozen;
  std::unique_ptr<WatermarkCache> high;size_t historical_series=0,checkpoint_high_count=0;std::vector<SegmentRef> segments;Version checkpoint_version=0;uint64_t next_file_id=1;
@@ -127,7 +124,6 @@ struct DB::State {
   static constexpr uint64_t upper[11]={0,1,2,5,10,25,50,100,250,500,1000};
   std::lock_guard<std::mutex> lock(write_profile_mu);auto& m=write_profile.*stage;++m.count;m.total_microseconds+=elapsed_us;m.max_microseconds=std::max(m.max_microseconds,elapsed_us);size_t bucket=0;while(bucket<11&&elapsed_us>upper[bucket])++bucket;++m.histogram[bucket];
  }
- void retry_index_checkpoint(){std::lock_guard<std::mutex> lock(mu);if(index_retry_waiting&&!background_stop){index_retry_waiting=false;checkpoint_index_retry_waiting=false;compaction_index_retry_waiting=false;background_requested=true;compaction_requested=true;background_cv.notify_one();compaction_cv.notify_one();}}
  ~State(){ if(fd>=0) ::close(fd); if(watermark_fd>=0)::close(watermark_fd);if(lock_fd>=0) ::close(lock_fd); }
  void apply(uint8_t type, Version ver, const uint8_t* p,size_t len,const std::vector<BatchSeries>* validated=nullptr) {
    if(ver!=version+1 || version==std::numeric_limits<Version>::max()) fail("WAL version discontinuity");

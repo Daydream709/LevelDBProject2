@@ -144,24 +144,6 @@ struct SegmentEntry {
  uint64_t count=0,first_block=0,block_count=0;
  int64_t low=0,high=0;
 };
-struct IndexBudget {std::atomic<size_t> entries{0};std::atomic<uint64_t> releases{0};size_t maximum=0;std::shared_ptr<MemoryBudget> memory;};
-struct IndexCapacityError:std::runtime_error {
- uint64_t observed_releases;
- explicit IndexCapacityError(uint64_t n):std::runtime_error("segment index entry limit exceeded; close cursors or increase limit"),observed_releases(n){}
-};
-struct IndexReservation {
- std::shared_ptr<IndexBudget> budget;size_t entries=0,bytes=0;
- IndexReservation()=default;IndexReservation(const IndexReservation&)=delete;IndexReservation& operator=(const IndexReservation&)=delete;
- void acquire(std::shared_ptr<IndexBudget> b,size_t n){
-  auto releases=b->releases.load(std::memory_order_acquire);size_t old=b->entries.load(std::memory_order_relaxed);
-  do {if(old>b->maximum||n>b->maximum-old)throw IndexCapacityError(releases);}
-  while(!b->entries.compare_exchange_weak(old,old+n,std::memory_order_relaxed));
-  if(n>std::numeric_limits<size_t>::max()/48){b->entries.fetch_sub(n,std::memory_order_relaxed);throw IndexCapacityError(releases);}
-  size_t charge=n*48;
-  try{b->memory->reserve(charge);}catch(...){b->entries.fetch_sub(n,std::memory_order_relaxed);throw;}
-  budget=std::move(b);entries=n;bytes=charge;
- }
- void transfer_to(IndexReservation& target){target.budget=std::move(budget);target.entries=entries;target.bytes=bytes;entries=bytes=0;}
- ~IndexReservation(){if(budget){budget->entries.fetch_sub(entries,std::memory_order_relaxed);if(entries)budget->releases.fetch_add(1,std::memory_order_release);budget->memory->release(bytes);}}
-};
+class IndexPageCache;
+struct IndexBudget {IndexPageCache* page_cache=nullptr;};
 } // namespace tsdb::internal

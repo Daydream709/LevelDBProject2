@@ -244,7 +244,7 @@ void DB::State::process_group(Request** requests,size_t count) noexcept {
     if(write_profiling)record_write_stage(&WriteProfileMetrics::publish,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-publish_start).count()));
    }catch(...){if(!lock.owns_lock())lock.lock();failed=true;commit_pending=false;pending=false;commit_cv.notify_all();throw;}
   }
-  if(background_maintenance&&!index_retry_waiting&&(series->points.load(std::memory_order_relaxed)>=flush_points||expiration_changed)){background_requested=true;background_cv.notify_one();}
+  if(background_maintenance&&(series->points.load(std::memory_order_relaxed)>=flush_points||expiration_changed)){background_requested=true;background_cv.notify_one();}
  } catch(...) {
   if(!lock.owns_lock())lock.lock();if(watermark_reserved)high->abort_reservations(watermark_ids);
   if(pending){if(!lock.owns_lock())lock.lock();failed=true;commit_pending=false;commit_cv.notify_all();}

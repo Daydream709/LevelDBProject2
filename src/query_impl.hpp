@@ -10,8 +10,8 @@ namespace {
 // Shared by an aggregate and its underlying scan, so the reservation lasts
 // until the outer cursor is closed even if its scan is exhausted first.
 struct QueryLease {
- std::shared_ptr<DB::State> state;size_t series,heads=0,head_bytes=0;bool acquired=false,scan_finished=false;uint64_t initial_releases;MemoryCharge memory;
- QueryLease(std::shared_ptr<DB::State> s,size_t n):state(std::move(s)),series(n),initial_releases(state->index_budget->releases.load(std::memory_order_acquire)){
+ std::shared_ptr<DB::State> state;size_t series,heads=0,head_bytes=0;bool acquired=false;MemoryCharge memory;
+ QueryLease(std::shared_ptr<DB::State> s,size_t n):state(std::move(s)),series(n){
   if(n>(std::numeric_limits<size_t>::max()-512)/128)fail("query memory estimate overflow");
   memory.acquire(state->memory,512+n*128);
   std::lock_guard<std::mutex> lock(state->query_mu);
@@ -22,8 +22,7 @@ struct QueryLease {
  void reserve_head(size_t bytes=96){std::lock_guard<std::mutex> lock(state->query_mu);if(state->active_query_heads>=state->max_active_query_heads)fail("query merge head capacity exceeded; close a cursor and retry");if(bytes>std::numeric_limits<size_t>::max()-head_bytes)fail("query head memory estimate overflow");memory.reserve_more(state->memory,bytes);head_bytes+=bytes;++state->active_query_heads;++heads;}
  void reserve_memory(size_t bytes){if(!bytes)return;std::lock_guard<std::mutex> lock(state->query_mu);if(bytes>std::numeric_limits<size_t>::max()-head_bytes)fail("query memory estimate overflow");memory.reserve_more(state->memory,bytes);head_bytes+=bytes;}
  void release_heads(){std::lock_guard<std::mutex> lock(state->query_mu);state->active_query_heads-=heads;if(head_bytes)memory.release(head_bytes);head_bytes=0;heads=0;}
- void finish_scan(uint64_t before){scan_finished=true;if(state->index_budget->releases.load(std::memory_order_acquire)!=before)state->retry_index_checkpoint();}
- ~QueryLease(){if(acquired){{std::lock_guard<std::mutex> lock(state->query_mu);--state->active_queries;state->active_query_series-=series;state->active_query_heads-=heads;if(head_bytes)memory.release(head_bytes);head_bytes=0;heads=0;}if(!scan_finished&&state->index_budget->releases.load(std::memory_order_acquire)!=initial_releases)state->retry_index_checkpoint();}}
+ ~QueryLease(){if(acquired){{std::lock_guard<std::mutex> lock(state->query_mu);--state->active_queries;state->active_query_series-=series;state->active_query_heads-=heads;if(head_bytes)memory.release(head_bytes);head_bytes=0;heads=0;}}}
 };
 struct PlainOrder {};
 struct BucketOrder {uint64_t bucket=0;};
@@ -41,7 +40,7 @@ class ScanImpl final:public ScanCursor {
  struct DiskStream {
   // Hot fields first. Storage remains owned by cached or buffer below.
   const Item* next_item=nullptr;const Item* block_end=nullptr;
-  const Segment* segment=nullptr;const SegmentEntry* entry=nullptr;uint64_t id=0;
+  const Segment* segment=nullptr;SegmentEntry entry{};uint64_t id=0;
   std::shared_ptr<DecodedBlock> cached;
   std::vector<Item> buffer;
  };
@@ -101,16 +100,16 @@ class ScanImpl final:public ScanCursor {
  }
  // Refill only: callers have already exhausted the current decoded range.
  Item read_disk(DiskStream& stream,uint64_t point){
-  if(point>=stream.entry->count)fail("segment index out of bounds");
+  if(point>=stream.entry.count)fail("segment index out of bounds");
   stream.cached.reset();uint64_t local_block=point/Segment::block_points;
-  SegmentBlockKey key{stream.segment->file_id,stream.entry->first_block+local_block};
+  SegmentBlockKey key{stream.segment->file_id,stream.entry.first_block+local_block};
   stream.cached=s->segment_block_cache.find(key);size_t count=0;
   if(stream.cached)count=stream.cached->count;
   else if(auto candidate=s->segment_block_cache.create(key)){
-   candidate->count=stream.segment->read_block(*stream.entry,local_block,candidate->items);
+   candidate->count=stream.segment->read_block(stream.entry,local_block,candidate->items);
    stream.cached=s->segment_block_cache.publish(key,std::move(candidate));count=stream.cached->count;
   }else{
-   std::array<Item,Segment::block_points> scratch{};count=stream.segment->read_block(*stream.entry,local_block,scratch);
+   std::array<Item,Segment::block_points> scratch{};count=stream.segment->read_block(stream.entry,local_block,scratch);
    if(count>stream.buffer.capacity()){lease->reserve_memory((count-stream.buffer.capacity())*sizeof(Item));stream.buffer.reserve(count);}
    stream.buffer.assign(scratch.begin(),scratch.begin()+count);
   }
@@ -119,12 +118,12 @@ class ScanImpl final:public ScanCursor {
  // Called strictly once per sequential point, after the initial read_disk.
  bool next_disk(DiskStream& stream,uint64_t point,Item& item){
   if(stream.next_item!=stream.block_end){item=*stream.next_item++;return true;}
-  if(point>=stream.entry->count)return false;
+  if(point>=stream.entry.count)return false;
   item=read_disk(stream,point);return true;
  }
  void add_memory(size_t index,uint64_t id,size_t point){Item candidate;if(memory.at(index)->item(id,point,candidate)&&candidate.version<=view&&candidate.t<end){if(initializing)lease->reserve_head();push({candidate,id,point,segments.size()+index,nullptr});}}
  void add_disk(size_t index,uint64_t id,uint64_t point,const std::array<Item,Segment::block_points>* primed=nullptr,size_t primed_count=0,std::shared_ptr<DecodedBlock> primed_block={},const SegmentEntry* known=nullptr){
-  auto& segment=*segments.at(index).segment;const SegmentEntry* entry;if constexpr(AggregateOrder)entry=segment.find_index(id);else entry=known?known:segment.find_index(id);if(!entry||point>=entry->count)return;
+  auto& segment=*segments.at(index).segment;SegmentEntry loaded{};const SegmentEntry* entry=known;if(!entry){if(!segment.find_disk_index(id,loaded))return;entry=&loaded;}if(point>=entry->count)return;
   if constexpr(!AggregateOrder){
   // A validated first block can prove this source has no further visible point.
   // Keep its complete Head, but do not allocate a stream or pin the decoded block.
@@ -134,7 +133,7 @@ class ScanImpl final:public ScanCursor {
    auto item=first[slot];if(item.version<=view&&item.t<end){lease->reserve_head();push({item,id,point,index,nullptr});}return;
   }
   }
-  DiskStream stream;stream.segment=&segment;stream.entry=entry;stream.id=id;
+  DiskStream stream;stream.segment=&segment;stream.entry=*entry;stream.id=id;
   Item item;
   if(primed_block){stream.cached=std::move(primed_block);item=bind_block(stream,point,stream.cached->count);}
   else if(primed&&primed_count){stream.buffer.assign(primed->begin(),primed->begin()+primed_count);item=bind_block(stream,point,primed_count);}
@@ -205,7 +204,7 @@ class ScanImpl final:public ScanCursor {
   // Segment files and indexes are immutable and pinned by this cursor.
   pause_query_for_test("open");
   std::array<Item,Segment::block_points> scan_primed{};
-  for(auto id:sorted)for(size_t source=0;source<segments.size();++source){auto& segment=*segments[source].segment;if(segment.window_id<first_window||segment.window_id>last_window)continue;auto entry=segment.find_index(id);if(entry){const auto& e=*entry;
+  for(size_t source=0;source<segments.size();++source){auto& segment=*segments[source].segment;if(segment.window_id<first_window||segment.window_id>last_window)continue;IndexPageCursor index_cursor;uint64_t next_row=0;for(auto id:sorted){SegmentEntry disk_entry{};if(segment.find_disk_index_from(id,disk_entry,next_row,index_cursor)){const auto& e=disk_entry;
    // A series entry's high watermark is its last timestamp (or its historical
    // high for an empty, fully expired entry), so these sources cannot match.
    if(!e.count||e.high<start||e.low>=end)continue;
@@ -215,7 +214,7 @@ class ScanImpl final:public ScanCursor {
 
 uint64_t position=segment.lower_bound(e,start,primed,primed_count,&s->segment_block_cache,&primed_block);
 
-add_disk(source,id,position,primed_count?&primed:nullptr,primed_count,std::move(primed_block),entry);}}
+add_disk(source,id,position,primed_count?&primed:nullptr,primed_count,std::move(primed_block),&disk_entry);}}}
   initializing=false;
   if constexpr(!AggregateOrder)heap.finalize(lease);
  }
@@ -319,7 +318,7 @@ add_disk(source,id,position,primed_count?&primed:nullptr,primed_count,std::move(
    return true;
   }catch(...){close();throw;}
  }
- void close()override{if(closed)return;closed=true;const auto buffered_before=s->budget->points.load(std::memory_order_relaxed);auto releases=s->index_budget->releases.load(std::memory_order_acquire);heap={};std::deque<DiskStream>().swap(disk_streams);std::vector<std::shared_ptr<Series>>().swap(memory);std::vector<SegmentRef>().swap(segments);if(lease){lease->release_heads();lease->finish_scan(releases);}
+ void close()override{if(closed)return;closed=true;const auto buffered_before=s->budget->points.load(std::memory_order_relaxed);heap={};std::deque<DiskStream>().swap(disk_streams);std::vector<std::shared_ptr<Series>>().swap(memory);std::vector<SegmentRef>().swap(segments);if(lease){lease->release_heads();}
   // Snapshot cursors can be the last owners of flushed memory generations.
   // Publish the capacity release under the waiter's mutex before notifying.
   if(s->budget->points.load(std::memory_order_relaxed)<buffered_before){std::lock_guard<std::mutex> lock(s->mu);s->maintenance_cv.notify_all();}

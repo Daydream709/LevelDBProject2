@@ -52,6 +52,9 @@ foreach(test_name IN ITEMS
   query_budget_test
   flat_index_test
   memory_budget_test
+  index_page_cache_test
+  index_cold_query_test
+  index_corruption_test
 )
 
   add_executable(tsdb_${test_name} tests/${test_name}.cpp)
@@ -134,6 +137,8 @@ target_link_libraries(tsdb_expiration_suffix_bench PRIVATE tsdb)
 
 add_executable(tsdb_index_memory_bench bench/index_memory.cpp)
 target_link_libraries(tsdb_index_memory_bench PRIVATE tsdb)
+add_executable(tsdb_index_random_bench bench/index_random.cpp)
+target_link_libraries(tsdb_index_random_bench PRIVATE tsdb)
 add_executable(tsdb_index_reopen_bench bench/index_reopen.cpp)
 target_link_libraries(tsdb_index_reopen_bench PRIVATE tsdb)
 

@@ -25,9 +25,42 @@ int64_t window_id(int64_t timestamp,int64_t width) {
  return quotient;
 }
 
+std::pair<uint64_t,SegmentEntry> Segment::read_series_index(uint64_t row,IndexPageCursor* cursor) const {
+ if(row>=series_count)fail("segment series index out of bounds");
+ uint8_t data[series_entry_bytes];if(page_cache)page_cache->read(fd,file_id,0,series_offset,series_count*series_entry_bytes,row*series_entry_bytes,data,sizeof data,cursor);else if(read_at(fd,data,sizeof data,off_t(series_offset+row*series_entry_bytes))!=sizeof data)fail("truncated segment series index");
+ if(get32(data+48)!=crc(data,48))fail("segment series index checksum error");
+ uint64_t id=get64(data),count=get64(data+24),first=get64(data+32);uint32_t blocks=get32(data+40);int64_t low=signed64(data+8),high=signed64(data+16);
+ if(!count||low>high||first>block_count||blocks!=count/block_points+(count%block_points?1:0)||blocks>block_count-first||tsdb::internal::window_id(low,time_window_ticks)!=window_id||tsdb::internal::window_id(high,time_window_ticks)!=window_id)fail("invalid segment series index entry");
+ return {id,SegmentEntry{count,first,blocks,low,high}};
+}
+
+SegmentBlock Segment::read_block_index(uint64_t row) const {
+ if(row>=block_count)fail("segment block index out of bounds");
+ uint8_t data[block_entry_bytes];if(page_cache)page_cache->read(fd,file_id,1,block_offset,block_count*block_entry_bytes,row*block_entry_bytes,data,sizeof data);else if(read_at(fd,data,sizeof data,off_t(block_offset+row*block_entry_bytes))!=sizeof data)fail("truncated segment block index");
+ if(get32(data+36)!=crc(data,36))fail("segment block index checksum error");
+ SegmentBlock block;block.offset=get64(data);block.first=signed64(data+8);block.last=signed64(data+16);block.count=get32(data+24);block.checksum=get32(data+28);block.payload=get32(data+32);
+ if(!block.count||block.count>block_points||block.first>block.last||block.payload<24||block.payload>24+block.count*24||block.offset<segment_header_bytes||block.offset>series_offset||block.payload>series_offset-block.offset||tsdb::internal::window_id(block.first,time_window_ticks)!=window_id||tsdb::internal::window_id(block.last,time_window_ticks)!=window_id)fail("invalid segment block index entry");
+ return block;
+}
+
+bool Segment::find_disk_index(uint64_t id,SegmentEntry& entry) const {
+ uint64_t lo=0,hi=series_count;
+ while(lo<hi){uint64_t mid=lo+(hi-lo)/2;auto item=read_series_index(mid);if(item.first<id)lo=mid+1;else hi=mid;}
+ if(lo==series_count)return false;
+ auto item=read_series_index(lo);if(item.first!=id)return false;entry=item.second;return true;
+}
+
+bool Segment::find_disk_index_from(uint64_t id,SegmentEntry& entry,uint64_t& next,IndexPageCursor& cursor) const {
+ if(next>=series_count)return false;
+ auto item=read_series_index(next,&cursor);
+ if(item.first<id){uint64_t lo=next+1,hi=series_count;while(lo<hi){uint64_t mid=lo+(hi-lo)/2;auto candidate=read_series_index(mid,&cursor);if(candidate.first<id)lo=mid+1;else hi=mid;}next=lo;if(next>=series_count)return false;item=read_series_index(next,&cursor);}
+ if(item.first!=id)return false;
+ entry=item.second;++next;return true;
+}
+
 size_t Segment::read_block(const SegmentEntry& entry,uint64_t local_block,std::array<Item,block_points>& out,uint64_t* requests,uint64_t* bytes) const {
  if(local_block>=entry.block_count)fail("segment block index out of bounds");
- const auto& block=blocks.at(size_t(entry.first_block+local_block));
+ const auto block=read_block_index(entry.first_block+local_block);
  if(!block.count||block.count>block_points)fail("invalid segment block size");
  std::array<uint8_t,24+block_points*24> raw{};size_t length=block.payload;
  if(length<24||length>raw.size())fail("invalid segment block length");
@@ -53,7 +86,7 @@ size_t Segment::read_block(const SegmentEntry& entry,uint64_t local_block,std::a
 
 uint64_t Segment::lower_bound(const SegmentEntry& entry,int64_t timestamp,std::array<Item,block_points>& scratch,size_t& count,SegmentBlockCache* cache,std::shared_ptr<DecodedBlock>* cached,uint64_t* requests,uint64_t* bytes) const {
  uint64_t lo=0,hi=entry.block_count;
- while(lo<hi){uint64_t middle=lo+(hi-lo)/2;const auto& block=blocks.at(size_t(entry.first_block+middle));if(block.last<timestamp)lo=middle+1;else hi=middle;}
+ while(lo<hi){uint64_t middle=lo+(hi-lo)/2;const auto block=read_block_index(entry.first_block+middle);if(block.last<timestamp)lo=middle+1;else hi=middle;}
  if(lo==entry.block_count){count=0;if(cached)cached->reset();return entry.count;}
  std::shared_ptr<DecodedBlock> block_data;
  if(cache){SegmentBlockKey key{file_id,entry.first_block+lo};block_data=cache->find(key);if(!block_data){auto candidate=cache->create(key);if(candidate){candidate->count=read_block(entry,lo,candidate->items,requests,bytes);block_data=cache->publish(key,std::move(candidate));}}}
@@ -64,7 +97,7 @@ uint64_t Segment::lower_bound(const SegmentEntry& entry,int64_t timestamp,std::a
  return lo*block_points+left;
 }
 
-std::shared_ptr<Segment> load_segment(const std::string& path,uint64_t expected_id,size_t max_series,const std::shared_ptr<IndexBudget>& budget,IndexReservation* reserved) {
+std::shared_ptr<Segment> load_segment(const std::string& path,uint64_t expected_id,size_t max_series,const std::shared_ptr<IndexBudget>& budget) {
  auto seg=std::make_shared<Segment>();seg->fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC);if(seg->fd<0)sysfail("open segment");
  struct stat st;if(fstat(seg->fd,&st)<0)sysfail("stat segment");if(st.st_size<off_t(segment_header_bytes))fail("truncated segment header");
  uint8_t h[segment_header_bytes];if(read_at(seg->fd,h,sizeof h,0)!=sizeof h)fail("truncated segment header");
@@ -75,29 +108,23 @@ std::shared_ptr<Segment> load_segment(const std::string& path,uint64_t expected_
  if(seg->file_id!=expected_id||seg->time_window_ticks<=0||seg->min_timestamp>seg->max_timestamp||window_id(seg->min_timestamp,seg->time_window_ticks)!=seg->window_id||window_id(seg->max_timestamp,seg->time_window_ticks)!=seg->window_id||!seg->min_version||seg->min_version>seg->max_version||file_size!=uint64_t(st.st_size)||series_offset<segment_header_bytes||series_offset>file_size||series_count>max_series||series_count>std::numeric_limits<size_t>::max()||block_count>std::numeric_limits<size_t>::max())fail("invalid segment header bounds");
  if(series_count>(file_size-series_offset)/series_entry_bytes||block_offset!=series_offset+series_count*series_entry_bytes||block_offset>file_size||block_count>(file_size-block_offset)/block_entry_bytes||block_offset+block_count*block_entry_bytes!=file_size)fail("invalid segment index bounds");
  if(point_count>std::numeric_limits<size_t>::max())fail("segment point count overflow");
- uint64_t index_count=series_count+block_count;if(index_count<series_count||index_count>std::numeric_limits<size_t>::max())fail("segment index entry count overflow");
- if(reserved){if(reserved->budget!=budget||reserved->entries!=size_t(index_count))fail("segment index reservation mismatch");reserved->transfer_to(seg->reservation);}else seg->reservation.acquire(budget,size_t(index_count));
- seg->index.reserve(size_t(series_count));seg->blocks.reserve(size_t(block_count));
- uint64_t expected_id_order=0,total_points=0;bool first_series=true;uint64_t expected_first_block=0;int64_t actual_min=std::numeric_limits<int64_t>::max(),actual_max=std::numeric_limits<int64_t>::min();
- for(uint64_t i=0;i<series_count;++i){uint8_t row[series_entry_bytes];if(read_at(seg->fd,row,sizeof row,off_t(series_offset+i*series_entry_bytes))!=sizeof row||get32(row+48)!=crc(row,48))fail("segment series index checksum error");
-  uint64_t id=get64(row),low_bits=get64(row+8),high_bits=get64(row+16),count=get64(row+24),first_block=get64(row+32);int64_t low,high;std::memcpy(&low,&low_bits,8);std::memcpy(&high,&high_bits,8);uint32_t nblocks=get32(row+40);
-  if((!first_series&&id<=expected_id_order)||!count||low>high||first_block!=expected_first_block||first_block>block_count||nblocks!=count/Segment::block_points+(count%Segment::block_points?1:0)||nblocks>block_count-first_block||window_id(low,seg->time_window_ticks)!=seg->window_id||window_id(high,seg->time_window_ticks)!=seg->window_id)fail("invalid segment series index entry");
-  if(total_points>std::numeric_limits<uint64_t>::max()-count)fail("segment point count overflow");total_points+=count;
-  actual_min=std::min(actual_min,low);actual_max=std::max(actual_max,high);
-  seg->index.emplace_back(id,SegmentEntry{count,first_block,nblocks,low,high});expected_first_block+=nblocks;expected_id_order=id;first_series=false;
- }
- if(total_points!=point_count||expected_first_block!=block_count||actual_min!=seg->min_timestamp||actual_max!=seg->max_timestamp)fail("segment index totals mismatch");
- uint64_t data_position=segment_header_bytes,blocks_seen=0;
- for(const auto& indexed:seg->index){const auto& entry=indexed.second;int64_t previous=0;bool first=true;uint64_t series_points=0;
-  for(uint64_t local=0;local<entry.block_count;++local){uint8_t row[block_entry_bytes];if(read_at(seg->fd,row,sizeof row,off_t(block_offset+blocks_seen*block_entry_bytes))!=sizeof row||get32(row+36)!=crc(row,36))fail("segment block index checksum error");
-   SegmentBlock block;block.offset=get64(row);uint64_t first_bits=get64(row+8),last_bits=get64(row+16);std::memcpy(&block.first,&first_bits,8);std::memcpy(&block.last,&last_bits,8);block.count=get32(row+24);block.checksum=get32(row+28);uint32_t payload=get32(row+32);block.payload=payload;
-   if(block.offset!=data_position||!block.count||block.count>Segment::block_points||(payload<24||payload>24+block.count*24)||block.first>block.last||(!first&&block.first<=previous)||window_id(block.first,seg->time_window_ticks)!=seg->window_id||window_id(block.last,seg->time_window_ticks)!=seg->window_id)fail("invalid segment block index entry");
-   if(uint64_t(payload)>series_offset-data_position)fail("segment block extends into its index");data_position+=payload;
-   if(first)first=false;previous=block.last;series_points+=block.count;seg->blocks.push_back(block);++blocks_seen;
+ seg->series_offset=series_offset;seg->series_count=series_count;seg->block_offset=block_offset;seg->block_count=block_count;seg->page_cache=budget->page_cache;
+ uint64_t previous_id=0,total_points=0,expected_block=0,data_position=segment_header_bytes;
+ int64_t actual_min=std::numeric_limits<int64_t>::max(),actual_max=std::numeric_limits<int64_t>::min();
+ for(uint64_t i=0;i<series_count;++i){
+  auto indexed=seg->read_series_index(i);const auto& entry=indexed.second;
+  if((i&&indexed.first<=previous_id)||entry.first_block!=expected_block||total_points>std::numeric_limits<uint64_t>::max()-entry.count)fail("invalid segment series index totals");
+  total_points+=entry.count;previous_id=indexed.first;expected_block+=entry.block_count;
+  actual_min=std::min(actual_min,entry.low);actual_max=std::max(actual_max,entry.high);
+  int64_t previous=0,first_time=0;uint64_t series_points=0;
+  for(uint64_t local=0;local<entry.block_count;++local){
+   auto block=seg->read_block_index(entry.first_block+local);
+   if(block.offset!=data_position||(local&&block.first<=previous))fail("invalid segment block ordering");
+   if(!local)first_time=block.first;previous=block.last;data_position+=block.payload;series_points+=block.count;
   }
-  if(series_points!=entry.count||seg->blocks.at(size_t(entry.first_block)).first!=entry.low||seg->blocks.at(size_t(entry.first_block+entry.block_count-1)).last!=entry.high)fail("segment series time bounds mismatch");
+  if(series_points!=entry.count||first_time!=entry.low||previous!=entry.high)fail("segment series time bounds mismatch");
  }
- if(data_position!=series_offset)fail("segment data size mismatch");
+ if(total_points!=point_count||expected_block!=block_count||actual_min!=seg->min_timestamp||actual_max!=seg->max_timestamp||data_position!=series_offset)fail("segment index totals mismatch");
  // The header stores the window ID. Check timestamps against it when data is
  // read; the configured width lives in the manifest and is not duplicated.
  return seg;
@@ -119,7 +146,7 @@ Manifest load_manifest(const std::string& dir,int64_t expected_window_ticks,size
   if(!id||!seen.insert(id).second||!min_version||min_version>max_version||max_version>result.version||!bytes||min_timestamp>max_timestamp)fail("invalid manifest segment entry");auto segment=load_segment(segment_path(dir,id),id,max_series,budget);if(segment->file_bytes!=bytes||segment->window_id!=window||segment->time_window_ticks!=result.time_window_ticks||segment->min_version!=min_version||segment->max_version!=max_version||segment->min_timestamp!=min_timestamp||segment->max_timestamp!=max_timestamp)fail("manifest segment metadata mismatch");result.next_file_id=std::max(result.next_file_id,id==std::numeric_limits<uint64_t>::max()?id:id+1);result.segments.push_back({std::move(segment),level});offset+=manifest_segment_bytes;
  }
  auto watermarks=dir+"/WATERMARK-"+std::to_string(result.version);int water_fd=::open(watermarks.c_str(),O_RDONLY|O_CLOEXEC);if(water_fd<0)sysfail("open watermark index");
- try{auto info=validate_watermark_index(water_fd,result.version);if(info.count!=high_count)fail("manifest watermark count mismatch");result.high_count=size_t(info.count);for(const auto& ref:result.segments)for(const auto& indexed:ref.segment->index){int64_t mark=0;if(!find_watermark(water_fd,watermark_header_bytes,info.count,indexed.first,mark)||indexed.second.high>mark)fail("segment exceeds persisted series watermark");}::close(water_fd);}catch(...){::close(water_fd);throw;}
+ try{auto info=validate_watermark_index(water_fd,result.version);if(info.count!=high_count)fail("manifest watermark count mismatch");result.high_count=size_t(info.count);for(const auto& ref:result.segments)for(uint64_t i=0;i<ref.segment->series_count;++i){auto indexed=ref.segment->read_series_index(i);int64_t mark=0;if(!find_watermark(water_fd,watermark_header_bytes,info.count,indexed.first,mark)||indexed.second.high>mark)fail("segment exceeds persisted series watermark");}::close(water_fd);}catch(...){::close(water_fd);throw;}
  return result;
 }
 
