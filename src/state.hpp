@@ -116,7 +116,7 @@ struct DB::State {
   std::vector<uint8_t> payload;std::vector<BatchSeries> batch_series;MemoryCharge request_memory;
   Request(uint8_t t,const Point* p,size_t n,int64_t c,bool s):type(t),points(p),point_count(n),cutoff(c),sync(s),enqueued(std::chrono::steady_clock::now()){}
  };
- std::mutex queue_mu;std::condition_variable queue_cv;std::deque<Request*> queue;size_t queued_points=0;bool queue_active=false;bool test_group_pause_used=false;
+ std::mutex queue_mu;std::condition_variable queue_cv;std::deque<Request*> queue;size_t queued_points=0;uint32_t group_commit_wait_us=0;bool queue_active=false;bool test_group_pause_used=false;
  Version submit(uint8_t type,const Point* points,size_t point_count,int64_t cutoff,bool sync);
  void process_group(Request** requests,size_t count) noexcept;
  void record_write_stage(TimingMetrics WriteProfileMetrics::*stage,uint64_t elapsed_us){

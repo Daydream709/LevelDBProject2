@@ -12,7 +12,7 @@ using namespace tsdb;namespace fs=std::filesystem;
 static void wait_depth(DB& db,size_t n){auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(db.pending_writes()<n){assert(std::chrono::steady_clock::now()<until);std::this_thread::yield();}}
 static int count(DB& db){auto c=db.scan({1,2,3,4,5,6,7,8,9},-100,100);Point p;int n=0;while(c->next(p))++n;return n;}
 int main(){alarm(90);auto base=fs::temp_directory_path()/("tsdb-group-"+std::to_string(getpid()));fs::remove_all(base);fs::create_directory(base);
- for(int scenario=0;scenario<2;++scenario){auto dir=base/std::to_string(scenario);Options options;options.background_maintenance=false;auto db=DB::open(dir.string(),options);int notify[2],resume[2];assert(pipe(notify)==0&&pipe(resume)==0);auto a=std::to_string(notify[1]),b=std::to_string(resume[0]);setenv("TSDB_TEST_GROUP_NOTIFY_FD",a.c_str(),1);setenv("TSDB_TEST_GROUP_RESUME_FD",b.c_str(),1);if(scenario)setenv("TSDB_TEST_FAIL_MULTI_SYNC","1",1);
+ for(int scenario=0;scenario<2;++scenario){auto dir=base/std::to_string(scenario);Options options;options.background_maintenance=false;options.group_commit_wait_us=1000;auto db=DB::open(dir.string(),options);int notify[2],resume[2];assert(pipe(notify)==0&&pipe(resume)==0);auto a=std::to_string(notify[1]),b=std::to_string(resume[0]);setenv("TSDB_TEST_GROUP_NOTIFY_FD",a.c_str(),1);setenv("TSDB_TEST_GROUP_RESUME_FD",b.c_str(),1);if(scenario)setenv("TSDB_TEST_FAIL_MULTI_SYNC","1",1);
   Version first=0;std::thread leader([&]{first=db->put({1,0,1}, tsdb::WriteOptions{true});});char c;assert(read(notify[0],&c,1)==1);std::array<Version,5> versions{};std::array<bool,5> errors{};std::vector<std::thread> waiters;
   if(!scenario){
    waiters.emplace_back([&]{try{versions[0]=db->put({2,1,2}, tsdb::WriteOptions{true});}catch(...){errors[0]=true;}});wait_depth(*db,1);
@@ -25,6 +25,16 @@ int main(){alarm(90);auto base=fs::temp_directory_path()/("tsdb-group-"+std::to_
   if(!scenario){assert(!errors[0]&&!errors[1]&&errors[2]&&!errors[3]&&!errors[4]);assert(versions[0]==2&&versions[1]==3&&versions[3]==3&&versions[4]==4);auto m=db->metrics();assert(m.wal_syncs==2&&m.wal_synced_transactions==4&&m.wal_max_group==3);assert(count(*db)==1);db.reset();db=DB::open(dir.string(),options);assert(count(*db)==1);}
   else {for(int i=0;i<4;++i)assert(errors[i]);bool poisoned=false;try{db->put({8,1,0}, tsdb::WriteOptions{true});}catch(...){poisoned=true;}assert(poisoned);db.reset();db=DB::open(dir.string(),options);int recovered=count(*db);assert(recovered>=1&&recovered<=9&&(recovered-1)%2==0);}
   db.reset();fs::remove_all(dir);
+ }
+ {
+  auto dir=base/"bounded-wait";Options options;options.background_maintenance=false;options.group_commit_wait_us=200000;
+  auto db=DB::open(dir.string(),options);std::array<Version,4> versions{};std::vector<std::thread> writers;
+  writers.emplace_back([&]{versions[0]=db->put({1,1,1});});wait_depth(*db,1);
+  for(size_t i=1;i<4;++i){writers.emplace_back([&,i]{versions[i]=db->put({i+1,1,double(i+1)});});if(i<3)wait_depth(*db,i+1);}
+  for(auto& writer:writers)writer.join();auto metrics=db->metrics();
+  assert(metrics.wal_syncs==1&&metrics.wal_synced_transactions==4&&metrics.wal_max_group==4);
+  for(size_t i=0;i<4;++i)assert(versions[i]==i+1);
+  assert(count(*db)==4);db.reset();db=DB::open(dir.string(),options);assert(count(*db)==4);
  }
  fs::remove_all(base);
 }

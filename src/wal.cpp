@@ -40,7 +40,24 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
  while(!request.done){
   if(!queue_active&&!queue.empty()&&queue.front()==&request&&request.ready){
    queue_active=true;std::array<Request*,64> selected{};size_t count=0,points_in_group=0,group_charge=0,group_series_upper=0;
-   if(group_commit){
+   if(group_commit && group_commit_wait_us && request.sync && request.type==1 && request.point_count && !request.error){
+    // Wait only for a bounded FIFO prefix; incompatible requests and the
+    // existing group point limit must not be held behind an unfillable group.
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::microseconds(group_commit_wait_us);
+    auto group_ready=[&]{
+     size_t ready=0,points=0;
+     for(const auto* queued:queue){
+      if(!queued->sync || queued->type!=1 || !queued->point_count)return true;
+      if(!queued->ready)break;
+      if(queued->error)return true;
+      if(queued->point_count>max_batch-points)return true;
+      points+=queued->point_count;
+      if(++ready>=4 || points==max_batch)return true;
+     }
+     return false;
+    };
+    queue_cv.wait_until(lock,deadline,group_ready);
+   }else if(group_commit){
     // Give concurrent writers a short arrival window so a single caller does
     // not start a WAL sync before peers finish preparing their requests.
     const auto weight=queue.front()->point_count;
