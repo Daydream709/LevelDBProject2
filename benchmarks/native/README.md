@@ -10,17 +10,40 @@ python3 benchmarks/native/run.py quick
 python3 benchmarks/native/run.py formal
 python3 benchmarks/native/run.py formal --write-only \
   --config results/native-bench/write-profiling-config.json
-python3 benchmarks/native/run.py long --paired-round 1
+python3 benchmarks/native/run.py long --dataset results/longlong-dataset
 python3 benchmarks/native/run.py soak
 ```
 
 - `quick`：小数据验证写入、Scan、五种聚合、flush／compaction、过期、4 写 16 查、恢复和故障测试。
 - `formal`：代表性矩阵，每个配置重复三轮；包含 4 写 16 查混合负载。
 - `formal --write-only`：只运行配置中的写入矩阵和可选的持续导入场景，适合写入基线迭代。
-- `long`：每轮导入 1,000 万点（导入写者数由 `profiles.long.import_writers` 控制，默认 4），随后对同一库执行 30 分钟 4 写 16 查。通过 `--paired-round 1|2|3` 标记三轮交错的新旧版本实验。
+- `long`：复用 `longlong` 的预生成数据和初始导入流程，从 `initial.bin` 顺序读取前 2 亿点，执行导入和最终 checkpoint；每轮创建新库，不运行混合负载。
+- `longlong`：TSBS cpu-only 三阶段实验。默认生成 1,000 主机、每主机 10 个指标、每序列 200,000 个点，先导入 14 亿点，再以 2 小时为目标追加 6 亿点，最后查询 100 个序列。每次创建新库并保留结果。
 - `soak`：可选 6 小时长稳配置。长稳正式运行单独启动，不作为短时联调的替代。
 
 默认配置在 `config.json`。报告记录整轮和每个 case 的参数摘要；scan 按序列数、跨度、数据起点／末端位置和首次／预热访问分类。每个位置都固定同一查询范围重复执行，预热样本不会切换到未读取过的时间块。aggregate 按操作、序列数、窗口和访问轮次分类。文件系统缓存不可被可靠清理或验证，因此首次访问标为 `first_access_not_verified_as_cold`，不称为冷缓存。混合负载把写和读统计拆成各自延迟、吞吐及错误样本。原始 latency 文件保留完整观测，分位数使用 nearest-rank。
+
+`longlong` 先一次性生成可复用的本地数据集，测试每次只读取已生成文件：
+
+```bash
+cmake -S . -B build
+cmake --build build --target tsdb_tsbs_adapter tsdb_longlong_generate -j4
+python3 benchmarks/tsbs/generate_longlong_dataset.py results/longlong-dataset
+python3 benchmarks/native/run.py long --dataset results/longlong-dataset --sync false --restricted-helper
+python3 benchmarks/native/run.py longlong --dataset results/longlong-dataset --query-set 1 --until query
+```
+
+数据是 TSBS cpu-only 限幅正态随机游走的浮点变体，保留 double 状态，并非 TSBS 原始整数输出。文件采用小端 24 字节点格式；清单保存生成器指纹、参数、数据和三份查询集的哈希。生成器默认需要约 48 GB 数据空间及 12 GiB 余量，生成后逐点检查序列、时间和值。正式测试启动前再次检查哈希和逐点结构。`--query-set 1|2|3` 选择固定查询集；`--until import|running|query` 指定结束阶段。每轮从空库开始并保留数据库，输入文件不会删除。需要可用的 systemd cgroup 和无交互授权，沿用 4 CPU、512 MiB 限制；运行前按预估数据库大小（默认 100 GiB，可用 `--estimated-db-bytes` 修改）和 12 GiB 停止阈值检查空间，运行中持续监测。
+
+`long` 直接从同一文件读取前 2 亿条记录，无需复制或重新生成；正式运行前沿用完整数据集校验。输入数据集至少需要 2 亿个初始点，且每次保留数据库、原始样本和汇总。它与 `longlong --until import` 使用相同的线程、批量、同步选项及资源保护；默认 `--sync true`，可显式指定 `--sync false`。旧版 1,000 万点导入加 30 分钟混合测试不再由 `long` 入口执行。
+
+写入默认使用同步 WAL，可通过 `--sync false` 关闭同步；数据库时间窗口为一小时（时间戳单位为纳秒）。写入吞吐包含读取和解码输入、重试 checkpoint；阶段结束 checkpoint 单独计时。每秒统计按成功批次的完成时间归桶，最高单秒吞吐不是可持续吞吐。限速阶段若超时仍写完 6 亿点并标记目标未达成。查询样本包含扫描和结果指纹计算，首次访问不保证冷缓存。
+
+可用 `--group-commit-wait-us 1000` 对同步写入启用最多 1000 微秒的组提交收集窗口；默认 0 保持原有策略。结果记录 WAL 同步次数、同步事务数和累计耗时。窗口仅用于实验，应同时比较写入延迟和吞吐。
+
+默认启动入口以 root 执行 `systemd-run`，或以普通用户执行 `sudo -n systemd-run`。若本机只授权无参数调用固定的 `tsdb-cgroup-run` 辅助工具，可给 longlong 加 `--restricted-helper`；它通过受限启动器运行普通用户进程，不需要扩大 sudo 权限。该辅助工具固定为 4 CPU、512 MiB，且同一时间只能运行一个受限任务。
+
+`longlong` 在 cgroup v1 上保留原始峰值并标记峰值超限量，但不单凭峰值超限终止：Linux 5.15 的 page counter 文档和实现说明并发计数及水位存在竞态。采样到当前用量超过上限、出现 OOM 或无法读取内存统计时仍会停止，内核硬限制不变；结果不应据此宣称瞬时用量从未超过上限。其他档位沿用原有保护策略。
 
 写入矩阵由 `write_matrix.<profile>` 控制；`single_point_apis` 只应用于批大小 1，其余批大小统一调用 `write_batch`。设置配置根字段 `write_profiling: true` 会开启数据库阶段指标；默认关闭。启用后每个写入 case 输出请求准备、队列锁／排队、状态锁、校验分组、内存准备、WAL 编码／写入／同步、内存安装、提交发布和背压等待的计数、累计／最大耗时与微秒直方图。队列等待是请求级；其余阶段以提交组或锁请求为单位。请求准备包含队列接纳工作，校验阶段包含预算检查和可能的等待，背压阶段是校验阶段等待的子集；这些计时会有意重叠，不能直接相加。持续写入 case 另保存 500 ms 间隔的维护积压和 WAL 指标流。profile 结果只用于诊断；先以关闭 profiling 的版本记录正式吞吐和延迟，再用同一场景交错运行开启版本，量化观测开销。
 

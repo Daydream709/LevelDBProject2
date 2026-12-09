@@ -1336,6 +1336,12 @@ def launcher(args):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "long":
+        os.execv(sys.executable, [sys.executable, str(ROOT / "benchmarks/tsbs/run_longlong.py"),
+                                 *sys.argv[2:], "--profile", "long", "--until", "import",
+                                 "--import-points", "200000000"])
+    if len(sys.argv) > 1 and sys.argv[1] == "longlong":
+        os.execv(sys.executable, [sys.executable, str(ROOT / "benchmarks/tsbs/run_longlong.py"), *sys.argv[2:]])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", nargs="?", choices=["quick", "formal", "long", "soak"])
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))

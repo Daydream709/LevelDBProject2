@@ -1,4 +1,4 @@
-> 写入模式更新：`put` 和 `write_batch` 默认 `sync=false`，可通过 `WriteOptions{true}` 要求同步。异步写入在 WAL 追加、内存安装和版本发布完成后返回，但机器断电或系统崩溃可能丢失最近已确认的写入；进程单独崩溃时，已写入操作系统的 WAL 通常仍可恢复。`expire_before` 保持同步。队列按连续相同同步模式分组，后续同步或 checkpoint 可以持久化此前的异步写入。下文涉及同步的描述适用于同步组。
+> 写入模式更新：`put` 和 `write_batch` 默认 `sync=true`，可通过 `WriteOptions{false}` 选择异步。异步写入在 WAL 追加、内存安装和版本发布完成后返回，但机器断电或系统崩溃可能丢失最近已确认的写入；进程单独崩溃时，已写入操作系统的 WAL 通常仍可恢复。`expire_before` 保持同步。队列按连续相同同步模式分组，后续同步或 checkpoint 可以持久化此前的异步写入。下文涉及同步的描述适用于同步组。
 
 # Commit ordering and group sync
 

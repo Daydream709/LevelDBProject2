@@ -1,6 +1,9 @@
 #!/bin/bash
 set -eu
 cd /home/tyj/LevelDBProject2
+if [[ -f results/native-bench/.longlong-cgroup-request.json ]]; then
+ exec /usr/bin/python3 benchmarks/tsbs/run_longlong.py --helper-request
+fi
 while kill -0 290948 2>/dev/null; do sleep 5; done
 run_dir="results/index-random-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir "$run_dir"

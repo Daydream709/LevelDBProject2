@@ -11,7 +11,7 @@ namespace tsdb {
 struct Point { uint64_t series_id; int64_t timestamp; double value; };
 using Version = uint64_t;
 // sync=false returns after WAL append and publication, without a durability barrier.
-struct WriteOptions { bool sync = false; };
+struct WriteOptions { bool sync = true; };
 struct Options {
   size_t max_memory_bytes = 448 * 1024 * 1024;
   size_t max_buffer_points = 524288;
