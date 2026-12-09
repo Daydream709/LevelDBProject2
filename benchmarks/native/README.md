@@ -39,7 +39,7 @@ python3 benchmarks/native/run.py longlong --dataset results/longlong-dataset --q
 
 写入默认使用同步 WAL，可通过 `--sync false` 关闭同步；数据库时间窗口为一小时（时间戳单位为纳秒）。写入吞吐包含读取和解码输入、重试 checkpoint；阶段结束 checkpoint 单独计时。每秒统计按成功批次的完成时间归桶，最高单秒吞吐不是可持续吞吐。限速阶段若超时仍写完 6 亿点并标记目标未达成。查询样本包含扫描和结果指纹计算，首次访问不保证冷缓存。
 
-可用 `--group-commit-wait-us 1000` 对同步写入启用最多 1000 微秒的组提交收集窗口；默认 0 保持原有策略。结果记录 WAL 同步次数、同步事务数和累计耗时。窗口仅用于实验，应同时比较写入延迟和吞吐。
+同步写入默认使用最多 500 微秒的组提交收集窗口；可用 `--group-commit-wait-us 1000` 调整为 1000 微秒，或设为 0 使用自适应策略。结果记录 WAL 同步次数、同步事务数和累计耗时，应同时比较写入延迟和吞吐。
 
 默认启动入口以 root 执行 `systemd-run`，或以普通用户执行 `sudo -n systemd-run`。若本机只授权无参数调用固定的 `tsdb-cgroup-run` 辅助工具，可给 longlong 加 `--restricted-helper`；它通过受限启动器运行普通用户进程，不需要扩大 sudo 权限。该辅助工具固定为 4 CPU、512 MiB，且同一时间只能运行一个受限任务。
 

@@ -143,7 +143,7 @@ def execute(args, output):
                              0 if stage == "import" else 1, rate, 1 if sync else 0]
             if limit is not None:
                 command.append(limit)
-            wait_us = getattr(args, "group_commit_wait_us", 0)
+            wait_us = getattr(args, "group_commit_wait_us", 500)
             runner.run_case(stage, {"points": count, "sync": sync, "target_rate": rate,
                                     "group_commit_wait_us": wait_us}, command,
                             env={"TSDB_GROUP_COMMIT_WAIT_US": wait_us})
@@ -196,8 +196,8 @@ def main():
     p.add_argument("--writers", type=int, choices=(1, 4), default=4)
     p.add_argument("--batch", type=int, default=4096)
     p.add_argument("--sync", choices=("true", "false"), default="true")
-    p.add_argument("--group-commit-wait-us", type=int, default=0,
-                   help="maximum synchronous group collection time (default: existing strategy)")
+    p.add_argument("--group-commit-wait-us", type=int, default=500,
+                   help="maximum synchronous group collection time in microseconds (default: 500; 0: adaptive)")
     p.add_argument("--estimated-db-bytes", type=int, default=100 * 1024**3)
     p.add_argument("--restricted-helper", action="store_true", help="use the locally configured fixed cgroup helper")
     p.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)

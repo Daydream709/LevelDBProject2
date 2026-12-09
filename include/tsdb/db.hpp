@@ -34,7 +34,7 @@ struct Options {
   size_t high_watermark_cache_bytes = 16 * 1024 * 1024;
   bool group_commit = true;
   // Zero retains the existing adaptive grouping behavior.
-  uint32_t group_commit_wait_us = 0;
+  uint32_t group_commit_wait_us = 500;
   bool background_maintenance = true;
   bool write_profiling = false;
 };
