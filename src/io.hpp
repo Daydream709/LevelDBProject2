@@ -20,6 +20,7 @@ void pause_compaction_for_test();
 void pause_query_for_test(const char*);
 void pause_index_failure_for_test();
 void pause_wal_sync_for_test();
+void pause_submit_release_for_test();
 void pause_shard_publish_for_test();
 void sync_directory(const std::filesystem::path&);
 void ensure_directory(const std::filesystem::path&);

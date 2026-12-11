@@ -35,6 +35,7 @@ class WatermarkCache {
     bool dirty;
     bool reserved;
     std::list<uint64_t>::iterator position;
+    size_t pins = 0;
   };
   std::unordered_map<uint64_t, Entry> entries_;
   // All entries have a node allocated at insertion. This makes checkpoint
@@ -45,6 +46,7 @@ class WatermarkCache {
   size_t limit_;
   size_t dirty_ = 0;
   size_t reserved_ = 0;
+  size_t reservation_batches_ = 0;
   uint64_t evictions_ = 0;
 
  public:
@@ -75,12 +77,13 @@ class WatermarkCache {
   bool make_room(size_t count) {
     if (count > limit_) return false;
     size_t clean=entries_.size()-dirty_-reserved_;
+    if(reservation_batches_){clean=0;for(const auto& entry:entries_)if(!entry.second.dirty&&!entry.second.reserved&&!entry.second.pins)++clean;}
     if (count > limit_ - entries_.size() + clean) return false;
     auto cursor = lru_.end();
     while (entries_.size() > limit_ - count) {
       --cursor;
       auto it = entries_.find(*cursor);
-      if (it->second.dirty || it->second.reserved) continue;
+      if (it->second.dirty || it->second.reserved || it->second.pins) continue;
       entries_.erase(it);
       cursor = lru_.erase(cursor);
       charge_.release(entry_charge);
@@ -124,15 +127,16 @@ class WatermarkCache {
     if (ids.size() > limit_) return false;
     for (size_t i=1;i<ids.size();++i)
       if (ids[i-1]>=ids[i]) fail("watermark batch ids must be sorted and unique");
-    if (reserved_) fail("watermark batch reservation already active");
-    size_t missing=0, protected_clean=0;
-    for (auto id:ids) {auto it=entries_.find(id);if(it==entries_.end())++missing;else if(!it->second.dirty)++protected_clean;}
-    const size_t evictable=entries_.size()-dirty_-protected_clean;
+    size_t missing=0, evictable=0,protected_clean=0;
+    for (auto id:ids) {auto it=entries_.find(id);if(it==entries_.end())++missing;else if(!it->second.dirty&&!it->second.reserved&&!it->second.pins)++protected_clean;}
+    if(reservation_batches_){for (const auto& entry:entries_) if(!entry.second.dirty&&!entry.second.reserved&&!entry.second.pins&&!std::binary_search(ids.begin(),ids.end(),entry.first))++evictable;}
+    else evictable=entries_.size()-dirty_-reserved_-protected_clean;
     if (missing > limit_-entries_.size()+evictable) return false;
+    std::vector<uint64_t> inserted;inserted.reserve(missing);
     auto cursor=lru_.end();
     while (missing > limit_-entries_.size()) {
       --cursor;auto it=entries_.find(*cursor);
-      if (it->second.dirty || it->second.reserved ||
+      if (it->second.dirty || it->second.reserved || it->second.pins ||
           std::binary_search(ids.begin(),ids.end(),it->first)) continue;
       entries_.erase(it);cursor=lru_.erase(cursor);charge_.release(entry_charge);++evictions_;
     }
@@ -141,24 +145,29 @@ class WatermarkCache {
         charge_.reserve_more(budget_,entry_charge);
         try {
           lru_.push_front(id);
-          try { entries_.emplace(id,Entry{0,0,false,true,lru_.begin()});++reserved_; }
+          try { entries_.emplace(id,Entry{0,0,false,true,lru_.begin()});++reserved_;inserted.push_back(id); }
           catch (...) { lru_.pop_front(); throw; }
         } catch (...) { charge_.release(entry_charge); throw; }
       }
-    } catch (...) { abort_reservations(ids); throw; }
+    } catch (...) { for(auto id:inserted){auto it=entries_.find(id);lru_.erase(it->second.position);entries_.erase(it);charge_.release(entry_charge);--reserved_;} throw; }
+    for(auto id:ids)++entries_.find(id)->second.pins;
+    ++reservation_batches_;
     return true;
   }
   void abort_reservations(const std::vector<uint64_t>& ids) noexcept {
+    if(reservation_batches_)--reservation_batches_;
     for (auto id:ids) {
       auto it=entries_.find(id);
-      if (it==entries_.end()||!it->second.reserved) continue;
+      if (it==entries_.end()||!it->second.pins) continue;
+      --it->second.pins;
+      if(it->second.pins||!it->second.reserved)continue;
       lru_.erase(it->second.position);entries_.erase(it);charge_.release(entry_charge);--reserved_;
     }
   }
   // Requires a successful reservation. No allocation is performed after WAL.
   void publish_reserved(uint64_t id,int64_t timestamp,Version version) {
     auto it=entries_.find(id);
-    if (it==entries_.end()) fail("watermark batch was not reserved");
+    if (it==entries_.end()||!it->second.pins) fail("watermark batch was not reserved");
     if (!it->second.dirty) {it->second.dirty=true;++dirty_;}
     if(it->second.reserved){it->second.reserved=false;--reserved_;}it->second.timestamp=timestamp;it->second.version=version;
     lru_.splice(lru_.begin(),lru_,it->second.position);

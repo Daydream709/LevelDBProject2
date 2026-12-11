@@ -3,7 +3,7 @@
 namespace tsdb {
 using namespace internal;
 DB::DB(std::shared_ptr<State> s):state_(std::move(s)){}
-DB::~DB(){if(worker_.joinable()||compaction_worker_.joinable()){{std::lock_guard<std::mutex> lock(state_->mu);state_->background_stop=true;}state_->background_cv.notify_one();state_->compaction_cv.notify_one();if(worker_.joinable())worker_.join();if(compaction_worker_.joinable())compaction_worker_.join();}}
+DB::~DB(){if(state_->single_sync_pipeline)state_->shutdown_writes();if(worker_.joinable()||compaction_worker_.joinable()){{std::lock_guard<std::mutex> lock(state_->mu);state_->background_stop=true;}state_->background_cv.notify_one();state_->compaction_cv.notify_one();if(worker_.joinable())worker_.join();if(compaction_worker_.joinable())compaction_worker_.join();}}
 Version DB::put(Point p) { return put(p,WriteOptions{}); }
 Version DB::put(Point p,WriteOptions options) { return state_->submit(1,&p,1,0,options.sync); }
 Version DB::write_batch(const std::vector<Point>& points) {return write_batch(points,WriteOptions{});}
@@ -12,6 +12,9 @@ Version DB::expire_before(int64_t cutoff) {return state_->submit(2,nullptr,0,cut
 
 #ifdef TSDB_FAULT_INJECTION
 void DB::test_notify_maintenance(){state_->maintenance_cv.notify_all();}
+void DB::test_shutdown_writes(){state_->shutdown_writes();}
+bool DB::test_write_admission_closed() const {std::lock_guard<std::mutex> lock(state_->queue_mu);return state_->write_admission_closed;}
+bool DB::test_write_shutdown_requested() const {std::lock_guard<std::mutex> lock(state_->mu);return state_->write_shutdown;}
 #endif
 size_t DB::pending_writes() const {std::lock_guard<std::mutex> lock(state_->queue_mu);return state_->queue.size();}
 RecoveryStats DB::recovery_stats() const {return state_->recovery;}

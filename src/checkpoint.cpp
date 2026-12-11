@@ -141,7 +141,7 @@ void rotate_wal(State& s,Version version,off_t wal_cut){
  fault("wal_rotate_before_create");auto tmp=s.directory+"/WAL.tmp",path=s.directory+"/WAL";int fd=::open(tmp.c_str(),O_CREAT|O_TRUNC|O_RDWR|O_APPEND|O_CLOEXEC,0644);if(fd<0)sysfail("create rotated WAL");
  try{std::vector<uint8_t> marker;u32(marker,magic);u32(marker,8);u64(marker,version);u32(marker,3);u32(marker,crc(marker.data(),marker.size()));u64(marker,version);u32(marker,crc(marker.data(),marker.size()));checkpoint_write(s,fd,marker.data(),marker.size(),RotatedWal);
   struct stat wal_stat;if(fstat(s.fd,&wal_stat)<0)sysfail("stat WAL for rotation");if(wal_stat.st_size<wal_cut)fail("WAL shrank during checkpoint");std::vector<uint8_t> chunk(65536);for(off_t pos=wal_cut;pos<wal_stat.st_size;){size_t n=size_t(std::min<off_t>(off_t(chunk.size()),wal_stat.st_size-pos));if(read_at(s.fd,chunk.data(),n,pos)!=n)fail("short WAL read during rotation");checkpoint_write(s,fd,chunk.data(),n,RotatedWal);pos+=off_t(n);}
-  fault("wal_rotate_after_copy");fault("wal_rotate_before_sync");if(fsync_once(fd)<0)sysfail("sync rotated WAL");fault("wal_rotate_after_sync");fault("wal_rotate_before_rename");if(::rename(tmp.c_str(),path.c_str())<0)sysfail("install rotated WAL");fault("wal_rotate_after_rename");sync_directory(s.directory);fault("wal_rotate_after_dirsync");int previous=s.fd;s.fd=fd;fd=-1;::close(previous);
+  fault("wal_rotate_after_copy");fault("wal_rotate_before_sync");if(fsync_once(fd)<0)sysfail("sync rotated WAL");fault("wal_rotate_after_sync");fault("wal_rotate_before_rename");if(::rename(tmp.c_str(),path.c_str())<0)sysfail("install rotated WAL");fault("wal_rotate_after_rename");sync_directory(s.directory);fault("wal_rotate_after_dirsync");int previous=s.fd;s.fd=fd;fd=-1;++s.wal_generation;::close(previous);
  }catch(...){if(fd>=0)::close(fd);throw;}
 }
 
@@ -149,6 +149,13 @@ struct Running {
  State& state;
  explicit Running(State& s):state(s){std::lock_guard<std::mutex> lock(state.mu);state.checkpoint_running=true;}
  ~Running(){std::lock_guard<std::mutex> lock(state.mu);state.checkpoint_running=false;state.maintenance_cv.notify_all();state.background_cv.notify_all();}
+};
+// Construct and destroy while holding State::mu. A checkpoint is serialized
+// by checkpoint_mu, so at most one such admission barrier can exist.
+struct PipelineCheckpointBarrier {
+ State& state;
+ explicit PipelineCheckpointBarrier(State& s):state(s){if(state.single_sync_pipeline)state.pipeline_checkpoint_barrier=true;}
+ ~PipelineCheckpointBarrier(){if(state.single_sync_pipeline){state.pipeline_checkpoint_barrier=false;state.commit_cv.notify_all();}}
 };
 struct CompactionRunning {
  State& state;CompactionEvent event;
@@ -253,7 +260,7 @@ void DB::checkpoint(){
  MemoryCharge workspace;Running running(s);auto operation_start=std::chrono::steady_clock::now();CheckpointCapture capture;CaptureScope capture_scope(s.write_profiling?&capture:nullptr);
  Version version=0,old_checkpoint_version=0;size_t old_high_count=0,new_high_count=0;bool has_cutoff=false;int64_t cutoff=0;off_t wal_cut=0;std::vector<std::shared_ptr<Series>> frozen;std::vector<SegmentRef> old_segments;WatermarkCache::Snapshot high_snapshot;
  {
-  MaintenanceSpan freeze(s,false,FreezePrepare);std::unique_lock<std::mutex> lock(s.mu);s.commit_cv.wait(lock,[&]{return !s.commit_pending||s.failed;});if(s.failed)fail("engine poisoned; reopen required");if(s.version==0||s.checkpoint_version==s.version)return;
+  MaintenanceSpan freeze(s,false,FreezePrepare);std::unique_lock<std::mutex> lock(s.mu);PipelineCheckpointBarrier barrier(s);s.commit_cv.wait(lock,[&]{return s.commits_pending==0||s.failed;});if(s.failed)fail("engine poisoned; reopen required");if(s.version==0||s.checkpoint_version==s.version)return;
   fault("checkpoint_before_freeze");high_snapshot=s.high->snapshot(s.version);
   auto new_active=std::make_shared<Series>(s.budget,s.memory);old_segments=s.segments;frozen=s.frozen;bool freeze_active=s.series->points.load(std::memory_order_relaxed)!=0;if(freeze_active)frozen.push_back(s.series);
   struct stat wal_stat;if(fstat(s.fd,&wal_stat)<0)sysfail("stat WAL at checkpoint");wal_cut=s.recovery_wal_cut>=0?s.recovery_wal_cut:wal_stat.st_size;if(wal_cut>wal_stat.st_size)fail("invalid WAL recovery checkpoint boundary");version=s.version;old_checkpoint_version=s.checkpoint_version;old_high_count=s.checkpoint_high_count;has_cutoff=s.has_cutoff;cutoff=s.cutoff;
@@ -293,7 +300,7 @@ void DB::checkpoint(){
   new_watermark_fd=::open(watermark_path.c_str(),O_RDONLY|O_CLOEXEC);if(new_watermark_fd<0)sysfail("open new watermark index");
   profile_call(s,false,ManifestPublish,[&]{publish_manifest(s,"checkpoint",version,has_cutoff,cutoff,next_id,replacement,new_high_count,manifest_attempted);});
   {
-   std::unique_lock<std::mutex> lock(s.mu);s.commit_cv.wait(lock,[&]{return !s.commit_pending||s.failed;});std::lock_guard<std::mutex> wal_lock(s.wal_mu);if(s.failed)fail("WAL failed during flush; reopen required");
+   std::unique_lock<std::mutex> lock(s.mu);PipelineCheckpointBarrier barrier(s);s.commit_cv.wait(lock,[&]{return s.commits_pending==0||s.failed;});std::lock_guard<std::mutex> wal_lock(s.wal_mu);if(s.failed)fail("WAL failed during flush; reopen required");
    if(s.frozen.size()<frozen.size()||!std::equal(frozen.begin(),frozen.end(),s.frozen.begin()))fail("checkpoint frozen generation prefix changed; reopen required");
    fault("checkpoint_before_frozen_remove");MaintenanceSpan install(s,false,MetadataInstall);s.segments=replacement;s.checkpoint_version=version;s.checkpoint_has_cutoff=has_cutoff;s.checkpoint_cutoff=cutoff;s.checkpoint_high_count=new_high_count;int old_watermark_fd=s.watermark_fd;s.watermark_fd=new_watermark_fd;new_watermark_fd=-1;if(old_watermark_fd>=0)::close(old_watermark_fd);s.high->mark_persisted(high_snapshot.entries);s.frozen.erase(s.frozen.begin(),s.frozen.begin()+frozen.size());fault("checkpoint_after_frozen_remove");
    profile_call(s,false,WalRotate,[&]{rotate_wal(s,version,wal_cut);});if(s.background_error.rfind("checkpoint failed:",0)==0)s.background_error.clear();durable_installed=true;++s.completed_checkpoints;++s.completed_flushes;saturating_add(s.flush_microseconds,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-operation_start).count()));saturating_add(s.flush_bytes_written,write_bytes);saturating_add(s.segment_bytes_written,write_bytes);saturating_add(s.expired_points_filtered,expired_points);s.maintenance_cv.notify_all();

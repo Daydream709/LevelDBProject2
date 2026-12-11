@@ -35,6 +35,8 @@ struct Options {
   bool group_commit = true;
   // Zero retains the existing adaptive grouping behavior.
   uint32_t group_commit_wait_us = 500;
+  // Experimental single-sync write pipeline. Disabled until explicitly enabled.
+  bool single_sync_pipeline = false;
   bool background_maintenance = true;
   bool write_profiling = false;
 };
@@ -178,6 +180,9 @@ class DB {
   std::unique_ptr<AggregateCursor> aggregate(const std::vector<uint64_t>& series, int64_t start, int64_t end, int64_t window, Operation op);
 #ifdef TSDB_FAULT_INJECTION
   void test_notify_maintenance();
+  void test_shutdown_writes();
+  bool test_write_admission_closed() const;
+  bool test_write_shutdown_requested() const;
 #endif
  private:
   explicit DB(std::shared_ptr<State> state);

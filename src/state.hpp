@@ -80,9 +80,9 @@ inline uint32_t generation_backpressure_mask(bool freeze,bool checkpoint,size_t 
  uint32_t mask=0;if(freeze){if(checkpoint)mask|=CheckpointRunning;if(frozen>=frozen_limit)mask|=FrozenLimit;}if(pending>pending_limit)mask|=PendingFlushLimit;if(files)mask|=SegmentLimit;return mask;
 }
 struct DB::State {
- std::mutex mu; std::mutex checkpoint_mu,compaction_mu,wal_mu; std::condition_variable background_cv,compaction_cv,commit_cv,maintenance_cv;
+ std::mutex mu; std::mutex checkpoint_mu,compaction_mu,wal_mu,wal_sync_mu; std::condition_variable background_cv,compaction_cv,commit_cv,maintenance_cv;
  std::mutex query_mu;size_t active_queries=0,active_query_series=0,active_query_heads=0,max_active_queries=0,max_query_series=0,max_active_query_series=0,max_active_query_heads=0;
- bool background_requested=false,compaction_requested=false,background_stop=false,checkpoint_running=false,compaction_running=false,commit_pending=false;uint64_t background_index_capacity_failures=0;
+ bool background_requested=false,compaction_requested=false,background_stop=false,checkpoint_running=false,compaction_running=false,pipeline_freeze_pending=false,pipeline_checkpoint_barrier=false,write_shutdown=false;size_t commits_pending=0;uint64_t background_index_capacity_failures=0;
  std::string background_error;size_t flush_points=0,max_frozen_generations=0,max_pending_flush_bytes=0;int64_t time_window_ticks=1000000;size_t segment_target_bytes=0,compaction_trigger_files=0,compaction_backpressure_files=0,compaction_max_input_bytes=0;bool group_commit=true,background_maintenance=true,checkpoint_has_cutoff=false;int64_t checkpoint_cutoff=0;uint64_t completed_checkpoints=0,completed_flushes=0,flush_microseconds=0,flush_bytes_written=0,completed_compactions=0,compaction_microseconds=0,compaction_bytes_read=0,compaction_bytes_written=0,segment_bytes_written=0,checkpoint_segment_read_requests=0,checkpoint_segment_read_bytes=0,expired_points_filtered=0,write_transactions_during_checkpoint=0,queries_started_during_checkpoint=0,write_transactions_during_compaction=0,queries_started_during_compaction=0,write_backpressure_events=0,wal_syncs=0,wal_synced_transactions=0,wal_max_group=0,wal_sync_microseconds=0,queue_requests=0,queue_wait_microseconds=0,max_queue_wait_microseconds=0;RecoveryStats recovery;
  bool write_profiling=false;std::mutex write_profile_mu;WriteProfileMetrics write_profile; BackpressureProfile backpressure_profile; MaintenanceProfile maintenance_profile;
  uint64_t next_profiling_generation_id=1;
@@ -110,15 +110,65 @@ struct DB::State {
   if(watermark_fd<0)fail("missing watermark index descriptor");
   return find_watermark(watermark_fd,watermark_header_bytes,checkpoint_high_count,id,value);
  }
+ // The ticket can outlive its group and request buffers during a queue
+ // handoff, so its fixed allocation has a separate budget charge.
+ struct CommitCompletion {size_t remaining=0;MemoryCharge charge;};
  struct Request {
+  struct ReleaseSignal {
+   State* owner;std::shared_ptr<CommitCompletion> completion;
+   explicit ReleaseSignal(State* s):owner(s){}
+   ~ReleaseSignal();
+  } release_signal;
   uint8_t type;const Point* points;size_t point_count;int64_t cutoff;bool sync;Version result=0;std::exception_ptr error;bool done=false,ready=false;
   std::chrono::steady_clock::time_point enqueued,ready_at;uint64_t wait_us=0,prepare_us=0,ready_wait_us=0;
   std::vector<uint8_t> payload;std::vector<BatchSeries> batch_series;MemoryCharge request_memory;
-  Request(uint8_t t,const Point* p,size_t n,int64_t c,bool s):type(t),points(p),point_count(n),cutoff(c),sync(s),enqueued(std::chrono::steady_clock::now()){}
+  Request(State* owner,uint8_t t,const Point* p,size_t n,int64_t c,bool s):release_signal(owner),type(t),points(p),point_count(n),cutoff(c),sync(s),enqueued(std::chrono::steady_clock::now()){}
  };
- std::mutex queue_mu;std::condition_variable queue_cv;std::deque<Request*> queue;size_t queued_points=0;uint32_t group_commit_wait_us=0;bool queue_active=false;bool test_group_pause_used=false;
+ // All resources that must survive while a WAL group is in flight belong to
+ // the group rather than to the admission queue or to an individual request.
+ struct CommitGroup {
+  struct Prepared {Request* request;uint8_t type;Version version;std::vector<uint8_t> payload;};
+  struct InstallItem {uint64_t id;Item item;};
+  std::vector<Prepared> prepared;
+  std::vector<uint8_t> wal;
+  std::vector<uint64_t> watermark_ids;
+  std::unordered_map<uint64_t,int64_t> pending_high;
+  std::array<std::vector<InstallItem>,series_shards> install_shards;
+  MemoryCharge wal_memory,install_memory;
+  std::array<MemoryCharge,series_shards> storage_memory;
+  std::array<std::array<uint8_t,24>,1> wal_headers;
+  std::array<std::array<uint8_t,4>,1> wal_footers;
+  std::array<struct iovec,3> wal_vectors;
+  size_t wal_vector_count=0,wal_bytes=0;
+  Version first_version=0,last_version=0;
+  size_t reserved_points=0,reserved_series=0;
+  off_t wal_end=0;uint64_t wal_generation=0;
+  std::shared_ptr<CommitCompletion> completion;
+ };
+ // Protected by mu. Group storage belongs to its submitter and stays alive
+ // until it has been removed from this bounded registry.
+ std::array<CommitGroup*,2> pending_groups{};
+ uint64_t wal_generation=0;
+ void register_pending_group(CommitGroup& group) {
+  if(commits_pending>=pending_groups.size())fail("too many in-flight commit groups");
+  pending_groups[commits_pending++]=&group;
+ }
+ void unregister_pending_group(CommitGroup& group) noexcept {
+  size_t i=0;while(i<commits_pending&&pending_groups[i]!=&group)++i;
+  if(i==commits_pending)std::terminate();
+  for(size_t j=i+1;j<commits_pending;++j)pending_groups[j-1]=pending_groups[j];
+  pending_groups[--commits_pending]=nullptr;
+ }
+ bool lookup_pending_high(uint64_t id,int64_t& value) const {
+  for(size_t i=commits_pending;i>0;--i){auto it=pending_groups[i-1]->pending_high.find(id);if(it!=pending_groups[i-1]->pending_high.end()){value=it->second;return true;}}
+  return false;
+ }
+ std::mutex queue_mu;std::condition_variable queue_cv;std::deque<Request*> queue;size_t queued_points=0;uint32_t group_commit_wait_us=0;size_t queue_active=0,active_submitters=0;bool single_sync_pipeline=false,pipeline_admission_ready=false,write_admission_closed=false,test_group_pause_used=false,test_submit_release_pause_used=false;std::shared_ptr<CommitCompletion> pipeline_followup_completion;
+ void shutdown_writes();
  Version submit(uint8_t type,const Point* points,size_t point_count,int64_t cutoff,bool sync);
- void process_group(Request** requests,size_t count) noexcept;
+ void process_group(Request** requests,size_t count,std::shared_ptr<CommitCompletion> predecessor) noexcept;
+ void append_wal_group(int wal_fd,CommitGroup& group,bool direct,bool& attempted,uint64_t& elapsed);
+ void sync_wal_group(int wal_fd,size_t group_size,bool& attempted,uint64_t& elapsed);
  void record_write_stage(TimingMetrics WriteProfileMetrics::*stage,uint64_t elapsed_us){
   if(!write_profiling)return;
   static constexpr uint64_t upper[11]={0,1,2,5,10,25,50,100,250,500,1000};
@@ -142,6 +192,7 @@ struct DB::State {
      if(ids.size()>high->capacity())fail("WAL batch exceeds watermark cache capacity");
      if(!high->reserve_batch(ids))throw ReplayCheckpointNeeded{};historical_series+=new_series;
      for(size_t i=0;i<len;i+=24) { auto id=get64(p+i); auto tb=get64(p+i+8), vb=get64(p+i+16); int64_t t;double v; std::memcpy(&t,&tb,8);std::memcpy(&v,&vb,8);series->append(id,{t,v,ver});high->publish_reserved(id,t,ver); }
+     high->abort_reservations(ids);
    } else if(type==2) { if(len!=8) fail("invalid WAL expiration"); auto bits=get64(p); int64_t c; std::memcpy(&c,&bits,8); if(has_cutoff&&c<=cutoff) fail("invalid WAL expiration order"); cutoff=c; has_cutoff=true; }
    else fail("unsupported WAL record type");
    version=ver;
