@@ -39,6 +39,7 @@ struct Options {
   bool single_sync_pipeline = false;
   bool background_maintenance = true;
   bool write_profiling = false;
+  bool reuse_install_workers = true;
 };
 // Histogram buckets are upper bounds in microseconds: 0, 1, 2, 5, 10, 25,
 // 50, 100, 250, 500, 1000, and +infinity.
@@ -79,6 +80,9 @@ struct WriteProfileMetrics {
   TimingMetrics shard_partition_copy;
   TimingMetrics watermark_publish_and_version;
   TimingMetrics generation_freeze;
+  TimingMetrics install_pool_start;
+  TimingMetrics install_pool_dispatch;
+  TimingMetrics install_pool_wait;
   TimingMetrics installer_thread_create;
   TimingMetrics installer_thread_join;
   TimingMetrics shard_insert;

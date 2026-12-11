@@ -153,17 +153,19 @@ def execute(args, output):
             wait_us = getattr(args, "group_commit_wait_us", 500)
             pipeline = getattr(args, "single_sync_pipeline", "false") == "true"
             profiling = getattr(args, "write_profiling", False)
+            reuse_workers = getattr(args, "reuse_install_workers", "true") == "true"
             runner.run_case(stage, {"points": count, "sync": sync, "target_rate": rate,
-                                    "group_commit_wait_us": wait_us, "single_sync_pipeline": pipeline, "write_profiling": profiling}, command,
+                                    "group_commit_wait_us": wait_us, "single_sync_pipeline": pipeline, "write_profiling": profiling, "reuse_install_workers": reuse_workers}, command,
                             env={"TSDB_GROUP_COMMIT_WAIT_US": wait_us,
                                  "TSDB_SINGLE_SYNC_PIPELINE": 1 if pipeline else 0,
-                                 "TSDB_WRITE_PROFILING": 1 if profiling else 0})
+                                 "TSDB_WRITE_PROFILING": 1 if profiling else 0,
+                                 "TSDB_REUSE_INSTALL_WORKERS": 1 if reuse_workers else 0})
             stats = summarize_latencies(latencies, rate)
             if stats["points"] != count:
                 raise RuntimeError(f"{stage} completed point count mismatch")
             log = (output / "cases" / (stage + "_rep1") / "stdout.log").read_text()
             metrics = json.loads(log.strip().splitlines()[-1])
-            if metrics.get("single_sync_pipeline") is not pipeline or metrics.get("group_commit_wait_us") != wait_us or metrics.get("write_profiling") is not profiling or metrics.get("sync") is not sync:
+            if metrics.get("single_sync_pipeline") is not pipeline or metrics.get("group_commit_wait_us") != wait_us or metrics.get("write_profiling") is not profiling or metrics.get("sync") is not sync or metrics.get("reuse_install_workers") is not reuse_workers:
                 raise RuntimeError("adapter group commit configuration mismatch")
             stats.update(metrics)
             stats["elapsed_seconds_including_final_checkpoint"] = (
@@ -213,6 +215,7 @@ def main():
     p.add_argument("--group-commit-wait-us", type=int, default=500,
                    help="maximum synchronous group collection time in microseconds (default: 500; 0: adaptive)")
     p.add_argument("--single-sync-pipeline", choices=("true", "false"), default="false")
+    p.add_argument("--reuse-install-workers", choices=("true", "false"), default="true")
     p.add_argument("--write-profiling", action="store_true", help="record write and maintenance stage timings")
     p.add_argument("--estimated-db-bytes", type=int, help="database space estimate for preflight")
     p.add_argument("--restricted-helper", action="store_true", help="use the locally configured fixed cgroup helper")

@@ -214,6 +214,7 @@ Options options_from_mib(uint64_t mib, bool longlong = false) {
     if (value != "0" && value != "1") throw std::runtime_error("invalid write profiling setting");
     options.write_profiling = value == "1";
   }
+  if (const char* pool=std::getenv("TSDB_REUSE_INSTALL_WORKERS")) {const std::string value(pool);if(value!="0"&&value!="1")throw std::runtime_error("invalid install worker setting");options.reuse_install_workers=value=="1";}
   // TSBS timestamps are nanoseconds. A one-hour window avoids creating a
   // separate window for each ten-second sample with the tick-based default.
   if (longlong) options.time_window_ticks = 3600000000000LL;
@@ -312,7 +313,7 @@ void emit_profile(const tsdb::Metrics& m) {
   EMIT_TIMING(request_initial_reserve); EMIT_TIMING(request_group_and_validate); EMIT_TIMING(request_payload_encode); EMIT_TIMING(request_fused_prepare);
   EMIT_TIMING(watermark_validate); EMIT_TIMING(shard_partition_copy); EMIT_TIMING(watermark_publish_and_version); EMIT_TIMING(generation_freeze);
   EMIT_TIMING(install_budget_reserve); EMIT_TIMING(storage_budget_reserve); EMIT_TIMING(wal_buffer_reserve);
-  EMIT_TIMING(installer_thread_create); EMIT_TIMING(installer_thread_join); EMIT_TIMING(shard_insert);
+  EMIT_TIMING(install_pool_start); EMIT_TIMING(install_pool_dispatch); EMIT_TIMING(install_pool_wait); EMIT_TIMING(installer_thread_create); EMIT_TIMING(installer_thread_join); EMIT_TIMING(shard_insert);
 #undef EMIT_TIMING
   std::cout << ",\"shard_insert_by_id\":[";
   for(size_t i=0;i<w.shard_insert_by_id.size();++i){const auto& x=w.shard_insert_by_id[i];if(i)std::cout << ",";std::cout << "{\"shard\":" << i << ",\"count\":" << x.count << ",\"total_us\":" << x.total_microseconds << ",\"max_us\":" << x.max_microseconds << "}";}
@@ -596,6 +597,7 @@ int load(const std::string& input_path, const std::string& directory,
             << ",\"batch_points\":" << batch_size
             << ",\"sync\":" << (sync ? "true" : "false")
             << ",\"write_profiling\":" << (options.write_profiling ? "true" : "false")
+            << ",\"reuse_install_workers\":" << (options.reuse_install_workers ? "true" : "false")
             << ",\"single_sync_pipeline\":" << (options.single_sync_pipeline ? "true" : "false")
             << ",\"group_commit_wait_us\":" << options.group_commit_wait_us
             << ",\"append\":" << (append ? "true" : "false")

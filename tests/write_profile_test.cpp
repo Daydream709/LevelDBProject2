@@ -111,6 +111,24 @@ int main() {
     assert(p.trace_groups_dropped==1&&p.trace_requests_dropped==1);
     assert(p.wal_sync.count==0);
   }
+  for(bool reuse:{false,true}) {
+    Options o=options;o.group_commit=false;o.reuse_install_workers=reuse;
+    auto dir=root/(reuse?"pool-enabled":"pool-disabled");auto db=DB::open(dir.string(),o);
+    for(int t=0;t<3;++t){std::vector<Point> points;for(uint64_t id=1;id<=64;++id)points.push_back({id,t,double(id+t)});assert(db->write_batch(points,WriteOptions{t%2==0})==uint64_t(t+1));}
+    auto p=db->metrics().write_profile;
+    if(reuse){assert(p.install_pool_start.count==1);assert(p.install_pool_dispatch.count==3);assert(p.install_pool_wait.count==3);assert(p.installer_thread_create.count==0);}
+    else {assert(p.install_pool_start.count==0);assert(p.install_pool_dispatch.count==0);assert(p.installer_thread_create.count==3);}
+    db.reset();db=DB::open(dir.string(),o);auto cursor=db->scan({1,2,3},0,3);Point point;int count=0;while(cursor->next(point))++count;assert(count==9);cursor->close();
+  }
+  {
+    auto task_count=[](){return std::distance(fs::directory_iterator("/proc/self/task"),fs::directory_iterator{});};
+    Options o=options;o.reuse_install_workers=true;o.group_commit=false;auto db=DB::open((root/"pool-lifetime").string(),o);auto before=task_count();
+    assert(db->write_batch({{1,1,1},{1,2,2}},WriteOptions{true})==1);
+    assert(db->metrics().write_profile.install_pool_start.count==0);
+    std::vector<Point> points;for(uint64_t id=2;id<=65;++id)points.push_back({id,1,double(id)});
+    assert(db->write_batch(points,WriteOptions{true})==2);assert(db->metrics().write_profile.install_pool_start.count==1);
+    assert(task_count()==before+3);auto cursor=db->scan({1},0,3);db.reset();assert(task_count()<=before);Point point;assert(cursor->next(point));cursor->close();
+  }
   Options disabled=options;disabled.write_profiling=false;
   {
     auto db=DB::open((root/"unprofiled").string(),disabled);

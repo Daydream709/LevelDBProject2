@@ -4,6 +4,7 @@
 #include "memory.hpp"
 #include "index_page_cache.hpp"
 #include "io.hpp"
+#include "install_worker_pool.hpp"
 #include "watermark.hpp"
 #include <algorithm>
 #include <atomic>
@@ -84,6 +85,7 @@ struct DB::State {
  std::mutex query_mu;size_t active_queries=0,active_query_series=0,active_query_heads=0,max_active_queries=0,max_query_series=0,max_active_query_series=0,max_active_query_heads=0;
  bool background_requested=false,compaction_requested=false,background_stop=false,checkpoint_running=false,compaction_running=false,pipeline_freeze_pending=false,pipeline_checkpoint_barrier=false,write_shutdown=false;size_t commits_pending=0;uint64_t background_index_capacity_failures=0;
  std::string background_error;size_t flush_points=0,max_frozen_generations=0,max_pending_flush_bytes=0;int64_t time_window_ticks=1000000;size_t segment_target_bytes=0,compaction_trigger_files=0,compaction_backpressure_files=0,compaction_max_input_bytes=0;bool group_commit=true,background_maintenance=true,checkpoint_has_cutoff=false;int64_t checkpoint_cutoff=0;uint64_t completed_checkpoints=0,completed_flushes=0,flush_microseconds=0,flush_bytes_written=0,completed_compactions=0,compaction_microseconds=0,compaction_bytes_read=0,compaction_bytes_written=0,segment_bytes_written=0,checkpoint_segment_read_requests=0,checkpoint_segment_read_bytes=0,expired_points_filtered=0,write_transactions_during_checkpoint=0,queries_started_during_checkpoint=0,write_transactions_during_compaction=0,queries_started_during_compaction=0,write_backpressure_events=0,wal_syncs=0,wal_synced_transactions=0,wal_max_group=0,wal_sync_microseconds=0,queue_requests=0,queue_wait_microseconds=0,max_queue_wait_microseconds=0;RecoveryStats recovery;
+ InstallWorkerPool install_pool; bool reuse_install_workers=true;
  bool write_profiling=false;std::mutex write_profile_mu;WriteProfileMetrics write_profile; BackpressureProfile backpressure_profile; MaintenanceProfile maintenance_profile;
  uint64_t next_profiling_generation_id=1;
  void profile_freeze(const std::shared_ptr<Series>& generation){if(!write_profiling||generation->profiling_generation_id)return;generation->profiling_generation_id=next_profiling_generation_id++;generation->profiling_frozen_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
@@ -178,7 +180,7 @@ struct DB::State {
   static constexpr uint64_t upper[11]={0,1,2,5,10,25,50,100,250,500,1000};
   std::lock_guard<std::mutex> lock(write_profile_mu);auto& m=write_profile.*stage;++m.count;m.total_microseconds+=elapsed_us;m.max_microseconds=std::max(m.max_microseconds,elapsed_us);size_t bucket=0;while(bucket<11&&elapsed_us>upper[bucket])++bucket;++m.histogram[bucket];
  }
- ~State(){ if(fd>=0) ::close(fd); if(watermark_fd>=0)::close(watermark_fd);if(lock_fd>=0) ::close(lock_fd); }
+ ~State(){ install_pool.shutdown(); if(fd>=0) ::close(fd); if(watermark_fd>=0)::close(watermark_fd);if(lock_fd>=0) ::close(lock_fd); }
  void apply(uint8_t type, Version ver, const uint8_t* p,size_t len,const std::vector<BatchSeries>* validated=nullptr) {
    if(ver!=version+1 || version==std::numeric_limits<Version>::max()) fail("WAL version discontinuity");
    if(type==1) { if(len%24 || !len || len/24>max_batch) fail("invalid WAL batch");

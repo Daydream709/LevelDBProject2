@@ -100,3 +100,4 @@ build/tsdb_watermark_scale_bench reopen /tmp/tsdb-watermark-example 100000 10485
 
 `long` 默认将数据库放在 `/mnt/nvme0n1p1/tyj/<运行编号>`，日志和样本仍保存在仓库的输出目录；可通过 `--db-root` 指定其他已存在的数据库父目录。数据库目录不能预先存在。预检默认为数据库预留 20 GiB，加上 12 GiB 停止阈值；可用 `--estimated-db-bytes` 调整预估。运行中同时监控日志与数据库所在文件系统，任一低于停止阈值即终止。`resources.csv` 的磁盘字段对应当时剩余空间较少的路径，路径记录在 `disk_path` 列。
 
+`--reuse-install-workers true|false` 控制安装线程复用（默认 true）。线程池 `install_pool_wait` 覆盖提交线程参与自身 shard 安装及等待其他工作线程完成的墙钟时间；它包含实际工作，不能与 shard 累计耗时相加。

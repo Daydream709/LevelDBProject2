@@ -349,6 +349,14 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
      if(write_profiling)shard_elapsed[shard]=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-shard_start).count());fault("install_after_shard");
     };
     if(active_shards<=1){for(size_t shard=0;shard<install_shards.size();++shard)if(!install_shards[shard].empty())install_shard(shard);}
+    else if(reuse_install_workers) {
+     if(!install_pool.started()) {auto start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};install_pool.start();if(write_profiling)record_write_stage(&WriteProfileMetrics::install_pool_start,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count()));}
+     // Empty shards are skipped exactly as in the old per-group worker path.
+     auto nonempty=[&](size_t shard){if(!install_shards[shard].empty())install_shard(shard);};
+     auto dispatch=[](void* ctx,size_t worker,size_t workers){auto& fn=*static_cast<decltype(nonempty)*>(ctx);for(size_t shard=worker;shard<series_shards;shard+=workers)fn(shard);};
+     uint64_t dispatch_us=0,wait_us=0;install_pool.run(&nonempty,dispatch,write_profiling?&dispatch_us:nullptr,write_profiling?&wait_us:nullptr);
+     if(write_profiling){record_write_stage(&WriteProfileMetrics::install_pool_dispatch,dispatch_us);record_write_stage(&WriteProfileMetrics::install_pool_wait,wait_us);}
+    }
     else {
      size_t worker_count=std::min<size_t>(4,active_shards);std::array<std::exception_ptr,4> install_errors{};std::array<std::thread,4> installers;
      auto create_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
