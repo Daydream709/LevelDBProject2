@@ -58,7 +58,7 @@ class LonglongTest(unittest.TestCase):
             db_root.mkdir()
             args = types.SimpleNamespace(config=str(ROOT / "benchmarks/native/config.json"), dataset=str(source),
                 query_set=1, until="import", estimated_db_bytes=0, seconds=.1, writers=4, batch=20,
-                adapter=str(adapter), import_points=40, profile="long", write_profiling=True, db_root=str(db_root), sync="false")
+                adapter=str(adapter), import_points=40, profile="long", write_profiling=True, db_root=str(db_root))
             with mock.patch.object(longlong.native, "Runner", LocalRunner):
                 longlong.execute(args, output)
             result = json.loads((output / "cases/import_rep1/stdout.log").read_text().strip().splitlines()[-1])

@@ -1528,7 +1528,7 @@ int main(int argc, char** argv) {
       const std::string append = argv[8];
       if (append != "0" && append != "1")
         throw std::runtime_error("APPEND must be 0 or 1");
-      const std::string sync = argc >= 11 ? argv[10] : "1";
+      const std::string sync = argc >= 11 ? argv[10] : "0";
       if (sync != "0" && sync != "1")
         throw std::runtime_error("SYNC must be 0 or 1");
       const bool binary = std::string(argv[1]) == "longlong-load-binary";

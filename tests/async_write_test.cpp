@@ -20,7 +20,7 @@ int main(){alarm(90);auto base=fs::temp_directory_path()/("tsdb-async-"+std::to_
   unsetenv("TSDB_TEST_FDATASYNC_ERROR");assert(db->put({1,3,4},WriteOptions{true})==3);m=db->metrics();assert(m.wal_syncs==1&&m.wal_synced_transactions==1&&m.write_profile.wal_sync.count==1);assert(db->expire_before(0)==4);assert(db->metrics().wal_syncs==2);db.reset();db=DB::open((base/"basic").string(),o);assert(count(*db)==4);db->checkpoint();db.reset();db=DB::open((base/"basic").string(),o);assert(count(*db)==4);
  }
  {
-  auto db=DB::open((base/"default-sync").string(),o);assert(WriteOptions{}.sync);assert(db->put({1,1,1})==1);assert(db->write_batch({{1,2,2},{2,1,3}})==2);auto m=db->metrics();assert(m.wal_syncs==2&&m.wal_synced_transactions==2);assert(count(*db)==3);
+  auto db=DB::open((base/"default-async").string(),o);assert(!WriteOptions{}.sync);assert(db->put({1,1,1})==1);assert(db->write_batch({{1,2,2},{2,1,3}})==2);auto m=db->metrics();assert(m.wal_syncs==0&&m.wal_synced_transactions==0);assert(count(*db)==3);assert(db->put({3,1,4},WriteOptions{true})==3);assert(db->metrics().wal_syncs==1);
  }
  {
   auto db=DB::open((base/"sync-pause").string(),o);int notify[2],resume[2];assert(pipe(notify)==0&&pipe(resume)==0);auto n=std::to_string(notify[1]),r=std::to_string(resume[0]);setenv("TSDB_TEST_WAL_SYNC_NOTIFY_FD",n.c_str(),1);setenv("TSDB_TEST_WAL_SYNC_RESUME_FD",r.c_str(),1);

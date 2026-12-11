@@ -144,7 +144,7 @@ def execute(args, output):
                 raise RuntimeError(f"requested {limit} points but initial dataset contains {available}")
             count = limit if limit is not None else available
             rate = 0 if stage == "import" else count / args.seconds
-            sync = getattr(args, "sync", "true") == "true"
+            sync = getattr(args, "sync", "false") == "true"
             command = [adapter, "longlong-load-binary", input_path, db, args.writers, args.batch,
                              config["resource_budget"]["engine_memory_mib"], latencies,
                              0 if stage == "import" else 1, rate, 1 if sync else 0]
@@ -209,7 +209,7 @@ def main():
     p.add_argument("--seconds", type=float, default=7200)
     p.add_argument("--writers", type=int, choices=(1, 4, 8), default=4)
     p.add_argument("--batch", type=int, default=4096)
-    p.add_argument("--sync", choices=("true", "false"), default="true")
+    p.add_argument("--sync", choices=("true", "false"), default="false")
     p.add_argument("--group-commit-wait-us", type=int, default=500,
                    help="maximum synchronous group collection time in microseconds (default: 500; 0: adaptive)")
     p.add_argument("--single-sync-pipeline", choices=("true", "false"), default="false")
