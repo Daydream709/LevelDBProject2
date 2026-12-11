@@ -51,6 +51,7 @@ struct TimingMetrics {
 struct WriteTraceGroup { uint64_t id=0, elapsed_us=0, requests=0, points=0, failures=0; uint64_t validation_us=0, memory_prepare_us=0, wal_encode_us=0, wal_write_us=0, wal_sync_us=0, install_us=0, publish_us=0, backpressure_us=0; bool sync_attempted=false; };
 struct WriteTraceRequest { uint64_t id=0, group_id=0, elapsed_us=0, prepare_us=0, ready_wait_us=0, points=0; bool failed=false; };
 struct WriteProfileMetrics {
+  uint64_t install_batch_calls=0, install_batch_points=0, install_single_calls=0;
   static constexpr size_t trace_capacity = 4096;
   uint64_t trace_groups_dropped=0, trace_requests_dropped=0;
   std::vector<WriteTraceGroup> trace_groups;

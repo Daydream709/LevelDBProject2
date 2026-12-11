@@ -36,5 +36,18 @@ int main(){alarm(90);auto base=fs::temp_directory_path()/("tsdb-group-"+std::to_
   for(size_t i=0;i<4;++i)assert(versions[i]==i+1);
   assert(count(*db)==4);db.reset();db=DB::open(dir.string(),options);assert(count(*db)==4);
  }
+ {
+  auto dir=base/"batched-multi-request";Options options;options.background_maintenance=false;options.group_commit_wait_us=200000;options.write_profiling=true;
+  auto db=DB::open(dir.string(),options);auto old=db->scan({1,2,3},0,10);
+  std::array<std::vector<Point>,4> batches{{{{1,1,11},{1,2,12},{2,1,21}},{{2,2,22},{1,3,13},{1,4,14}},{{3,1,31}},{{1,5,15}}}};
+  std::array<Version,4> versions{};std::vector<std::thread> writers;
+  for(size_t i=0;i<4;++i){writers.emplace_back([&,i]{versions[i]=db->write_batch(batches[i],WriteOptions{true});});if(i<3)wait_depth(*db,i+1);}
+  for(auto& writer:writers)writer.join();auto metrics=db->metrics();assert(metrics.wal_syncs==1&&metrics.wal_max_group==4);
+  for(size_t i=0;i<4;++i)assert(versions[i]==i+1);
+  auto p=metrics.write_profile;assert(p.install_batch_calls>0&&p.install_batch_points>0);assert(p.install_batch_points+p.install_single_calls==8);
+  Point point;assert(!old->next(point));auto scan=db->scan({1,2,3},0,10);int n=0;while(scan->next(point)){assert(point.value==point.series_id*10+point.timestamp);++n;}assert(n==8);scan->close();old->close();
+  bool rejected=false;try{db->put({1,5,0},WriteOptions{false});}catch(...){rejected=true;}assert(rejected);
+  db.reset();db=DB::open(dir.string(),options);auto recovered=db->scan({1,2,3},0,10);n=0;while(recovered->next(point)){assert(point.value==point.series_id*10+point.timestamp);++n;}assert(n==8);recovered->close();
+ }
  fs::remove_all(base);
 }

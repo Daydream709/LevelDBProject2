@@ -292,6 +292,7 @@ void write_latencies(const std::string& path,
 void emit_profile(const tsdb::Metrics& m) {
   const auto& w = m.write_profile;
   std::cout << "{\"flushes\":" << m.completed_flushes << ",\"flush_us\":" << m.flush_microseconds
+            << ",\"install_batch_calls\":" << w.install_batch_calls << ",\"install_batch_points\":" << w.install_batch_points << ",\"install_single_calls\":" << w.install_single_calls
             << ",\"compactions\":" << m.completed_compactions << ",\"compaction_us\":" << m.compaction_microseconds
             << ",\"checkpoints\":" << m.completed_checkpoints << ",\"backpressure_events\":" << m.write_backpressure_events
             << ",\"writes_during_checkpoint\":" << m.write_transactions_during_checkpoint
