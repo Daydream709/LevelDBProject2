@@ -97,3 +97,6 @@ build/tsdb_watermark_scale_bench reopen /tmp/tsdb-watermark-example 100000 10485
 原生 `tsdb_native_suite_bench load` 支持环境变量 `TSDB_BENCH_SYNC=1` 使用同步写入；缺省为异步。输出的 `sync` 字段记录写入模式，比较吞吐时须分别说明持久化语义。
 
 `tsdb_compression_shapes_bench` 以固定种子分别生成等间隔常数值和不规则间隔随机位模式两种数据，每种 32 条序列、每条 4096 点。它分别计时写入、四次 checkpoint、实际 compaction 和全量 scan，检查每个点，并输出 segment 大小和 compaction I/O。运行时指定不存在的数据库路径和 `regular` 或 `random`，在相同 cgroup 限制下对两版本重复运行；运行结束后数据库目录会保留，以便核对文件大小。
+
+`long` 默认将数据库放在 `/mnt/nvme0n1p1/tyj/<运行编号>`，日志和样本仍保存在仓库的输出目录；可通过 `--db-root` 指定其他已存在的数据库父目录。数据库目录不能预先存在。预检默认为数据库预留 20 GiB，加上 12 GiB 停止阈值；可用 `--estimated-db-bytes` 调整预估。运行中同时监控日志与数据库所在文件系统，任一低于停止阈值即终止。`resources.csv` 的磁盘字段对应当时剩余空间较少的路径，路径记录在 `disk_path` 列。
+

@@ -120,7 +120,7 @@ struct DB::State {
    ~ReleaseSignal();
   } release_signal;
   uint8_t type;const Point* points;size_t point_count;int64_t cutoff;bool sync;Version result=0;std::exception_ptr error;bool done=false,ready=false;
-  std::chrono::steady_clock::time_point enqueued,ready_at;uint64_t wait_us=0,prepare_us=0,ready_wait_us=0;
+  std::chrono::steady_clock::time_point enqueued,ready_at;uint64_t wait_us=0,prepare_us=0,ready_wait_us=0,profile_id=0,profile_group_id=0; bool profile_sampled=false;
   std::vector<uint8_t> payload;std::vector<BatchSeries> batch_series;MemoryCharge request_memory;
   Request(State* owner,uint8_t t,const Point* p,size_t n,int64_t c,bool s):release_signal(owner),type(t),points(p),point_count(n),cutoff(c),sync(s),enqueued(std::chrono::steady_clock::now()){}
  };
@@ -163,12 +163,16 @@ struct DB::State {
   for(size_t i=commits_pending;i>0;--i){auto it=pending_groups[i-1]->pending_high.find(id);if(it!=pending_groups[i-1]->pending_high.end()){value=it->second;return true;}}
   return false;
  }
+ uint64_t profile_next_request=0,profile_next_group=0;
  std::mutex queue_mu;std::condition_variable queue_cv;std::deque<Request*> queue;size_t queued_points=0;uint32_t group_commit_wait_us=0;size_t queue_active=0,active_submitters=0;bool single_sync_pipeline=false,pipeline_admission_ready=false,write_admission_closed=false,test_group_pause_used=false,test_submit_release_pause_used=false;std::shared_ptr<CommitCompletion> pipeline_followup_completion;
  void shutdown_writes();
  Version submit(uint8_t type,const Point* points,size_t point_count,int64_t cutoff,bool sync);
- void process_group(Request** requests,size_t count,std::shared_ptr<CommitCompletion> predecessor) noexcept;
+ void process_group(Request** requests,size_t count,std::shared_ptr<CommitCompletion> predecessor,WriteTraceGroup* trace) noexcept;
  void append_wal_group(int wal_fd,CommitGroup& group,bool direct,bool& attempted,uint64_t& elapsed);
  void sync_wal_group(int wal_fd,size_t group_size,bool& attempted,uint64_t& elapsed);
+ void record_shard_stage(size_t shard,uint64_t elapsed_us){
+  if(!write_profiling)return;static constexpr uint64_t upper[11]={0,1,2,5,10,25,50,100,250,500,1000};std::lock_guard<std::mutex> lock(write_profile_mu);auto& m=write_profile.shard_insert_by_id.at(shard);++m.count;m.total_microseconds+=elapsed_us;m.max_microseconds=std::max(m.max_microseconds,elapsed_us);size_t bucket=0;while(bucket<11&&elapsed_us>upper[bucket])++bucket;++m.histogram[bucket];
+ }
  void record_write_stage(TimingMetrics WriteProfileMetrics::*stage,uint64_t elapsed_us){
   if(!write_profiling)return;
   static constexpr uint64_t upper[11]={0,1,2,5,10,25,50,100,250,500,1000};

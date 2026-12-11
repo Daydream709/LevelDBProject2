@@ -105,7 +105,14 @@ def execute(args, output):
     config_path = pathlib.Path(args.config).resolve()
     config = native.read_json(config_path)
     install_v1_peak_accounting()
-    runner = native.Runner("long", config_path, output, config)
+    db_root_arg = getattr(args, "db_root", None)
+    db_root = pathlib.Path(db_root_arg).expanduser().resolve() if db_root_arg else output
+    if not db_root.is_dir():
+        raise RuntimeError(f"database parent directory does not exist: {db_root}")
+    db = db_root / output.name if db_root_arg else output / "db"
+    if db.exists():
+        raise RuntimeError(f"database path already exists; refusing to overwrite: {db}")
+    runner = native.Runner("long", config_path, output, config, disk_paths=[output, db_root])
     runner.summary.update(profile=getattr(args, "profile", "longlong"), until=args.until, status="running")
     try:
         prepared = pathlib.Path(args.dataset).resolve()
@@ -113,10 +120,10 @@ def execute(args, output):
         manifest = json.loads(manifest_path.read_text())
         if manifest.get("format") != "tsdb-longlong-le64-v1":
             raise RuntimeError("unsupported dataset format")
-        free = native.disk_free_bytes()
+        free = native.disk_free_bytes(db_root)
         estimate = args.estimated_db_bytes + int(config["resource_budget"]["stop_free_bytes"])
         runner.summary["space_preflight"] = {"free_bytes": free, "required_bytes": estimate,
-                                             "estimated_db_bytes": args.estimated_db_bytes}
+                                             "estimated_db_bytes": args.estimated_db_bytes, "database_parent": str(db_root)}
         runner.save_summary()
         if free < estimate:
             raise RuntimeError("insufficient free space for estimated database and reserve")
@@ -124,7 +131,7 @@ def execute(args, output):
         runner.summary["dataset"] = {"path": str(prepared), "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
                                      "query_set": args.query_set}
         runner.save_summary()
-        db = output / "db"
+        runner.summary["database_path"] = str(db)
         adapter = pathlib.Path(args.adapter).resolve()
         for stage in ("import", "running"):
             if stage == "running" and args.until == "import":
@@ -144,14 +151,20 @@ def execute(args, output):
             if limit is not None:
                 command.append(limit)
             wait_us = getattr(args, "group_commit_wait_us", 500)
+            pipeline = getattr(args, "single_sync_pipeline", "false") == "true"
+            profiling = getattr(args, "write_profiling", False)
             runner.run_case(stage, {"points": count, "sync": sync, "target_rate": rate,
-                                    "group_commit_wait_us": wait_us}, command,
-                            env={"TSDB_GROUP_COMMIT_WAIT_US": wait_us})
+                                    "group_commit_wait_us": wait_us, "single_sync_pipeline": pipeline, "write_profiling": profiling}, command,
+                            env={"TSDB_GROUP_COMMIT_WAIT_US": wait_us,
+                                 "TSDB_SINGLE_SYNC_PIPELINE": 1 if pipeline else 0,
+                                 "TSDB_WRITE_PROFILING": 1 if profiling else 0})
             stats = summarize_latencies(latencies, rate)
             if stats["points"] != count:
                 raise RuntimeError(f"{stage} completed point count mismatch")
             log = (output / "cases" / (stage + "_rep1") / "stdout.log").read_text()
             metrics = json.loads(log.strip().splitlines()[-1])
+            if metrics.get("single_sync_pipeline") is not pipeline or metrics.get("group_commit_wait_us") != wait_us or metrics.get("write_profiling") is not profiling or metrics.get("sync") is not sync:
+                raise RuntimeError("adapter group commit configuration mismatch")
             stats.update(metrics)
             stats["elapsed_seconds_including_final_checkpoint"] = (
                 metrics["elapsed_seconds_including_file_read_parse"] +
@@ -190,20 +203,27 @@ def main():
     p.add_argument("--query-set", type=int, choices=(1, 2, 3), default=1)
     p.add_argument("--until", choices=("import", "running", "query"), default="query")
     p.add_argument("--output")
+    p.add_argument("--db-root", help="existing parent directory for a uniquely named database")
     p.add_argument("--config", default=str(ROOT / "benchmarks/native/config.json"))
     p.add_argument("--adapter", default=str(ROOT / "build/tsdb_tsbs_adapter"))
     p.add_argument("--seconds", type=float, default=7200)
-    p.add_argument("--writers", type=int, choices=(1, 4), default=4)
+    p.add_argument("--writers", type=int, choices=(1, 4, 8), default=4)
     p.add_argument("--batch", type=int, default=4096)
     p.add_argument("--sync", choices=("true", "false"), default="true")
     p.add_argument("--group-commit-wait-us", type=int, default=500,
                    help="maximum synchronous group collection time in microseconds (default: 500; 0: adaptive)")
-    p.add_argument("--estimated-db-bytes", type=int, default=100 * 1024**3)
+    p.add_argument("--single-sync-pipeline", choices=("true", "false"), default="false")
+    p.add_argument("--write-profiling", action="store_true", help="record write and maintenance stage timings")
+    p.add_argument("--estimated-db-bytes", type=int, help="database space estimate for preflight")
     p.add_argument("--restricted-helper", action="store_true", help="use the locally configured fixed cgroup helper")
     p.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--profile", choices=("long", "longlong"), default="longlong", help=argparse.SUPPRESS)
     p.add_argument("--import-points", type=int, help=argparse.SUPPRESS)
     args = p.parse_args()
+    if args.db_root is None and args.profile == "long":
+        args.db_root = "/mnt/nvme0n1p1/tyj"
+    if args.estimated_db_bytes is None:
+        args.estimated_db_bytes = (20 if args.profile == "long" else 100) * 1024**3
     if args.import_points is not None and (args.import_points <= 0 or args.until != "import"):
         p.error("a point limit requires a positive count and --until import")
     if not (args.seconds > 0 and args.estimated_db_bytes >= 0 and 0 <= args.group_commit_wait_us <= 1000000):

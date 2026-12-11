@@ -41,8 +41,9 @@ int main(){
 
  // Make fdatasync itself report EIO after a complete WAL append. The caller
  // sees failure and must reopen; recovery decides the uncertain write outcome.
- auto sync_dir=base/"wal-sync-eio";db=DB::open(sync_dir.string(),options);
+ auto sync_dir=base/"wal-sync-eio";auto sync_options=options;sync_options.write_profiling=true;db=DB::open(sync_dir.string(),sync_options);
  setenv("TSDB_TEST_FDATASYNC_ERROR","1",1);must_fail([&]{db->put({1,1,1}, tsdb::WriteOptions{true});});unsetenv("TSDB_TEST_FDATASYNC_ERROR");
+ {auto profile=db->metrics().write_profile;assert(profile.trace_groups.size()==1&&profile.trace_groups[0].failures==1&&profile.trace_groups[0].sync_attempted);assert(profile.trace_requests.size()==1&&profile.trace_requests[0].failed);}
  must_fail([&]{db->put({2,1,2}, tsdb::WriteOptions{true});});db.reset();db=DB::open(sync_dir.string(),options);
  assert(count(*db)==1);assert(db->put({1,2,2}, tsdb::WriteOptions{true})==2);db.reset();db=DB::open(sync_dir.string(),options);assert(count(*db)==2);db.reset();
 

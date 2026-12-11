@@ -59,6 +59,13 @@ int main() {
     assert(metrics.maintenance_profile.flush_ns[WalRotate]>0);
     assert(metrics.backpressure_profile.events.empty());
     assert(p.enabled);
+    assert(!p.trace_groups.empty());
+    assert(!p.trace_requests.empty());
+    for(const auto& request:p.trace_requests){bool found=false;for(const auto& group:p.trace_groups)if(group.id==request.group_id){found=true;break;}assert(found);}
+    assert(p.collection_wait.count>0);
+    assert(p.shard_insert.count>0);
+    uint64_t shard_count=0,shard_us=0;for(const auto& shard:p.shard_insert_by_id){shard_count+=shard.count;shard_us+=shard.total_microseconds;}
+    assert(shard_count==p.shard_insert.count&&shard_us==p.shard_insert.total_microseconds);
     assert(p.request_prepare.count==33);
     assert(p.queue_lock_wait.count==66);
     assert(p.queue_wait_after_ready.count==33);
@@ -79,6 +86,31 @@ int main() {
       cursor->close();assert(expected==9);
     }
   }
+  {
+    Options mixed=options;mixed.group_commit=false;
+    auto db=DB::open((root/"mixed-errors").string(),mixed);
+    for(int64_t t=1;t<=16;++t)assert(db->put({8,t,double(t)},WriteOptions{bool(t%2)})==uint64_t(t));
+    bool failed=false;try{db->put({8,16,0},WriteOptions{false});}catch(...){failed=true;}assert(failed);
+    const auto p=db->metrics().write_profile;
+    assert(p.trace_groups.size()==2&&p.trace_requests.size()==2);
+    assert(p.trace_groups.back().id==17&&p.trace_groups.back().failures==1);
+    assert(p.trace_requests.back().group_id==17&&p.trace_requests.back().failed);
+    assert(p.trace_requests.front().group_id==1&&!p.trace_requests.front().failed);
+    assert(p.trace_groups.front().sync_attempted);
+    assert(!p.trace_groups.back().sync_attempted);
+    assert(p.trace_groups.front().wal_sync_us<=p.trace_groups.front().elapsed_us);
+    assert(p.wal_sync.count==8&&p.wal_write.count==16);
+  }
+  {
+    Options bounded=options;bounded.group_commit=false;
+    auto db=DB::open((root/"trace-capacity").string(),bounded);
+    for(int64_t t=0;t<65537;++t)db->put({9,t,double(t)},WriteOptions{false});
+    const auto p=db->metrics().write_profile;
+    assert(p.trace_groups.size()==WriteProfileMetrics::trace_capacity);
+    assert(p.trace_requests.size()==WriteProfileMetrics::trace_capacity);
+    assert(p.trace_groups_dropped==1&&p.trace_requests_dropped==1);
+    assert(p.wal_sync.count==0);
+  }
   Options disabled=options;disabled.write_profiling=false;
   {
     auto db=DB::open((root/"unprofiled").string(),disabled);
@@ -91,6 +123,7 @@ int main() {
     assert(metrics.maintenance_profile.flush_ns[GorillaEncode]==0);
     const auto p=metrics.write_profile;
     assert(!p.enabled);
+    assert(p.trace_groups.empty()&&p.trace_requests.empty());
     assert(p.request_prepare.count==0&&p.wal_sync.count==0);
   }
   fs::remove_all(root);

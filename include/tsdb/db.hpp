@@ -48,7 +48,13 @@ struct TimingMetrics {
   uint64_t max_microseconds = 0;
   std::array<uint64_t, 12> histogram{};
 };
+struct WriteTraceGroup { uint64_t id=0, elapsed_us=0, requests=0, points=0, failures=0; uint64_t validation_us=0, memory_prepare_us=0, wal_encode_us=0, wal_write_us=0, wal_sync_us=0, install_us=0, publish_us=0, backpressure_us=0; bool sync_attempted=false; };
+struct WriteTraceRequest { uint64_t id=0, group_id=0, elapsed_us=0, prepare_us=0, ready_wait_us=0, points=0; bool failed=false; };
 struct WriteProfileMetrics {
+  static constexpr size_t trace_capacity = 4096;
+  uint64_t trace_groups_dropped=0, trace_requests_dropped=0;
+  std::vector<WriteTraceGroup> trace_groups;
+  std::vector<WriteTraceRequest> trace_requests;
   bool enabled = false;
   TimingMetrics request_prepare;
   TimingMetrics queue_lock_wait;
@@ -63,6 +69,22 @@ struct WriteProfileMetrics {
   TimingMetrics wal_write;
   TimingMetrics wal_sync;
   TimingMetrics memory_install;
+  TimingMetrics collection_wait;
+  TimingMetrics request_initial_reserve;
+  TimingMetrics request_group_and_validate;
+  TimingMetrics request_payload_encode;
+  TimingMetrics request_fused_prepare;
+  TimingMetrics watermark_validate;
+  TimingMetrics shard_partition_copy;
+  TimingMetrics watermark_publish_and_version;
+  TimingMetrics generation_freeze;
+  TimingMetrics installer_thread_create;
+  TimingMetrics installer_thread_join;
+  TimingMetrics shard_insert;
+  std::array<TimingMetrics,64> shard_insert_by_id{};
+  TimingMetrics install_budget_reserve;
+  TimingMetrics storage_budget_reserve;
+  TimingMetrics wal_buffer_reserve;
   TimingMetrics publish;
   TimingMetrics backpressure_wait;
 };

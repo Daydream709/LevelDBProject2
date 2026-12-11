@@ -18,7 +18,7 @@ spec.loader.exec_module(longlong)
 
 class LocalRunner:
     """Exercise actual commands without pretending to test cgroup enforcement."""
-    def __init__(self, profile, config_path, output, config):
+    def __init__(self, profile, config_path, output, config, **kwargs):
         self.output = output
         self.summary = {}
 
@@ -54,19 +54,25 @@ class LonglongTest(unittest.TestCase):
             before = (source / "initial.bin").read_bytes()
             output = temp / "output"
             output.mkdir()
+            db_root = temp / "database-volume"
+            db_root.mkdir()
             args = types.SimpleNamespace(config=str(ROOT / "benchmarks/native/config.json"), dataset=str(source),
                 query_set=1, until="import", estimated_db_bytes=0, seconds=.1, writers=4, batch=20,
-                adapter=str(adapter), import_points=40, profile="long", sync="false")
+                adapter=str(adapter), import_points=40, profile="long", write_profiling=True, db_root=str(db_root), sync="false")
             with mock.patch.object(longlong.native, "Runner", LocalRunner):
                 longlong.execute(args, output)
             result = json.loads((output / "cases/import_rep1/stdout.log").read_text().strip().splitlines()[-1])
+            self.assertTrue((db_root / output.name).is_dir())
+            self.assertFalse((output / "db").exists())
             self.assertEqual(result["succeeded_points"], 40)
             self.assertFalse(result["sync"])
+            self.assertTrue(result["write_profiling"])
+            self.assertIn("wal_write", result["profile_at_load_end"])
             self.assertEqual((source / "initial.bin").read_bytes(), before)
             manifest = json.loads((source / "manifest.json").read_text())
             start = manifest["start_ns"]
             subprocess.run([str(adapter), "longlong-query-binary", str(source / "initial.bin"),
-                            str(source / "running.bin"), str(output / "db"), "10", str(start),
+                            str(source / "running.bin"), str(db_root / output.name), "10", str(start),
                             str(start + 2 * manifest["interval_ns"]), "2", "384", str(temp / "query.csv")],
                            check=True, capture_output=True)
             args.import_points = 61
@@ -75,7 +81,16 @@ class LonglongTest(unittest.TestCase):
             with mock.patch.object(longlong.native, "Runner", LocalRunner):
                 with self.assertRaisesRegex(RuntimeError, "dataset contains"):
                     longlong.execute(args, other)
-            self.assertFalse((other / "db").exists())
+            self.assertFalse((db_root / other.name).exists())
+            args.import_points = 40
+            low_space = temp / "low-space"
+            low_space.mkdir()
+            with mock.patch.object(longlong.native, "Runner", LocalRunner), \
+                 mock.patch.object(longlong.native, "disk_free_bytes", return_value=0) as space:
+                with self.assertRaisesRegex(RuntimeError, "insufficient free space"):
+                    longlong.execute(args, low_space)
+                space.assert_called_once_with(db_root.resolve())
+            self.assertFalse((db_root / low_space.name).exists())
             truncated = temp / "short.bin"
             truncated.write_bytes(before[:24])
             result = subprocess.run([str(adapter), "longlong-load-binary", str(truncated), str(temp / "short-db"),
@@ -100,6 +115,26 @@ class LonglongTest(unittest.TestCase):
             result = subprocess.run([*command, "--reserve-bytes", "0"], capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(marker.read_text(), "unchanged")
+
+    def test_monitor_selects_database_disk_when_it_has_less_space(self):
+        runner = longlong.native.Runner.__new__(longlong.native.Runner)
+        runner.disk_paths = [pathlib.Path("/logs"), pathlib.Path("/db")]
+        runner.cg = {}
+        runner.lowest_disk = 10000
+        runner.peak_disk_used = runner.peak_rss = runner.peak_memory = 0
+        runner.max_memory_failcnt = 0
+        runner.max_memory_events = {}
+        runner.started = 0
+        runner.sample_writer = mock.Mock()
+        runner.samples = mock.Mock()
+        usages = {pathlib.Path("/logs"): (100, 500, 600), pathlib.Path("/db"): (700, 20, 720)}
+        with mock.patch.object(longlong.native, "cgroup_sample", return_value={}), \
+             mock.patch.object(longlong.native, "process_rss_kib", return_value=0), \
+             mock.patch.object(longlong.native, "disk_usage", side_effect=lambda path: usages[path]):
+            _, free = runner.sample_resources()
+        self.assertEqual(free, 20)
+        self.assertEqual(runner.lowest_disk, 20)
+        self.assertEqual(runner.sample_writer.writerow.call_args.args[0][-1], "/db")
 
     def test_resource_limit_validation(self):
         budget = {"memory_max_bytes": 512 * 1024 * 1024, "cpu_quota_percent": 400}

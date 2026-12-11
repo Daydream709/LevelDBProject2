@@ -52,10 +52,13 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
  Request request(this,type,points,point_count,cutoff,sync);const size_t weight=point_count;
  if(weight>max_batch)fail("batch exceeds 65536 points");
  if(weight>(std::numeric_limits<size_t>::max()-256)/128)fail("request memory estimate overflow");
+ auto request_reserve_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
  request.request_memory.acquire(memory,256+weight*128);
+ if(write_profiling)record_write_stage(&WriteProfileMetrics::request_initial_reserve,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-request_reserve_start).count()));
  {
   auto queue_lock_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};std::unique_lock<std::mutex> lock(queue_mu);if(write_profiling)record_write_stage(&WriteProfileMetrics::queue_lock_wait,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-queue_lock_start).count()));
   if(queue.size()>=64||weight>262144-queued_points)fail("commit queue capacity exceeded; retry");
+  if(write_profiling)request.profile_id=++profile_next_request;
   queue.push_back(&request);queued_points+=weight;
  }
  // Prepare caller-owned input concurrently with other writers. The request
@@ -68,14 +71,20 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
    bool group_payload=false;if(weight>=1024&&weight>1)for(size_t i=1;i<weight;++i)if(points[i].series_id!=points[0].series_id){group_payload=true;break;}
    if(group_payload){
     std::vector<uint32_t> point_series;point_series.reserve(weight);
+    auto group_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     for(size_t point_index=0;point_index<weight;++point_index){const auto& p=points[point_index];auto inserted=positions.emplace(p.series_id,request.batch_series.size());if(inserted.second)request.batch_series.push_back({p.series_id,p.timestamp,p.timestamp});else{auto& series=request.batch_series[inserted.first->second];if(p.timestamp<=series.last)fail("timestamp order or expiration violation");series.last=p.timestamp;}auto& series=request.batch_series[inserted.first->second];++series.payload_count;point_series.push_back(uint32_t(inserted.first->second));}
+    if(write_profiling)record_write_stage(&WriteProfileMetrics::request_group_and_validate,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-group_start).count()));
     size_t payload_offset=0;for(auto& series:request.batch_series){series.payload_cursor=payload_offset;payload_offset+=series.payload_count*24;}
     request.payload.resize(weight*24);
+    auto encode_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     for(size_t point_index=0;point_index<weight;++point_index){const auto& p=points[point_index];auto& series=request.batch_series[point_series[point_index]];size_t offset=series.payload_cursor;uint64_t t,v;std::memcpy(&t,&p.timestamp,8);std::memcpy(&v,&p.value,8);put64(request.payload.data()+offset,p.series_id);put64(request.payload.data()+offset+8,t);put64(request.payload.data()+offset+16,v);series.payload_cursor+=24;}
+    if(write_profiling)record_write_stage(&WriteProfileMetrics::request_payload_encode,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-encode_start).count()));
    }else{
+    auto fused_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     request.payload.reserve(weight*24);
     std::array<uint8_t,24> encoded;
     for(size_t point_index=0;point_index<weight;++point_index){const auto& p=points[point_index];auto inserted=positions.emplace(p.series_id,request.batch_series.size());if(inserted.second)request.batch_series.push_back({p.series_id,p.timestamp,p.timestamp});else{auto& series=request.batch_series[inserted.first->second];if(p.timestamp<=series.last)fail("timestamp order or expiration violation");series.last=p.timestamp;}uint64_t t,v;std::memcpy(&t,&p.timestamp,8);std::memcpy(&v,&p.value,8);put64(encoded.data(),p.series_id);put64(encoded.data()+8,t);put64(encoded.data()+16,v);request.payload.insert(request.payload.end(),encoded.data(),encoded.data()+encoded.size());}
+    if(write_profiling)record_write_stage(&WriteProfileMetrics::request_fused_prepare,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-fused_start).count()));
    }
   }
  }catch(...){request.error=std::current_exception();}
@@ -87,6 +96,7 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
   if((queue_active==0||pipeline_follower)&&!queue.empty()&&queue.front()==&request&&request.ready){
    auto predecessor=single_sync_pipeline?std::move(pipeline_followup_completion):std::shared_ptr<CommitCompletion>{};
    ++queue_active;pipeline_admission_ready=false;std::array<Request*,64> selected{};size_t count=0,points_in_group=0,group_charge=0,group_series_upper=0;
+   auto collect_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
    if(group_commit && group_commit_wait_us && request.sync && request.type==1 && request.point_count && !request.error){
     // Wait only for a bounded FIFO prefix; incompatible requests and the
     // existing group point limit must not be held behind an unfillable group.
@@ -118,6 +128,7 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
     if(weight==1&&queue.size()>1&&!group_ready())
      queue_cv.wait_for(lock,std::chrono::microseconds(queue.size()>=7?800:(queue.size()>=4?300:75)),group_ready);
    }
+   if(write_profiling)record_write_stage(&WriteProfileMetrics::collection_wait,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-collect_start).count()));
    while(!queue.empty()&&count<selected.size()&&queue.front()->ready){
     auto* next=queue.front();size_t n=next->point_count;
     size_t next_charge=n*memory_point_charge+next->batch_series.size()*memory_series_charge;
@@ -125,11 +136,16 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
     if(count&&(next->sync!=selected[0]->sync||!group_commit||(single_sync_pipeline&&(next->type!=selected[0]->type||!n||!selected[0]->point_count))||n>max_batch-points_in_group||points_in_group>budget->maximum||n>budget->maximum-points_in_group||base_charge>max_pending_flush_bytes||group_charge>max_pending_flush_bytes-base_charge||next_charge>max_pending_flush_bytes-base_charge-group_charge||group_series_upper>high->capacity()||next->batch_series.size()>high->capacity()-group_series_upper))break;
     queue.pop_front();queued_points-=n;points_in_group+=n;group_charge+=next_charge;group_series_upper+=next->batch_series.size();auto dequeued=std::chrono::steady_clock::now();next->wait_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dequeued-next->enqueued).count());if(write_profiling){next->ready_wait_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dequeued-next->ready_at).count());record_write_stage(&WriteProfileMetrics::request_prepare,next->prepare_us);record_write_stage(&WriteProfileMetrics::queue_wait_after_ready,next->ready_wait_us);}selected[count++]=next;
    }
-   lock.unlock();process_group(selected.data(),count,std::move(predecessor));lock.lock();
+   uint64_t trace_id=0; bool trace_sampled=false; auto trace_start=std::chrono::steady_clock::time_point{};
+   if(write_profiling){trace_id=++profile_next_group;trace_sampled=(trace_id%16)==1;for(size_t i=0;i<count;++i){selected[i]->profile_group_id=trace_id;selected[i]->profile_sampled=trace_sampled;}if(trace_sampled)trace_start=std::chrono::steady_clock::now();}
+   WriteTraceGroup event;
+   lock.unlock();process_group(selected.data(),count,std::move(predecessor),trace_sampled?&event:nullptr);lock.lock();
+   if(trace_sampled){event.id=trace_id;event.requests=count;event.points=points_in_group;event.elapsed_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-trace_start).count());for(size_t i=0;i<count;++i)event.failures+=bool(selected[i]->error);std::lock_guard<std::mutex> profile_lock(write_profile_mu);try{if(write_profile.trace_groups.size()<WriteProfileMetrics::trace_capacity)write_profile.trace_groups.push_back(event);else ++write_profile.trace_groups_dropped;}catch(const std::bad_alloc&){++write_profile.trace_groups_dropped;}}
    for(size_t i=0;i<count;++i)selected[i]->done=true;
    --queue_active;if(!queue_active){pipeline_admission_ready=false;if(single_sync_pipeline)pipeline_followup_completion=selected[0]->release_signal.completion;}queue_cv.notify_all();
   }else queue_cv.wait(lock);
  }
+ if(write_profiling&&request.profile_sampled){WriteTraceRequest event;event.id=request.profile_id;event.group_id=request.profile_group_id;event.elapsed_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-prepare_start).count());event.prepare_us=request.prepare_us;event.ready_wait_us=request.ready_wait_us;event.points=point_count;event.failed=bool(request.error);std::lock_guard<std::mutex> profile_lock(write_profile_mu);try{if(write_profile.trace_requests.size()<WriteProfileMetrics::trace_capacity)write_profile.trace_requests.push_back(event);else ++write_profile.trace_requests_dropped;}catch(const std::bad_alloc&){++write_profile.trace_requests_dropped;}}
  if(request.error)std::rethrow_exception(request.error);
 #ifdef TSDB_FAULT_INJECTION
  if(single_sync_pipeline&&!test_submit_release_pause_used&&std::getenv("TSDB_TEST_SUBMIT_RELEASE_NOTIFY_FD")){
@@ -138,7 +154,7 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
 #endif
  return request.result;
 }
-void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<CommitCompletion> predecessor) noexcept {
+void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<CommitCompletion> predecessor,WriteTraceGroup* trace) noexcept {
  CommitGroup group;
  using InstallItem=CommitGroup::InstallItem;
  auto& prepared=group.prepared;auto& wal=group.wal;auto& watermark_ids=group.watermark_ids;auto& pending_high=group.pending_high;
@@ -168,15 +184,18 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
      if(!background_error.empty())fail("maintenance backpressure: "+background_error);
      ++write_backpressure_events;background_requested=true;background_cv.notify_one();auto pressure_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
      size_t pressure_points=write_profiling?budget->points.load(std::memory_order_relaxed):0; size_t pressure_frozen=write_profiling?frozen.size():0;
+     maintenance_cv.wait(lock,[&]{return failed||write_shutdown||!background_error.empty()||budget->points.load(std::memory_order_relaxed)<=budget->maximum-needed;});if(write_profiling){auto end=std::chrono::steady_clock::now(); BackpressureEvent e;e.start_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(pressure_start.time_since_epoch()).count());e.duration_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(end-pressure_start).count());e.reasons=BufferFull;e.wake_failed=failed;e.wake_background_error=!background_error.empty();e.wake_reasons=budget->points.load(std::memory_order_relaxed)>budget->maximum-needed?BufferFull:0;e.buffered_points=pressure_points;e.frozen_generations=pressure_frozen;record_backpressure(e);if(trace)trace->backpressure_us+=e.duration_us;}if(write_profiling)record_write_stage(&WriteProfileMetrics::backpressure_wait,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-pressure_start).count()));
     }
     wait_checkpoint_barrier();
     if(req->error)continue;
     if(pending_version==std::numeric_limits<Version>::max()){reject(req,"commit version exhausted");continue;}
     bool valid=true;size_t new_series=0;
+    auto watermark_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     for(const auto& entry:req->batch_series){auto pending_it=pending_high.find(entry.id);int64_t old=0;bool exists=pending_it==pending_high.end()&&(lookup_pending_high(entry.id,old)||lookup_high(entry.id,old));
      if((pending_has_cutoff&&entry.first<pending_cutoff)||(pending_it!=pending_high.end()&&entry.first<=pending_it->second)||(exists&&entry.first<=old)){valid=false;break;}
      if(!exists&&pending_it==pending_high.end())++new_series;
     }
+    if(write_profiling)record_write_stage(&WriteProfileMetrics::watermark_validate,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-watermark_start).count()));
     if(!valid){reject(req,"timestamp order or expiration violation");continue;}
     size_t earlier_series=0;for(size_t i=0;i<commits_pending;++i)earlier_series+=pending_groups[i]->reserved_series;
     if(historical_series>max_series||earlier_series>max_series-historical_series||reserved_series>max_series-historical_series-earlier_series||new_series>max_series-historical_series-earlier_series-reserved_series){reject(req,"series limit exceeded");continue;}
@@ -193,6 +212,7 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
   }
   if(write_profiling)record_write_stage(&WriteProfileMetrics::validation_and_grouping,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-validation_start).count()));
   const bool direct_wal=prepared.size()==1&&prepared.front().type==1&&prepared.front().request->point_count>=1024&&prepared.front().request->batch_series.size()==1;
+  if(trace)trace->validation_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-validation_start).count());
   // Account all active and pending generations by the same resident charges
   // used by MemoryBudget, plus this group's points, newly created series,
   // and the empty active generation that a checkpoint may need to create.
@@ -245,7 +265,7 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
    if(reserved_points&&frozen.empty()&&series->points.load(std::memory_order_relaxed)==0&&pending_bytes()>max_pending_flush_bytes)fail("batch exceeds pending flush byte limit");
    if(failed)fail("engine poisoned; reopen required");
    if(!background_error.empty())fail("maintenance backpressure: "+background_error);
-   ++write_backpressure_events;if(background_maintenance){if(generation_pressure()){background_requested=true;background_cv.notify_one();}if(file_pressure()){compaction_requested=true;compaction_cv.notify_one();}}auto pressure_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};BackpressureEvent event;if(write_profiling){event.start_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(pressure_start.time_since_epoch()).count());event.reasons=pressure_mask();event.buffered_points=budget->points.load(std::memory_order_relaxed);event.frozen_generations=frozen.size();event.pending_bytes=pending_bytes(true);event.affected_window_files=max_window_files();}maintenance_cv.wait(lock);if(write_profiling){event.duration_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-pressure_start).count());freeze_after_commit=background_maintenance&&series->points.load(std::memory_order_relaxed)+reserved_points>=flush_points;event.wake_reasons=pressure_mask();event.wake_failed=failed;event.wake_background_error=!background_error.empty();record_backpressure(event);}if(write_profiling)record_write_stage(&WriteProfileMetrics::backpressure_wait,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-pressure_start).count()));freeze_after_commit=background_maintenance&&series->points.load(std::memory_order_relaxed)+reserved_points>=flush_points;
+   ++write_backpressure_events;if(background_maintenance){if(generation_pressure()){background_requested=true;background_cv.notify_one();}if(file_pressure()){compaction_requested=true;compaction_cv.notify_one();}}auto pressure_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};BackpressureEvent event;if(write_profiling){event.start_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(pressure_start.time_since_epoch()).count());event.reasons=pressure_mask();event.buffered_points=budget->points.load(std::memory_order_relaxed);event.frozen_generations=frozen.size();event.pending_bytes=pending_bytes(true);event.affected_window_files=max_window_files();}maintenance_cv.wait(lock);if(write_profiling){event.duration_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-pressure_start).count());freeze_after_commit=background_maintenance&&series->points.load(std::memory_order_relaxed)+reserved_points>=flush_points;event.wake_reasons=pressure_mask();event.wake_failed=failed;event.wake_background_error=!background_error.empty();record_backpressure(event);if(trace)trace->backpressure_us+=event.duration_us;}if(write_profiling)record_write_stage(&WriteProfileMetrics::backpressure_wait,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-pressure_start).count()));freeze_after_commit=background_maintenance&&series->points.load(std::memory_order_relaxed)+reserved_points>=flush_points;
   }
   wait_checkpoint_barrier();
   if(single_sync_pipeline&&(generation_pressure()||file_pressure()))goto retry_pipeline_pressure;
@@ -264,20 +284,30 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
   auto memory_prepare_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
   if(!prepared.empty()){
    if(reserved_points>(std::numeric_limits<size_t>::max()-4096)/(sizeof(InstallItem)+48))fail("install memory estimate overflow");
+   auto reserve_install_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
    install_memory.acquire(memory,reserved_points*(sizeof(InstallItem)+48)+(reserved_points?4096:0));
+   if(write_profiling)record_write_stage(&WriteProfileMetrics::install_budget_reserve,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-reserve_install_start).count()));
    std::array<size_t,series_shards> shard_points{},shard_series{};std::unordered_set<uint64_t> new_active_ids;if(count>1)new_active_ids.reserve(reserved_points);
    for(const auto& item:prepared)if(item.type==1){const bool grouped_payload=item.request->point_count>=1024&&item.request->batch_series.size()>1;if(grouped_payload){for(const auto& entry:item.request->batch_series){size_t shard=Series::shard_for(entry.id);if(!series->contains(entry.id)&&(count==1||new_active_ids.insert(entry.id).second))++shard_series[shard];shard_points[shard]+=entry.payload_count;}}else{for(const auto& entry:item.request->batch_series){size_t shard=Series::shard_for(entry.id);if(!series->contains(entry.id)&&(count==1||new_active_ids.insert(entry.id).second))++shard_series[shard];}for(size_t offset=0;offset<item.payload.size();offset+=24)++shard_points[Series::shard_for(get64(item.payload.data()+offset))];}}
+   auto reserve_storage_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
    for(size_t shard=0;shard<series_shards;++shard){if(shard_points[shard]>(std::numeric_limits<size_t>::max()-shard_series[shard]*memory_series_charge)/memory_point_charge)fail("buffer memory estimate overflow");storage_memory[shard].acquire(memory,shard_points[shard]*memory_point_charge+shard_series[shard]*memory_series_charge);}
+   if(write_profiling)record_write_stage(&WriteProfileMetrics::storage_budget_reserve,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-reserve_storage_start).count()));
    wal_bytes=0;for(const auto& item:prepared){if(item.payload.size()>std::numeric_limits<size_t>::max()-28-wal_bytes)fail("WAL memory estimate overflow");wal_bytes+=28+item.payload.size();}
+   auto reserve_wal_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
    if(!direct_wal){if(wal_bytes>std::numeric_limits<size_t>::max()/2)fail("WAL memory estimate overflow");wal_memory.acquire(memory,wal_bytes*2);wal.reserve(wal_bytes);}
+   if(write_profiling)record_write_stage(&WriteProfileMetrics::wal_buffer_reserve,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-reserve_wal_start).count()));
+   auto shard_copy_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
    for(const auto& item:prepared)if(item.type==1)for(size_t offset=0;offset<item.payload.size();offset+=24){uint64_t id=get64(item.payload.data()+offset),tb=get64(item.payload.data()+offset+8),vb=get64(item.payload.data()+offset+16);int64_t t;double v;std::memcpy(&t,&tb,8);std::memcpy(&v,&vb,8);install_shards[Series::shard_for(id)].push_back({id,{t,v,item.version}});}
+   if(write_profiling)record_write_stage(&WriteProfileMetrics::shard_partition_copy,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-shard_copy_start).count()));
   }
   if(write_profiling)
    record_write_stage(&WriteProfileMetrics::memory_prepare,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-memory_prepare_start).count()));
+  if(trace)trace->memory_prepare_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-memory_prepare_start).count());
   auto wal_encode_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
   if(direct_wal){const auto& item=prepared.front();auto& header=wal_headers[0];put32(header.data(),magic);put32(header.data()+4,uint32_t(item.payload.size()));put64(header.data()+8,item.version);put32(header.data()+16,item.type);put32(header.data()+20,crc(header.data(),20));auto& footer=wal_footers[0];uint32_t checksum=crc_update_state(~0u,header.data(),header.size());checksum=crc_update_state(checksum,item.payload.data(),item.payload.size());put32(footer.data(),~checksum);wal_vectors[wal_vector_count++]={header.data(),header.size()};wal_vectors[wal_vector_count++]={const_cast<uint8_t*>(item.payload.data()),item.payload.size()};wal_vectors[wal_vector_count++]={footer.data(),footer.size()};}
   else for(const auto& item:prepared){size_t begin=wal.size();u32(wal,magic);u32(wal,uint32_t(item.payload.size()));u64(wal,item.version);u32(wal,item.type);u32(wal,crc(wal.data()+begin,20));wal.insert(wal.end(),item.payload.begin(),item.payload.end());u32(wal,crc(wal.data()+begin,wal.size()-begin));}
   if(write_profiling)record_write_stage(&WriteProfileMetrics::wal_encode,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-wal_encode_start).count()));
+  if(trace)trace->wal_encode_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-wal_encode_start).count());
   if(!prepared.empty()){
    uint64_t wal_write_elapsed=0,sync_elapsed=0;bool wal_write_attempted=false,sync_attempted=false;
    group.first_version=prepared.front().version;group.last_version=pending_version;group.reserved_points=reserved_points;group.reserved_series=reserved_series;group.wal_generation=wal_generation;
@@ -293,7 +323,8 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
      {std::lock_guard<std::mutex> qlock(queue_mu);if(queue_active==1){pipeline_followup_completion=group.completion;pipeline_admission_ready=true;queue_cv.notify_all();}}
     }
     if(requests[0]->sync)sync_wal_group(fd,prepared.size(),sync_attempted,sync_elapsed);
-   }catch(...){lock.lock();if(write_profiling){record_write_stage(&WriteProfileMetrics::wal_write,wal_write_elapsed);if(sync_attempted)record_write_stage(&WriteProfileMetrics::wal_sync,sync_elapsed);}failed=true;unregister_pending_group(group);pending=false;commit_cv.notify_all();throw;}
+   }catch(...){if(trace){trace->wal_write_us=wal_write_elapsed;trace->wal_sync_us=sync_elapsed;trace->sync_attempted=sync_attempted;}lock.lock();if(write_profiling){record_write_stage(&WriteProfileMetrics::wal_write,wal_write_elapsed);if(sync_attempted)record_write_stage(&WriteProfileMetrics::wal_sync,sync_elapsed);}failed=true;unregister_pending_group(group);pending=false;commit_cv.notify_all();throw;}
+   if(trace){trace->wal_write_us=wal_write_elapsed;trace->wal_sync_us=sync_elapsed;trace->sync_attempted=sync_attempted;}
    if(write_profiling){record_write_stage(&WriteProfileMetrics::wal_write,wal_write_elapsed);if(sync_attempted)record_write_stage(&WriteProfileMetrics::wal_sync,sync_elapsed);}auto post_wal_lock_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};lock.lock();if(write_profiling)record_write_stage(&WriteProfileMetrics::post_wal_lock_wait,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-post_wal_lock_start).count()));
    try{
     if(single_sync_pipeline)commit_cv.wait(lock,[&]{return failed||pending_groups[0]==&group;});
@@ -304,32 +335,44 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
     size_t active_shards=0;for(const auto& shard:install_shards)if(!shard.empty())++active_shards;
     fault("install_before_shards");
     const bool bulk_install=prepared.size()==1&&prepared.front().type==1&&prepared.front().request->point_count>=1024&&prepared.front().request->batch_series.size()>1;
-    auto install_shard=[&](size_t shard){auto& entries=install_shards[shard];if(bulk_install){size_t begin=0;while(begin<entries.size()){size_t end=begin+1;while(end<entries.size()&&entries[end].id==entries[begin].id)++end;series->append_batch(entries[begin].id,entries,begin,end,&storage_memory[shard]);begin=end;}}else{for(const auto& entry:entries)series->append(entry.id,entry.item,&storage_memory[shard]);}fault("install_after_shard");};
+    std::array<uint64_t,series_shards> shard_elapsed{};
+    auto install_shard=[&](size_t shard){auto shard_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};auto& entries=install_shards[shard];if(bulk_install){size_t begin=0;while(begin<entries.size()){size_t end=begin+1;while(end<entries.size()&&entries[end].id==entries[begin].id)++end;series->append_batch(entries[begin].id,entries,begin,end,&storage_memory[shard]);begin=end;}}else{for(const auto& entry:entries)series->append(entry.id,entry.item,&storage_memory[shard]);}if(write_profiling)shard_elapsed[shard]=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-shard_start).count());fault("install_after_shard");};
     if(active_shards<=1){for(size_t shard=0;shard<install_shards.size();++shard)if(!install_shards[shard].empty())install_shard(shard);}
     else {
      size_t worker_count=std::min<size_t>(4,active_shards);std::array<std::exception_ptr,4> install_errors{};std::array<std::thread,4> installers;
+     auto create_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
      try {for(size_t worker=0;worker<worker_count;++worker)installers[worker]=std::thread([&,worker,worker_count]{try{for(size_t shard=worker;shard<series_shards;shard+=worker_count)if(!install_shards[shard].empty())install_shard(shard);}catch(...){install_errors[worker]=std::current_exception();}});}
      catch(...){for(auto& installer:installers)if(installer.joinable())installer.join();throw;}
+     if(write_profiling)record_write_stage(&WriteProfileMetrics::installer_thread_create,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-create_start).count()));
+     auto join_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
      for(size_t worker=0;worker<worker_count;++worker)installers[worker].join();
+     if(write_profiling)record_write_stage(&WriteProfileMetrics::installer_thread_join,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-join_start).count()));
      for(size_t worker=0;worker<worker_count;++worker)if(install_errors[worker])std::rethrow_exception(install_errors[worker]);
     }
+    if(write_profiling)for(size_t shard=0;shard<install_shards.size();++shard)if(!install_shards[shard].empty()){record_write_stage(&WriteProfileMetrics::shard_insert,shard_elapsed[shard]);record_shard_stage(shard,shard_elapsed[shard]);}
     if(write_profiling)
      record_write_stage(&WriteProfileMetrics::memory_install,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-install_start).count()));
+  if(trace)trace->install_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-install_start).count());
     pause_shard_publish_for_test();
     auto publish_lock_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     lock.lock();if(write_profiling)record_write_stage(&WriteProfileMetrics::publish_lock_wait,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-publish_lock_start).count()));auto publish_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+    auto publish_high_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     historical_series+=reserved_series;
     for(auto& item:prepared){
      if(item.type==1){for(const auto& entry:item.request->batch_series)high->publish_reserved(entry.id,entry.last,item.version);if(checkpoint_running)++write_transactions_during_checkpoint;if(compaction_running)++write_transactions_during_compaction;}
      else {int64_t next_cutoff;uint64_t bits=get64(item.payload.data());std::memcpy(&next_cutoff,&bits,8);cutoff=next_cutoff;has_cutoff=true;}
      version=item.version;fault("after_install");multi_group_fault("after_install",prepared.size());
     }
+    if(write_profiling)record_write_stage(&WriteProfileMetrics::watermark_publish_and_version,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-publish_high_start).count()));
     high->abort_reservations(watermark_ids);watermark_reserved=false;
+    auto freeze_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     if(single_sync_pipeline&&background_maintenance&&reserved_points)freeze_after_commit=pipeline_freeze_pending||series->points.load(std::memory_order_relaxed)>=flush_points;
     if(freeze_after_commit&&single_sync_pipeline&&commits_pending>1)pipeline_freeze_pending=true;
     else if(freeze_after_commit){if(series->points.load(std::memory_order_relaxed)){profile_freeze(series);frozen.push_back(series);series=std::move(next_active);background_requested=true;background_cv.notify_one();}pipeline_freeze_pending=false;}
+    if(write_profiling)record_write_stage(&WriteProfileMetrics::generation_freeze,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-freeze_start).count()));
     unregister_pending_group(group);pending=false;commit_cv.notify_all();
     if(write_profiling)record_write_stage(&WriteProfileMetrics::publish,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-publish_start).count()));
+  if(trace)trace->publish_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-publish_start).count());
    }catch(...){if(!lock.owns_lock())lock.lock();failed=true;if(pending){unregister_pending_group(group);pending=false;}commit_cv.notify_all();throw;}
   }
   if(watermark_reserved){high->abort_reservations(watermark_ids);watermark_reserved=false;}

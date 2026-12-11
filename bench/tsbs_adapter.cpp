@@ -203,6 +203,17 @@ Options options_from_mib(uint64_t mib, bool longlong = false) {
       throw std::runtime_error("invalid group commit wait in microseconds");
     options.group_commit_wait_us = static_cast<uint32_t>(parsed);
   }
+  if (const char* pipeline = std::getenv("TSDB_SINGLE_SYNC_PIPELINE")) {
+    const std::string value(pipeline);
+    if (value != "0" && value != "1")
+      throw std::runtime_error("invalid single-sync pipeline setting");
+    options.single_sync_pipeline = value == "1";
+  }
+  if (const char* profile = std::getenv("TSDB_WRITE_PROFILING")) {
+    const std::string value(profile);
+    if (value != "0" && value != "1") throw std::runtime_error("invalid write profiling setting");
+    options.write_profiling = value == "1";
+  }
   // TSBS timestamps are nanoseconds. A one-hour window avoids creating a
   // separate window for each ten-second sample with the tick-based default.
   if (longlong) options.time_window_ticks = 3600000000000LL;
@@ -278,13 +289,83 @@ void write_latencies(const std::string& path,
   if (!output) throw std::runtime_error("failed writing latency samples");
 }
 
+void emit_profile(const tsdb::Metrics& m) {
+  const auto& w = m.write_profile;
+  std::cout << "{\"flushes\":" << m.completed_flushes << ",\"flush_us\":" << m.flush_microseconds
+            << ",\"compactions\":" << m.completed_compactions << ",\"compaction_us\":" << m.compaction_microseconds
+            << ",\"checkpoints\":" << m.completed_checkpoints << ",\"backpressure_events\":" << m.write_backpressure_events
+            << ",\"writes_during_checkpoint\":" << m.write_transactions_during_checkpoint
+            << ",\"writes_during_compaction\":" << m.write_transactions_during_compaction;
+  auto timing = [](const char* name, const tsdb::TimingMetrics& t) {
+    std::cout << ",\"" << name << "\":{\"count\":" << t.count << ",\"total_us\":" << t.total_microseconds << ",\"max_us\":" << t.max_microseconds << ",\"histogram\":[";
+    for(size_t i=0;i<t.histogram.size();++i){if(i)std::cout << ',';std::cout << t.histogram[i];}
+    std::cout << "]}";
+  };
+  std::cout << ",\"histogram_upper_bounds_us\":[0,1,2,5,10,25,50,100,250,500,1000,null]";
+#define EMIT_TIMING(x) timing(#x, w.x)
+  EMIT_TIMING(request_prepare); EMIT_TIMING(queue_lock_wait); EMIT_TIMING(queue_wait_after_ready);
+  EMIT_TIMING(state_lock_wait); EMIT_TIMING(post_wal_lock_wait); EMIT_TIMING(publish_lock_wait);
+  EMIT_TIMING(wal_lock_wait); EMIT_TIMING(validation_and_grouping); EMIT_TIMING(memory_prepare);
+  EMIT_TIMING(wal_encode); EMIT_TIMING(wal_write); EMIT_TIMING(wal_sync); EMIT_TIMING(memory_install);
+  EMIT_TIMING(publish); EMIT_TIMING(backpressure_wait); EMIT_TIMING(collection_wait);
+  EMIT_TIMING(request_initial_reserve); EMIT_TIMING(request_group_and_validate); EMIT_TIMING(request_payload_encode); EMIT_TIMING(request_fused_prepare);
+  EMIT_TIMING(watermark_validate); EMIT_TIMING(shard_partition_copy); EMIT_TIMING(watermark_publish_and_version); EMIT_TIMING(generation_freeze);
+  EMIT_TIMING(install_budget_reserve); EMIT_TIMING(storage_budget_reserve); EMIT_TIMING(wal_buffer_reserve);
+  EMIT_TIMING(installer_thread_create); EMIT_TIMING(installer_thread_join); EMIT_TIMING(shard_insert);
+#undef EMIT_TIMING
+  std::cout << ",\"shard_insert_by_id\":[";
+  for(size_t i=0;i<w.shard_insert_by_id.size();++i){const auto& x=w.shard_insert_by_id[i];if(i)std::cout << ",";std::cout << "{\"shard\":" << i << ",\"count\":" << x.count << ",\"total_us\":" << x.total_microseconds << ",\"max_us\":" << x.max_microseconds << "}";}
+  std::cout << "]";
+  std::cout << ",\"flush_bytes_written\":" << m.flush_bytes_written << ",\"compaction_bytes_read\":" << m.compaction_bytes_read << ",\"compaction_bytes_written\":" << m.compaction_bytes_written;
+  const auto& mp=m.maintenance_profile;
+  std::cout << ",\"generation_events_dropped\":" << mp.generation_dropped << ",\"generation_events\":[";
+  for(size_t i=0;i<mp.generations.size();++i){const auto& e=mp.generations[i];if(i)std::cout << ',';std::cout << "{\"id\":" << e.id << ",\"frozen_us\":" << e.frozen_us << ",\"flush_start_us\":" << e.flush_start_us << ",\"flush_end_us\":" << e.flush_end_us << ",\"points\":" << e.points << ",\"charged_bytes\":" << e.charged_bytes << '}';}
+  std::cout << "],\"compaction_events_dropped\":" << mp.compaction_dropped << ",\"compaction_events\":[";
+  for(size_t i=0;i<mp.compactions.size();++i){const auto& e=mp.compactions[i];if(i)std::cout << ',';std::cout << "{\"start_us\":" << e.start_us << ",\"end_us\":" << e.end_us << ",\"publication_wait_us\":" << e.publication_wait_us << '}';}
+  std::cout << "],\"checkpoint_events_dropped\":" << mp.checkpoint_dropped << ",\"checkpoint_events\":[";
+  for(size_t i=0;i<mp.checkpoints.size();++i){const auto& e=mp.checkpoints[i];if(i)std::cout << ',';std::cout << "{\"start_us\":" << e.start_us << ",\"lock_wait_us\":" << e.lock_wait_us << ",\"elapsed_us\":" << e.elapsed_us << ",\"exclusive_ns\":[";for(size_t j=0;j<e.exclusive_ns.size();++j){if(j)std::cout << ',';std::cout << e.exclusive_ns[j];}std::cout << "]}";}
+  std::cout << "],\"backpressure_events\":[";
+  for(size_t i=0;i<m.backpressure_profile.events.size();++i){const auto& e=m.backpressure_profile.events[i];if(i)std::cout << ',';std::cout << "{\"start_us\":" << e.start_us << ",\"duration_us\":" << e.duration_us << ",\"reasons\":" << e.reasons << ",\"frozen_generations\":" << e.frozen_generations << ",\"pending_bytes\":" << e.pending_bytes << ",\"affected_window_files\":" << e.affected_window_files << '}';}
+  std::cout << "]";
+  timing("checkpoint_lock_wait", m.maintenance_profile.checkpoint_lock_wait);
+  timing("checkpoint_completed", m.maintenance_profile.checkpoint_completed);
+  const char* pressure_names[] = {"buffer_full", "checkpoint_running", "frozen_limit", "pending_flush_limit", "segment_limit"};
+  std::cout << ",\"backpressure_reasons\":{";
+  for (size_t i = 0; i < m.backpressure_profile.reasons.size(); ++i) {
+    const auto& reason = m.backpressure_profile.reasons[i];
+    if (i) std::cout << ',';
+    std::cout << '\"' << pressure_names[i] << "\":{\"count\":" << reason.count
+              << ",\"total_us\":" << reason.total_microseconds
+              << ",\"max_us\":" << reason.max_microseconds << '}';
+  }
+  std::cout << "},\"backpressure_events_recorded\":" << m.backpressure_profile.events.size()
+            << ",\"backpressure_events_dropped\":" << m.backpressure_profile.dropped;
+  std::cout << ",\"trace_group_interval\":16,\"trace_groups_dropped\":" << w.trace_groups_dropped
+            << ",\"trace_requests_dropped\":" << w.trace_requests_dropped << ",\"trace_groups\":[";
+  for (size_t i=0;i<w.trace_groups.size();++i) {
+    const auto& e=w.trace_groups[i]; if(i) std::cout << ',';
+    std::cout << "{\"id\":" << e.id << ",\"elapsed_us\":" << e.elapsed_us << ",\"requests\":" << e.requests << ",\"points\":" << e.points << ",\"failures\":" << e.failures << ",\"validation_us\":" << e.validation_us << ",\"memory_prepare_us\":" << e.memory_prepare_us << ",\"wal_encode_us\":" << e.wal_encode_us << ",\"wal_write_us\":" << e.wal_write_us << ",\"wal_sync_us\":" << e.wal_sync_us << ",\"sync_attempted\":" << (e.sync_attempted?"true":"false") << ",\"install_us\":" << e.install_us << ",\"publish_us\":" << e.publish_us << ",\"backpressure_us\":" << e.backpressure_us << '}';
+  }
+  std::cout << "],\"trace_requests\":[";
+  for (size_t i=0;i<w.trace_requests.size();++i) {
+    const auto& e=w.trace_requests[i]; if(i) std::cout << ',';
+    std::cout << "{\"id\":" << e.id << ",\"group_id\":" << e.group_id << ",\"elapsed_us\":" << e.elapsed_us << ",\"prepare_us\":" << e.prepare_us << ",\"ready_wait_us\":" << e.ready_wait_us << ",\"points\":" << e.points << ",\"failed\":" << (e.failed?"true":"false") << '}';
+  }
+  std::cout << ']';
+  const char* names[] = {"prepare_merge", "read_decode", "gorilla_encode", "file_write", "file_sync", "manifest_publish", "metadata_install", "wal_rotate", "freeze_prepare"};
+  for (size_t i = 0; i < tsdb::StageCount; ++i)
+    std::cout << ",\"flush_" << names[i] << "_ns\":" << m.maintenance_profile.flush_ns[i]
+              << ",\"compaction_" << names[i] << "_ns\":" << m.maintenance_profile.compaction_ns[i];
+  std::cout << "}";
+}
+
 int load(const std::string& input_path, const std::string& directory,
          size_t writer_count, size_t batch_size, uint64_t memory_mib,
          const std::string& latency_path, bool append = false,
          bool sync = false, double target_rate = 0, bool binary = false,
          uint64_t point_limit = 0) {
-  if (writer_count != 1 && writer_count != 4)
-    throw std::runtime_error("TSBS load supports 1 or 4 writers");
+  if (writer_count != 1 && writer_count != 4 && writer_count != 8)
+    throw std::runtime_error("TSBS load supports 1, 4, or 8 writers");
   if (!batch_size || batch_size > 1000000)
     throw std::runtime_error("batch size must be 1..1000000 points");
   if (!binary && !sync && batch_size % kPointsPerHost != 0)
@@ -298,7 +379,8 @@ int load(const std::string& input_path, const std::string& directory,
   std::ifstream input(input_path, std::ios::binary);
   if (!input) throw std::runtime_error("cannot open input: " + input_path);
 
-  auto db = DB::open(directory, options_from_mib(memory_mib, sync || binary));
+  const auto options = options_from_mib(memory_mib, sync || binary);
+  auto db = DB::open(directory, options);
   std::vector<Worker> workers(writer_count);
   std::vector<std::thread> threads;
   std::atomic<bool> aborted{false};
@@ -479,6 +561,7 @@ int load(const std::string& input_path, const std::string& directory,
     throw std::runtime_error("write failure; see latency samples");
   }
   const auto finish = Clock::now();
+  const auto load_metrics = db->metrics();
   // Finish the full observation interval even if the last batch was admitted
   // just before its deadline; the throughput timer ends at write completion.
   if (target_rate > 0) {
@@ -511,6 +594,9 @@ int load(const std::string& input_path, const std::string& directory,
             << "\",\"writers\":" << writer_count
             << ",\"batch_points\":" << batch_size
             << ",\"sync\":" << (sync ? "true" : "false")
+            << ",\"write_profiling\":" << (options.write_profiling ? "true" : "false")
+            << ",\"single_sync_pipeline\":" << (options.single_sync_pipeline ? "true" : "false")
+            << ",\"group_commit_wait_us\":" << options.group_commit_wait_us
             << ",\"append\":" << (append ? "true" : "false")
             << ",\"target_points_per_second\":" << target_rate
             << ",\"open_file_soft_limit\":" << []{ rlimit r{}; return getrlimit(RLIMIT_NOFILE, &r) ? 0ULL : static_cast<unsigned long long>(r.rlim_cur); }()
@@ -534,7 +620,11 @@ int load(const std::string& input_path, const std::string& directory,
             << ",\"wal_synced_transactions\":" << metrics.wal_synced_transactions
             << ",\"wal_max_group\":" << metrics.wal_max_group
             << ",\"wal_sync_microseconds\":" << metrics.wal_sync_microseconds
-            << ",\"disk_bytes_after_checkpoint\":";
+            << ",\"profile_at_load_end\":";
+  emit_profile(load_metrics);
+  std::cout << ",\"profile_after_final_checkpoint\":";
+  emit_profile(metrics);
+  std::cout << ",\"disk_bytes_after_checkpoint\":";
   uint64_t disk_bytes = 0;
   for (const auto& entry : fs::recursive_directory_iterator(directory))
     if (entry.is_regular_file()) disk_bytes += entry.file_size();

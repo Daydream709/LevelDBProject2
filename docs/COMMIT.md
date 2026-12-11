@@ -11,6 +11,23 @@ request reserves estimated bytes for its input, encoded payload, per-series
 summary and preparation map. The selected group's WAL frame buffer and
 per-shard install vectors reserve additional bytes before WAL append.
 
+`Options::group_commit_wait_us` defaults to 500 microseconds; setting it to 0
+selects the adaptive arrival-window policy. `Options::single_sync_pipeline`
+is experimental and defaults to false. When explicitly enabled, at most two
+synchronous nonempty write groups can be in flight: the second can validate
+against the first group's reserved versions and watermarks and append to WAL
+while the first is syncing. WAL appends and syncs each remain serialized; each
+sync confirms its own already-appended prefix. A group installs and publishes
+only after its sync and all earlier groups have published. Async writes, empty
+batches, and expiration are FIFO barriers. Checkpoint freeze and WAL rotation
+block admission and wait for in-flight groups; resource pressure can also force
+the second group to wait for the first and for checkpoint progress.
+When closing an explicitly pipelined database, write admission closes, writers
+waiting for pre-WAL resources are woken and rejected, and already appended
+groups finish or report their errors before background workers stop. The caller
+must still synchronize the DB object's lifetime: no thread may start or invoke
+a DB method after destruction begins.
+
 `Options::max_series` (default 1,000,000) separately limits the number of
 distinct series ever committed in the database. This includes series whose
 points have all expired, since their ordering watermarks remain necessary.

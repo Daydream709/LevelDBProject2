@@ -29,8 +29,8 @@ int main(){alarm(90);auto base=fs::temp_directory_path()/("tsdb-group-"+std::to_
  {
   auto dir=base/"bounded-wait";Options options;options.background_maintenance=false;options.group_commit_wait_us=200000;
   auto db=DB::open(dir.string(),options);std::array<Version,4> versions{};std::vector<std::thread> writers;
-  writers.emplace_back([&]{versions[0]=db->put({1,1,1});});wait_depth(*db,1);
-  for(size_t i=1;i<4;++i){writers.emplace_back([&,i]{versions[i]=db->put({i+1,1,double(i+1)});});if(i<3)wait_depth(*db,i+1);}
+  writers.emplace_back([&]{versions[0]=db->put({1,1,1}, tsdb::WriteOptions{true});});wait_depth(*db,1);
+  for(size_t i=1;i<4;++i){writers.emplace_back([&,i]{versions[i]=db->put({i+1,1,double(i+1)}, tsdb::WriteOptions{true});});if(i<3)wait_depth(*db,i+1);}
   for(auto& writer:writers)writer.join();auto metrics=db->metrics();
   assert(metrics.wal_syncs==1&&metrics.wal_synced_transactions==4&&metrics.wal_max_group==4);
   for(size_t i=0;i<4;++i)assert(versions[i]==i+1);

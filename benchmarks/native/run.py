@@ -314,12 +314,12 @@ def process_rss_kib(cg):
     return total
 
 
-def disk_free_bytes():
-    return shutil.disk_usage(ROOT).free
+def disk_free_bytes(path=ROOT):
+    return shutil.disk_usage(path).free
 
 
-def disk_usage():
-    usage = shutil.disk_usage(ROOT)
+def disk_usage(path=ROOT):
+    usage = shutil.disk_usage(path)
     return usage.used, usage.free, usage.total
 
 
@@ -677,7 +677,8 @@ def refresh_saved_run(output):
 
 class Runner:
     def __init__(self, profile, config_path, output, config, comparison_only=False, paired_round=None,
-                 write_only=False):
+                 write_only=False, disk_paths=None):
+        self.disk_paths = [pathlib.Path(p).resolve() for p in (disk_paths or [ROOT])]
         self.profile = profile
         self.config_path = config_path
         self.output = output
@@ -692,7 +693,7 @@ class Runner:
         self.samples_path = output / "resources.csv"
         self.samples = self.samples_path.open("w", newline="")
         self.sample_writer = csv.writer(self.samples)
-        self.sample_writer.writerow(["elapsed_s", "utc", "memory_current_bytes", "memory_peak_bytes", "process_rss_kib", "disk_used_bytes", "disk_free_bytes", "disk_total_bytes", "cpu_stat_json", "memory_events_json", "memory_failcnt", "io_stat"])
+        self.sample_writer.writerow(["elapsed_s", "utc", "memory_current_bytes", "memory_peak_bytes", "process_rss_kib", "disk_used_bytes", "disk_free_bytes", "disk_total_bytes", "cpu_stat_json", "memory_events_json", "memory_failcnt", "io_stat", "disk_path"])
         self.started = time.monotonic()
         self.cases = []
         self.peak_rss = 0
@@ -706,10 +707,11 @@ class Runner:
         self.output_cache_advice_calls = 0
         self._output_cache_advised_sizes = {}
         self._last_output_cache_advice = 0.0
-        self.lowest_disk = disk_free_bytes()
+        self.lowest_disk = min(disk_free_bytes(p) for p in self.disk_paths)
         self.failure = None
         self.summary = {"schema_version": 1, "run_id": output.name, "profile": profile,
-                        "status": "running", "config_sha256": hashlib.sha256(config_path.read_bytes()).hexdigest(),
+                        "status": "running", "monitored_disk_paths": [str(p) for p in self.disk_paths],
+                        "config_sha256": hashlib.sha256(config_path.read_bytes()).hexdigest(),
                         "cgroup_limits": self.limits, "cases": self.cases}
         self.save_summary()
         initial_resource, _ = self.sample_resources()
@@ -737,7 +739,8 @@ class Runner:
     def sample_resources(self):
         record = cgroup_sample(self.cg)
         rss = process_rss_kib(self.cg)
-        used, free, total = disk_usage()
+        usages = [(disk_usage(p), p) for p in self.disk_paths]
+        (used, free, total), disk_path = min(usages, key=lambda item: item[0][1])
         self.lowest_disk = min(self.lowest_disk, free)
         self.peak_disk_used = max(self.peak_disk_used, used)
         if rss is not None:
@@ -754,7 +757,7 @@ class Runner:
                                      record.get("memory_peak_bytes"), rss, used, free, total,
                                      json.dumps(record.get("cpu_stat", {}), sort_keys=True),
                                      json.dumps(record.get("memory_events", {}), sort_keys=True),
-                                     record.get("memory_failcnt"), record.get("io_stat", "")])
+                                     record.get("memory_failcnt"), record.get("io_stat", ""), str(disk_path)])
         self.samples.flush()
         return record, free
 

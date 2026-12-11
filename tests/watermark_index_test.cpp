@@ -6,6 +6,29 @@
 using namespace tsdb::internal;
 int main(){
  auto budget=std::make_shared<MemoryBudget>();budget->maximum=4096;
+ {
+  WatermarkCache overlapping(budget,2*WatermarkCache::entry_charge);
+  const std::vector<uint64_t> first{10},second{10,11};
+  assert(overlapping.reserve_batch(first));assert(overlapping.reserve_batch(second));
+  assert(!overlapping.contains(10));
+  overlapping.publish_reserved(10,100,1);overlapping.abort_reservations(first);
+  auto snapshot=overlapping.snapshot(1);overlapping.mark_persisted(snapshot.entries);
+  assert(!overlapping.make_room(1));
+  int64_t value=0;assert(overlapping.get(10,value)&&value==100);
+  overlapping.publish_reserved(10,110,2);overlapping.publish_reserved(11,50,3);
+  overlapping.abort_reservations(second);
+  assert(overlapping.get(10,value)&&value==110);assert(overlapping.get(11,value)&&value==50);
+ }
+ assert(budget->used==0);
+ {
+  WatermarkCache overlapping(budget,WatermarkCache::entry_charge);
+  const std::vector<uint64_t> ids{42};
+  assert(overlapping.reserve_batch(ids));assert(overlapping.reserve_batch(ids));
+  overlapping.abort_reservations(ids);
+  assert(overlapping.size()==1&&!overlapping.contains(42));
+  overlapping.abort_reservations(ids);
+  assert(overlapping.size()==0&&budget->used==0);
+ }
  WatermarkCache cache(budget,2*WatermarkCache::entry_charge);
  cache.insert_dirty(1,10,1);cache.insert_dirty(2,20,2);
  assert(!cache.make_room(1));
@@ -29,6 +52,7 @@ int main(){
  assert(cache.contains(1)&&!cache.contains(4));
  assert(cache.reserve_batch(std::vector<uint64_t>{1,4}));
  cache.publish_reserved(1,12,5);cache.publish_reserved(4,40,5);
+ cache.abort_reservations(std::vector<uint64_t>{1,4});
  assert(cache.dirty_count()==2&&!cache.make_room(1));
  char a[]="/tmp/watermark-a-XXXXXX", b[]="/tmp/watermark-b-XXXXXX";
  int x=mkstemp(a),y=mkstemp(b);assert(x>=0&&y>=0);unlink(a);unlink(b);
