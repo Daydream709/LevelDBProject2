@@ -4,10 +4,12 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <poll.h>
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 using namespace tsdb;
 namespace fs = std::filesystem;
@@ -18,6 +20,62 @@ static bool wait_until(Predicate predicate, std::chrono::seconds timeout = std::
   while (!predicate() && std::chrono::steady_clock::now() < deadline)
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   return predicate();
+}
+
+static void flush_preserves_published_compaction(const fs::path& dir) {
+  Options options;
+  options.background_maintenance = false;
+  options.time_window_ticks = 100;
+  options.compaction_trigger_files = 2;
+  auto db = DB::open(dir.string(), options);
+  for (int t = 1; t <= 2; ++t) {
+    db->put({1, t, double(t)});
+    db->checkpoint();
+  }
+  std::vector<fs::path> inputs;
+  for (const auto& entry : fs::directory_iterator(dir))
+    if (entry.path().filename().string().rfind("SEG5-", 0) == 0)
+      inputs.push_back(entry.path());
+  assert(inputs.size() == 2);
+
+  // The new window stays separate from the window being compacted.
+  db->put({1, 101, 101.0});
+  int notify[2], resume[2];
+  assert(::pipe(notify) == 0 && ::pipe(resume) == 0);
+  assert(::setenv("TSDB_TEST_CHECKPOINT_NOTIFY_FD", std::to_string(notify[1]).c_str(), 1) == 0);
+  assert(::setenv("TSDB_TEST_CHECKPOINT_RESUME_FD", std::to_string(resume[0]).c_str(), 1) == 0);
+  auto flush = std::async(std::launch::async, [&] { db->checkpoint(); });
+  pollfd event{notify[0], POLLIN, 0};
+  assert(::poll(&event, 1, 5000) == 1 && (event.revents & POLLIN));
+  char byte = 0;
+  assert(::read(notify[0], &byte, 1) == 1 && byte == 'x');
+  auto compact = std::async(std::launch::async, [&] { db->compact(); });
+  const bool published = compact.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  // A regression holding the publication lock through flush preparation can
+  // still complete both calls before we report the failed overlap.
+  assert(::write(resume[1], "x", 1) == 1);
+  assert(flush.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  assert(compact.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  flush.get();
+  compact.get();
+  ::unsetenv("TSDB_TEST_CHECKPOINT_NOTIFY_FD");
+  ::unsetenv("TSDB_TEST_CHECKPOINT_RESUME_FD");
+  for (int fd : {notify[0], notify[1], resume[0], resume[1]}) ::close(fd);
+
+  assert(published);
+  assert(db->metrics().completed_compactions == 1);
+  assert(db->metrics().segment_files == 2);
+  for (const auto& path : inputs) assert(!fs::exists(path));
+  db.reset();
+  db = DB::open(dir.string(), options);
+  assert(db->metrics().segment_files == 2);
+  auto cursor = db->scan({1}, 0, 102);
+  Point point{};
+  for (int t : {1, 2, 101}) {
+    assert(cursor->next(point));
+    assert(point.series_id == 1 && point.timestamp == t && point.value == double(t));
+  }
+  assert(!cursor->next(point));
 }
 
 int main() {
@@ -94,5 +152,7 @@ int main() {
   assert(!cursor->next(point));
   cursor->close();
   db.reset();
+  fs::remove_all(dir);
+  flush_preserves_published_compaction(dir);
   fs::remove_all(dir);
 }

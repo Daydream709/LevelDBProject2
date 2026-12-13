@@ -46,6 +46,7 @@ python3 benchmarks/native/run.py long --paired-round 1
 
 ## 文档
 
+- [性能优化记录](docs/PERFORMANCE.md) 收录优化前后的实测结果。后续每次性能优化都在同一份文档中追加记录，并随对应改动一起提交。
 - [后端格式、flush、compaction 和恢复协议](docs/CHECKPOINT.md)
 - [查询视图和边界语义](docs/QUERY.md)
 - [内存预算口径](docs/MEMORY.md)
