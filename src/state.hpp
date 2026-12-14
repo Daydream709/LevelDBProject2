@@ -57,7 +57,7 @@ struct Segment {
   auto it=std::lower_bound(index.begin(),index.end(),id,[](const auto& entry,uint64_t key){return entry.first<key;});
   return it!=index.end()&&it->first==id?&it->second:nullptr;
  }
- size_t read_block(const SegmentEntry&,uint64_t,std::array<Item,block_points>&,uint64_t* requests=nullptr,uint64_t* bytes=nullptr) const;
+ size_t read_block(const SegmentEntry&,uint64_t,std::array<Item,block_points>&,uint64_t* requests=nullptr,uint64_t* bytes=nullptr,bool query_read=false) const;
  uint64_t lower_bound(const SegmentEntry&,int64_t,std::array<Item,block_points>&,size_t&,SegmentBlockCache* cache=nullptr,std::shared_ptr<DecodedBlock>* cached=nullptr,uint64_t* requests=nullptr,uint64_t* bytes=nullptr) const;
  template<class F>void for_each(const SegmentEntry& e,std::array<Item,block_points>& scratch,uint64_t* requests,uint64_t* bytes,F&& consume) const {
   for(uint64_t block=0;block<e.block_count;++block){size_t n=read_block(e,block,scratch,requests,bytes);for(size_t i=0;i<n;++i)consume(scratch[i]);}

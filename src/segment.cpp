@@ -1,8 +1,28 @@
 #include "state.hpp"
 #include "gorilla.hpp"
+#include <array>
 
 namespace tsdb::internal {
 namespace {
+// IEEE CRC-32, identical to the persisted format. Only query reads use this.
+inline uint32_t query_crc(const uint8_t* p, size_t n) {
+ static const auto tables=[] {
+  std::array<std::array<uint32_t,256>,8> t{};
+  for(uint32_t i=0;i<256;++i){uint32_t c=i;for(int b=0;b<8;++b)c=(c>>1)^(0xedb88320u&(0u-(c&1)));t[0][i]=c;}
+  for(size_t k=1;k<8;++k)for(size_t i=0;i<256;++i){uint32_t c=t[k-1][i];t[k][i]=t[0][c&255]^(c>>8);}
+  return t;
+ }();
+ uint32_t c=~0u;
+ while(n>=8){
+  uint32_t a=get32(p)^c, b=get32(p+4);
+  c=tables[7][a&255]^tables[6][(a>>8)&255]^tables[5][(a>>16)&255]^tables[4][a>>24]
+   ^tables[3][b&255]^tables[2][(b>>8)&255]^tables[1][(b>>16)&255]^tables[0][b>>24];
+  p+=8;n-=8;
+ }
+ while(n--)c=tables[0][(c^*p++)&255]^(c>>8);
+ return ~c;
+}
+
 constexpr uint32_t segment_magic=0x35475354; // TSG5
 constexpr uint32_t manifest_magic=0x34464e4d; // MNF4
 constexpr uint64_t segment_header_bytes=120;
@@ -24,7 +44,7 @@ int64_t window_id(int64_t timestamp,int64_t width) {
  return quotient;
 }
 
-size_t Segment::read_block(const SegmentEntry& entry,uint64_t local_block,std::array<Item,block_points>& out,uint64_t* requests,uint64_t* bytes) const {
+size_t Segment::read_block(const SegmentEntry& entry,uint64_t local_block,std::array<Item,block_points>& out,uint64_t* requests,uint64_t* bytes,bool query_read) const {
  if(local_block>=entry.block_count)fail("segment block index out of bounds");
  const auto& block=blocks.at(size_t(entry.first_block+local_block));
  if(!block.count||block.count>block_points)fail("invalid segment block size");
@@ -33,8 +53,12 @@ size_t Segment::read_block(const SegmentEntry& entry,uint64_t local_block,std::a
  size_t got=read_at(fd,raw.data(),length,off_t(block.offset));
  if(requests)++*requests;if(bytes)*bytes+=got;
  if(got!=length)fail("truncated segment column block");
- if(get32(raw.data())!=block.count||get32(raw.data()+4)!=block.checksum||crc(raw.data()+8,length-8)!=block.checksum)fail("segment block checksum error");
- decode_gorilla_block(raw.data()+8,length-8,block.count,out.data());
+ if(get32(raw.data())!=block.count||get32(raw.data()+4)!=block.checksum||(query_read?query_crc(raw.data()+8,length-8):crc(raw.data()+8,length-8))!=block.checksum)fail("segment block checksum error");
+#ifdef TSDB_FAST_QUERY_READS
+ if (query_read) decode_gorilla_block<true>(raw.data()+8,length-8,block.count,out.data());
+ else
+#endif
+  decode_gorilla_block(raw.data()+8,length-8,block.count,out.data());
  int64_t previous=0;
  for(size_t i=0;i<block.count;++i){
   auto& item=out[i];
@@ -55,8 +79,8 @@ uint64_t Segment::lower_bound(const SegmentEntry& entry,int64_t timestamp,std::a
  while(lo<hi){uint64_t middle=lo+(hi-lo)/2;const auto& block=blocks.at(size_t(entry.first_block+middle));if(block.last<timestamp)lo=middle+1;else hi=middle;}
  if(lo==entry.block_count){count=0;if(cached)cached->reset();return entry.count;}
  std::shared_ptr<DecodedBlock> block_data;
- if(cache){SegmentBlockKey key{file_id,entry.first_block+lo};block_data=cache->find(key);if(!block_data){auto candidate=cache->create(key);if(candidate){candidate->count=read_block(entry,lo,candidate->items,requests,bytes);block_data=cache->publish(key,std::move(candidate));}}}
- if(block_data)count=block_data->count;else count=read_block(entry,lo,scratch,requests,bytes);
+ if(cache){SegmentBlockKey key{file_id,entry.first_block+lo};block_data=cache->find(key);if(!block_data){auto candidate=cache->create(key);if(candidate){candidate->count=read_block(entry,lo,candidate->items,requests,bytes,true);block_data=cache->publish(key,std::move(candidate));}}}
+ if(block_data)count=block_data->count;else count=read_block(entry,lo,scratch,requests,bytes,true);
  if(cached)*cached=block_data;
  const Item* items=block_data?block_data->items.data():scratch.data();
  size_t left=0,right=count;while(left<right){size_t middle=left+(right-left)/2;if(items[middle].t<timestamp)left=middle+1;else right=middle;}
