@@ -314,12 +314,12 @@ def process_rss_kib(cg):
     return total
 
 
-def disk_free_bytes():
-    return shutil.disk_usage(ROOT).free
+def disk_free_bytes(path=ROOT):
+    return shutil.disk_usage(path).free
 
 
-def disk_usage():
-    usage = shutil.disk_usage(ROOT)
+def disk_usage(path=ROOT):
+    usage = shutil.disk_usage(path)
     return usage.used, usage.free, usage.total
 
 
@@ -600,6 +600,14 @@ def case_metrics(case_dir: pathlib.Path, command: list[str], stdout_path: pathli
                                 "compaction_bytes_read", "compaction_bytes_written", "segment_files",
                                 "segment_bytes_pending_compaction", "frozen_generations", "write_backpressure_events",
                                 "time_windows", "active_queries", "memory_used_bytes", "wal_syncs",
+                                "segment_index_entries", "segment_index_cache_bytes", "segment_index_temporary_bytes",
+                                "segment_index_cache_hits", "segment_index_cache_misses", "segment_index_page_reads",
+                                "segment_index_cache_evictions", "segment_index_budget_failures",
+                                "active_points", "active_charged_bytes", "frozen_points", "frozen_charged_bytes",
+                                "active_query_series", "active_query_heads", "historical_series",
+                                "watermark_cache_entries", "watermark_cache_bytes", "watermark_dirty_entries",
+                                "watermark_cache_hits", "watermark_cache_misses", "watermark_disk_lookups",
+                                "watermark_cache_evictions", "watermark_backpressure_events",
                                 "background_error_active"):
                         if key in sample:
                             value = float(sample[key])
@@ -669,7 +677,8 @@ def refresh_saved_run(output):
 
 class Runner:
     def __init__(self, profile, config_path, output, config, comparison_only=False, paired_round=None,
-                 write_only=False):
+                 write_only=False, disk_paths=None):
+        self.disk_paths = [pathlib.Path(p).resolve() for p in (disk_paths or [ROOT])]
         self.profile = profile
         self.config_path = config_path
         self.output = output
@@ -684,7 +693,7 @@ class Runner:
         self.samples_path = output / "resources.csv"
         self.samples = self.samples_path.open("w", newline="")
         self.sample_writer = csv.writer(self.samples)
-        self.sample_writer.writerow(["elapsed_s", "utc", "memory_current_bytes", "memory_peak_bytes", "process_rss_kib", "disk_used_bytes", "disk_free_bytes", "disk_total_bytes", "cpu_stat_json", "memory_events_json", "memory_failcnt", "io_stat"])
+        self.sample_writer.writerow(["elapsed_s", "utc", "memory_current_bytes", "memory_peak_bytes", "process_rss_kib", "disk_used_bytes", "disk_free_bytes", "disk_total_bytes", "cpu_stat_json", "memory_events_json", "memory_failcnt", "io_stat", "disk_path"])
         self.started = time.monotonic()
         self.cases = []
         self.peak_rss = 0
@@ -698,10 +707,11 @@ class Runner:
         self.output_cache_advice_calls = 0
         self._output_cache_advised_sizes = {}
         self._last_output_cache_advice = 0.0
-        self.lowest_disk = disk_free_bytes()
+        self.lowest_disk = min(disk_free_bytes(p) for p in self.disk_paths)
         self.failure = None
         self.summary = {"schema_version": 1, "run_id": output.name, "profile": profile,
-                        "status": "running", "config_sha256": hashlib.sha256(config_path.read_bytes()).hexdigest(),
+                        "status": "running", "monitored_disk_paths": [str(p) for p in self.disk_paths],
+                        "config_sha256": hashlib.sha256(config_path.read_bytes()).hexdigest(),
                         "cgroup_limits": self.limits, "cases": self.cases}
         self.save_summary()
         initial_resource, _ = self.sample_resources()
@@ -729,7 +739,8 @@ class Runner:
     def sample_resources(self):
         record = cgroup_sample(self.cg)
         rss = process_rss_kib(self.cg)
-        used, free, total = disk_usage()
+        usages = [(disk_usage(p), p) for p in self.disk_paths]
+        (used, free, total), disk_path = min(usages, key=lambda item: item[0][1])
         self.lowest_disk = min(self.lowest_disk, free)
         self.peak_disk_used = max(self.peak_disk_used, used)
         if rss is not None:
@@ -746,7 +757,7 @@ class Runner:
                                      record.get("memory_peak_bytes"), rss, used, free, total,
                                      json.dumps(record.get("cpu_stat", {}), sort_keys=True),
                                      json.dumps(record.get("memory_events", {}), sort_keys=True),
-                                     record.get("memory_failcnt"), record.get("io_stat", "")])
+                                     record.get("memory_failcnt"), record.get("io_stat", ""), str(disk_path)])
         self.samples.flush()
         return record, free
 
@@ -1057,8 +1068,10 @@ class Runner:
                        "TSDB_SOAK_READERS": reader_count, "TSDB_SOAK_METRICS_FILE": metrics,
                        "TSDB_SOAK_FLUSH_POINTS": 16384, "TSDB_SOAK_CHECKPOINT_POINTS": 16384,
                        "TSDB_SOAK_MAX_BUFFER_POINTS": 65536,
+                       "TSDB_SOAK_BATCH_POINTS": int(matrix.get("mixed_batch_points", 16)),
                        "TSDB_SOAK_DISABLE_EXPIRATION": 1}
                 params = {"writers": 4, "readers": reader_count, "seconds": seconds,
+                          "batch_points": int(matrix.get("mixed_batch_points", 16)),
                           "fixture_series": int(self.profile_config.get("series", 10000)), "fixture_timestamps": base_ts,
                           "flush_points": 16384, "base_capacity": self.profile != "soak"}
                 if self.profile == "long":
@@ -1326,6 +1339,12 @@ def launcher(args):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "long":
+        os.execv(sys.executable, [sys.executable, str(ROOT / "benchmarks/tsbs/run_longlong.py"),
+                                 *sys.argv[2:], "--profile", "long", "--until", "import",
+                                 "--import-points", "200000000"])
+    if len(sys.argv) > 1 and sys.argv[1] == "longlong":
+        os.execv(sys.executable, [sys.executable, str(ROOT / "benchmarks/tsbs/run_longlong.py"), *sys.argv[2:]])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", nargs="?", choices=["quick", "formal", "long", "soak"])
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))

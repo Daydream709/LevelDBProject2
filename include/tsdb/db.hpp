@@ -28,11 +28,18 @@ struct Options {
   size_t max_active_query_series = 160000;
   size_t max_active_query_heads = 1048576;
   size_t max_series = 1000000;
-  size_t max_segment_index_entries = 8000000;
+  size_t max_segment_index_entries = 8000000; // Deprecated; disk index entries are not capped.
   size_t segment_block_cache_bytes = 16 * 1024 * 1024;
+  size_t segment_index_cache_bytes = 16 * 1024 * 1024;
+  size_t high_watermark_cache_bytes = 16 * 1024 * 1024;
   bool group_commit = true;
+  // Zero retains the existing adaptive grouping behavior.
+  uint32_t group_commit_wait_us = 500;
+  // Experimental single-sync write pipeline. Disabled until explicitly enabled.
+  bool single_sync_pipeline = false;
   bool background_maintenance = true;
   bool write_profiling = false;
+  bool reuse_install_workers = true;
 };
 // Histogram buckets are upper bounds in microseconds: 0, 1, 2, 5, 10, 25,
 // 50, 100, 250, 500, 1000, and +infinity.
@@ -42,7 +49,14 @@ struct TimingMetrics {
   uint64_t max_microseconds = 0;
   std::array<uint64_t, 12> histogram{};
 };
+struct WriteTraceGroup { uint64_t id=0, elapsed_us=0, requests=0, points=0, failures=0; uint64_t validation_us=0, memory_prepare_us=0, wal_encode_us=0, wal_write_us=0, wal_sync_us=0, install_us=0, publish_us=0, backpressure_us=0; bool sync_attempted=false; };
+struct WriteTraceRequest { uint64_t id=0, group_id=0, elapsed_us=0, prepare_us=0, ready_wait_us=0, points=0; bool failed=false; };
 struct WriteProfileMetrics {
+  uint64_t install_batch_calls=0, install_batch_points=0, install_single_calls=0;
+  static constexpr size_t trace_capacity = 4096;
+  uint64_t trace_groups_dropped=0, trace_requests_dropped=0;
+  std::vector<WriteTraceGroup> trace_groups;
+  std::vector<WriteTraceRequest> trace_requests;
   bool enabled = false;
   TimingMetrics request_prepare;
   TimingMetrics queue_lock_wait;
@@ -57,6 +71,25 @@ struct WriteProfileMetrics {
   TimingMetrics wal_write;
   TimingMetrics wal_sync;
   TimingMetrics memory_install;
+  TimingMetrics collection_wait;
+  TimingMetrics request_initial_reserve;
+  TimingMetrics request_group_and_validate;
+  TimingMetrics request_payload_encode;
+  TimingMetrics request_fused_prepare;
+  TimingMetrics watermark_validate;
+  TimingMetrics shard_partition_copy;
+  TimingMetrics watermark_publish_and_version;
+  TimingMetrics generation_freeze;
+  TimingMetrics install_pool_start;
+  TimingMetrics install_pool_dispatch;
+  TimingMetrics install_pool_wait;
+  TimingMetrics installer_thread_create;
+  TimingMetrics installer_thread_join;
+  TimingMetrics shard_insert;
+  std::array<TimingMetrics,64> shard_insert_by_id{};
+  TimingMetrics install_budget_reserve;
+  TimingMetrics storage_budget_reserve;
+  TimingMetrics wal_buffer_reserve;
   TimingMetrics publish;
   TimingMetrics backpressure_wait;
 };
@@ -106,6 +139,9 @@ struct Metrics {
   uint64_t segment_block_cache_hits;
   uint64_t segment_block_cache_misses;
   uint64_t segment_block_cache_evictions;
+  size_t segment_index_cache_bytes, segment_index_temporary_bytes;
+  uint64_t segment_index_cache_hits, segment_index_cache_misses;
+  uint64_t segment_index_page_reads, segment_index_cache_evictions, segment_index_budget_failures;
   uint64_t expired_points_filtered;
   uint64_t write_transactions_during_checkpoint;
   uint64_t queries_started_during_checkpoint;
@@ -123,6 +159,9 @@ struct Metrics {
   size_t active_query_series;
   size_t active_query_heads;
   size_t historical_series;
+  size_t watermark_cache_entries, watermark_cache_bytes, watermark_dirty_entries;
+  uint64_t watermark_cache_hits, watermark_cache_misses, watermark_disk_lookups;
+  uint64_t watermark_cache_evictions, watermark_backpressure_events;
   size_t segment_index_entries;
   uint64_t background_index_capacity_failures;
   size_t memory_used_bytes;
@@ -168,6 +207,9 @@ class DB {
   std::unique_ptr<AggregateCursor> aggregate(const std::vector<uint64_t>& series, int64_t start, int64_t end, int64_t window, Operation op);
 #ifdef TSDB_FAULT_INJECTION
   void test_notify_maintenance();
+  void test_shutdown_writes();
+  bool test_write_admission_closed() const;
+  bool test_write_shutdown_requested() const;
 #endif
  private:
   explicit DB(std::shared_ptr<State> state);

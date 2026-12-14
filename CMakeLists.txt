@@ -40,6 +40,7 @@ target_compile_options(tsdb PRIVATE -Wall -Wextra)
 target_link_libraries(tsdb PUBLIC pthread)
 enable_testing()
 foreach(test_name IN ITEMS
+  pipeline_public_test
   merge_block_test
   aggregate_order_test
   count_path_test
@@ -69,6 +70,9 @@ foreach(test_name IN ITEMS
   query_budget_test
   flat_index_test
   memory_budget_test
+  index_page_cache_test
+  index_cold_query_test
+  index_corruption_test
 )
 
   add_executable(tsdb_${test_name} tests/${test_name}.cpp)
@@ -79,13 +83,25 @@ endforeach()
 # The exception-lifetime regression inspects internal resource accounting.
 target_include_directories(tsdb_query_exception_lifetime_test PRIVATE src)
 
+add_executable(tsdb_watermark_index_test tests/watermark_index_test.cpp)
+target_include_directories(tsdb_watermark_index_test PRIVATE src)
+target_compile_options(tsdb_watermark_index_test PRIVATE -UNDEBUG)
+target_link_libraries(tsdb_watermark_index_test PRIVATE tsdb)
+add_test(NAME tsdb_watermark_index_test COMMAND tsdb_watermark_index_test)
+add_executable(tsdb_watermark_database_test tests/watermark_database_test.cpp)
+target_include_directories(tsdb_watermark_database_test PRIVATE src)
+target_compile_options(tsdb_watermark_database_test PRIVATE -UNDEBUG)
+target_link_libraries(tsdb_watermark_database_test PRIVATE tsdb)
+add_test(NAME tsdb_watermark_database_test COMMAND tsdb_watermark_database_test)
+set_tests_properties(tsdb_watermark_database_test PROPERTIES TIMEOUT 30)
+
 # Build fault hooks separately so the public library never contains them.
 add_library(tsdb_fault STATIC ${TSDB_CORE_SOURCES})
 target_include_directories(tsdb_fault PUBLIC include)
 target_compile_definitions(tsdb_fault PRIVATE TSDB_FAULT_INJECTION)
 target_compile_options(tsdb_fault PRIVATE -Wall -Wextra)
 target_link_libraries(tsdb_fault PUBLIC pthread)
-foreach(fault_test IN ITEMS three_generations_test three_generations_crash_test three_generations_io_test three_generations_compaction_test multigeneration_candidate_io_test multigeneration_candidate_crash_test multigeneration_candidate_test pinned_generation_wakeup_test async_write_test wal_fault_test checkpoint_fault_test checkpoint_online_test backpressure_profile_test segment_pressure_profile_test checkpoint_compaction_concurrent_test checkpoint_concurrent_crash compaction_fault_test budget_test series_budget_test index_budget_test index_retry_test wal_rotate_test levels_fault_test expiration_fault_test expiration_suffix_fault_test group_test group_fault_test slow_query_test commit_visibility_test shard_parallel_test storage_error_test)
+foreach(fault_test IN ITEMS three_generations_test three_generations_crash_test three_generations_io_test three_generations_compaction_test multigeneration_candidate_io_test multigeneration_candidate_crash_test multigeneration_candidate_test pinned_generation_wakeup_test async_write_test wal_fault_test checkpoint_fault_test checkpoint_online_test backpressure_profile_test segment_pressure_profile_test checkpoint_compaction_concurrent_test checkpoint_concurrent_crash compaction_fault_test budget_test series_budget_test index_budget_test index_retry_test wal_rotate_test levels_fault_test expiration_fault_test expiration_suffix_fault_test group_test group_fault_test slow_query_test commit_visibility_test pipeline_visibility_test pipeline_pressure_test pipeline_crash_test pipeline_barrier_test pipeline_snapshot_test shard_parallel_test storage_error_test)
   add_executable(tsdb_${fault_test} tests/${fault_test}.cpp)
   target_compile_definitions(tsdb_${fault_test} PRIVATE TSDB_FAULT_INJECTION)
   target_compile_options(tsdb_${fault_test} PRIVATE -UNDEBUG)
@@ -93,12 +109,24 @@ foreach(fault_test IN ITEMS three_generations_test three_generations_crash_test 
   add_test(NAME tsdb_${fault_test} COMMAND tsdb_${fault_test})
 endforeach()
 
+target_include_directories(tsdb_pipeline_pressure_test PRIVATE src)
+
 add_executable(tsdb_mixed_io_failure_test tests/mixed_io_failure_test.cpp)
 target_compile_definitions(tsdb_mixed_io_failure_test PRIVATE TSDB_FAULT_INJECTION)
 target_compile_options(tsdb_mixed_io_failure_test PRIVATE -UNDEBUG)
 target_link_libraries(tsdb_mixed_io_failure_test PRIVATE tsdb_fault)
 add_test(NAME tsdb_mixed_io_failure_test
   COMMAND tsdb_mixed_io_failure_test "${CMAKE_CURRENT_BINARY_DIR}/mixed-io-failure-ctest")
+add_executable(tsdb_watermark_recovery_fault_test tests/watermark_recovery_fault_test.cpp)
+target_include_directories(tsdb_watermark_recovery_fault_test PRIVATE src)
+target_compile_options(tsdb_watermark_recovery_fault_test PRIVATE -UNDEBUG)
+target_link_libraries(tsdb_watermark_recovery_fault_test PRIVATE tsdb_fault)
+add_test(NAME tsdb_watermark_recovery_fault_test COMMAND tsdb_watermark_recovery_fault_test)
+add_executable(tsdb_watermark_checkpoint_concurrent_test tests/watermark_checkpoint_concurrent_test.cpp)
+target_include_directories(tsdb_watermark_checkpoint_concurrent_test PRIVATE src)
+target_compile_options(tsdb_watermark_checkpoint_concurrent_test PRIVATE -UNDEBUG)
+target_link_libraries(tsdb_watermark_checkpoint_concurrent_test PRIVATE tsdb_fault)
+add_test(NAME tsdb_watermark_checkpoint_concurrent_test COMMAND tsdb_watermark_checkpoint_concurrent_test)
 set_tests_properties(tsdb_mixed_io_failure_test PROPERTIES TIMEOUT 120)
 
 add_executable(tsdb_smoke_bench bench/smoke.cpp)
@@ -129,6 +157,8 @@ target_link_libraries(tsdb_expiration_suffix_bench PRIVATE tsdb)
 
 add_executable(tsdb_index_memory_bench bench/index_memory.cpp)
 target_link_libraries(tsdb_index_memory_bench PRIVATE tsdb)
+add_executable(tsdb_index_random_bench bench/index_random.cpp)
+target_link_libraries(tsdb_index_random_bench PRIVATE tsdb)
 add_executable(tsdb_index_reopen_bench bench/index_reopen.cpp)
 target_link_libraries(tsdb_index_reopen_bench PRIVATE tsdb)
 
@@ -143,6 +173,7 @@ target_link_libraries(tsdb_make_soak_fixture PRIVATE tsdb)
 
 add_executable(tsdb_tsbs_adapter bench/tsbs_adapter.cpp)
 target_link_libraries(tsdb_tsbs_adapter PRIVATE tsdb)
+add_executable(tsdb_longlong_generate bench/longlong_generate.cpp)
 
 add_executable(tsdb_tsbs_recovery bench/tsbs_recovery.cpp)
 target_link_libraries(tsdb_tsbs_recovery PRIVATE tsdb)
@@ -158,3 +189,6 @@ target_link_libraries(tsdb_maintenance_backlog_bench PRIVATE tsdb_fault)
 
 add_executable(tsdb_compression_shapes_bench bench/compression_shapes.cpp)
 target_link_libraries(tsdb_compression_shapes_bench PRIVATE tsdb)
+
+add_executable(tsdb_watermark_scale_bench bench/watermark_scale.cpp)
+target_link_libraries(tsdb_watermark_scale_bench PRIVATE tsdb)

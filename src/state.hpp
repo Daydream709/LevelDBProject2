@@ -2,7 +2,10 @@
 #include "tsdb/db.hpp"
 #include "encoding.hpp"
 #include "memory.hpp"
+#include "index_page_cache.hpp"
 #include "io.hpp"
+#include "install_worker_pool.hpp"
+#include "watermark.hpp"
 #include <algorithm>
 #include <atomic>
 #include <array>
@@ -47,32 +50,29 @@ using namespace internal;
 struct Segment {
  static constexpr size_t block_points=256;
  int fd=-1;uint64_t file_id=0;int64_t window_id=0,time_window_ticks=0,min_timestamp=0,max_timestamp=0;Version min_version=0,max_version=0;uint64_t file_bytes=0;
- IndexReservation reservation;
- // Both indexes are packed and immutable. Series entries identify a contiguous
- // run of 256-point columnar blocks; block bounds let scans seek by time.
- std::vector<std::pair<uint64_t,SegmentEntry>> index;
- std::vector<SegmentBlock> blocks;
+ uint64_t series_offset=0,series_count=0,block_offset=0,block_count=0;IndexPageCache* page_cache=nullptr;
  ~Segment(){if(fd>=0)::close(fd);}
- const SegmentEntry* find_index(uint64_t id) const {
-  auto it=std::lower_bound(index.begin(),index.end(),id,[](const auto& entry,uint64_t key){return entry.first<key;});
-  return it!=index.end()&&it->first==id?&it->second:nullptr;
- }
+ std::pair<uint64_t,SegmentEntry> read_series_index(uint64_t row,IndexPageCursor* cursor=nullptr) const;
+ SegmentBlock read_block_index(uint64_t row) const;
+ bool find_disk_index(uint64_t id,SegmentEntry& entry) const;
+ bool find_disk_index_from(uint64_t id,SegmentEntry& entry,uint64_t& next,IndexPageCursor& cursor) const;
  size_t read_block(const SegmentEntry&,uint64_t,std::array<Item,block_points>&,uint64_t* requests=nullptr,uint64_t* bytes=nullptr,bool query_read=false) const;
  uint64_t lower_bound(const SegmentEntry&,int64_t,std::array<Item,block_points>&,size_t&,SegmentBlockCache* cache=nullptr,std::shared_ptr<DecodedBlock>* cached=nullptr,uint64_t* requests=nullptr,uint64_t* bytes=nullptr) const;
  template<class F>void for_each(const SegmentEntry& e,std::array<Item,block_points>& scratch,uint64_t* requests,uint64_t* bytes,F&& consume) const {
   for(uint64_t block=0;block<e.block_count;++block){size_t n=read_block(e,block,scratch,requests,bytes);for(size_t i=0;i<n;++i)consume(scratch[i]);}
  }
 };
-std::shared_ptr<Segment> load_segment(const std::string&,uint64_t,size_t,const std::shared_ptr<IndexBudget>&,IndexReservation* reserved=nullptr);
+std::shared_ptr<Segment> load_segment(const std::string&,uint64_t,size_t,const std::shared_ptr<IndexBudget>&);
 std::string segment_path(const std::string&,uint64_t);
 struct SegmentRef {std::shared_ptr<Segment> segment;uint32_t level=0;};
 struct BatchSeries {uint64_t id;int64_t first,last;size_t payload_count=0,payload_cursor=0;};
+struct ReplayCheckpointNeeded {};
 struct Manifest {
  Version version=0;bool has_cutoff=false;int64_t cutoff=0,time_window_ticks=0;uint64_t next_file_id=1;
- std::vector<SegmentRef> segments;std::unordered_map<uint64_t,int64_t> high;
+ std::vector<SegmentRef> segments;size_t high_count=0;
 };
 Manifest load_manifest(const std::string&,int64_t,size_t,const std::shared_ptr<IndexBudget>&);
-std::vector<uint8_t> encode_manifest(Version,bool,int64_t,int64_t,uint64_t,const std::vector<SegmentRef>&,const std::unordered_map<uint64_t,int64_t>&);
+std::vector<uint8_t> encode_manifest(Version,bool,int64_t,int64_t,uint64_t,const std::vector<SegmentRef>&,size_t);
 int64_t window_id(int64_t,int64_t);
 
 }
@@ -81,10 +81,11 @@ inline uint32_t generation_backpressure_mask(bool freeze,bool checkpoint,size_t 
  uint32_t mask=0;if(freeze){if(checkpoint)mask|=CheckpointRunning;if(frozen>=frozen_limit)mask|=FrozenLimit;}if(pending>pending_limit)mask|=PendingFlushLimit;if(files)mask|=SegmentLimit;return mask;
 }
 struct DB::State {
- std::mutex mu; std::mutex checkpoint_mu,compaction_mu,wal_mu; std::condition_variable background_cv,compaction_cv,commit_cv,maintenance_cv;
+ std::mutex mu; std::mutex checkpoint_mu,compaction_mu,wal_mu,wal_sync_mu; std::condition_variable background_cv,compaction_cv,commit_cv,maintenance_cv;
  std::mutex query_mu;size_t active_queries=0,active_query_series=0,active_query_heads=0,max_active_queries=0,max_query_series=0,max_active_query_series=0,max_active_query_heads=0;
- bool background_requested=false,compaction_requested=false,background_stop=false,checkpoint_running=false,compaction_running=false,index_retry_waiting=false,checkpoint_index_retry_waiting=false,compaction_index_retry_waiting=false,commit_pending=false;uint64_t background_index_capacity_failures=0;
+ bool background_requested=false,compaction_requested=false,background_stop=false,checkpoint_running=false,compaction_running=false,pipeline_freeze_pending=false,pipeline_checkpoint_barrier=false,write_shutdown=false;size_t commits_pending=0;uint64_t background_index_capacity_failures=0;
  std::string background_error;size_t flush_points=0,max_frozen_generations=0,max_pending_flush_bytes=0;int64_t time_window_ticks=1000000;size_t segment_target_bytes=0,compaction_trigger_files=0,compaction_backpressure_files=0,compaction_max_input_bytes=0;bool group_commit=true,background_maintenance=true,checkpoint_has_cutoff=false;int64_t checkpoint_cutoff=0;uint64_t completed_checkpoints=0,completed_flushes=0,flush_microseconds=0,flush_bytes_written=0,completed_compactions=0,compaction_microseconds=0,compaction_bytes_read=0,compaction_bytes_written=0,segment_bytes_written=0,checkpoint_segment_read_requests=0,checkpoint_segment_read_bytes=0,expired_points_filtered=0,write_transactions_during_checkpoint=0,queries_started_during_checkpoint=0,write_transactions_during_compaction=0,queries_started_during_compaction=0,write_backpressure_events=0,wal_syncs=0,wal_synced_transactions=0,wal_max_group=0,wal_sync_microseconds=0,queue_requests=0,queue_wait_microseconds=0,max_queue_wait_microseconds=0;RecoveryStats recovery;
+ InstallWorkerPool install_pool; bool reuse_install_workers=true;
  bool write_profiling=false;std::mutex write_profile_mu;WriteProfileMetrics write_profile; BackpressureProfile backpressure_profile; MaintenanceProfile maintenance_profile;
  uint64_t next_profiling_generation_id=1;
  void profile_freeze(const std::shared_ptr<Series>& generation){if(!write_profiling||generation->profiling_generation_id)return;generation->profiling_generation_id=next_profiling_generation_id++;generation->profiling_frozen_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
@@ -97,42 +98,107 @@ struct DB::State {
  }
  void record_maintenance(bool compaction,MaintenanceStage stage,uint64_t ns){if(!write_profiling)return;std::lock_guard<std::mutex> lock(write_profile_mu);auto& values=compaction?maintenance_profile.compaction_ns:maintenance_profile.flush_ns;values[size_t(stage)]+=ns;}
  void record_backpressure(BackpressureEvent e){if(!write_profiling)return;static constexpr uint64_t upper[11]={0,1,2,5,10,25,50,100,250,500,1000};for(size_t i=0;i<5;++i)if(e.reasons&(1u<<i)){auto& t=backpressure_profile.reasons[i];++t.count;t.total_microseconds+=e.duration_us;t.max_microseconds=std::max(t.max_microseconds,e.duration_us);size_t b=0;while(b<11&&e.duration_us>upper[b])++b;++t.histogram[b];}if(backpressure_profile.events.size()<BackpressureProfile::capacity){try{backpressure_profile.events.push_back(e);}catch(const std::bad_alloc&){++backpressure_profile.dropped;}}else ++backpressure_profile.dropped;}
- std::shared_ptr<MemoryBudget> memory=std::make_shared<MemoryBudget>();SegmentBlockCache segment_block_cache;MemoryCharge high_memory,checkpoint_high_memory;
- std::shared_ptr<BufferBudget> budget=std::make_shared<BufferBudget>();std::shared_ptr<IndexBudget> index_budget=std::make_shared<IndexBudget>(); size_t max_series=0; int fd=-1; int lock_fd=-1; bool failed=false; Version version=0; bool has_cutoff=false; int64_t cutoff=0;
+ std::shared_ptr<MemoryBudget> memory=std::make_shared<MemoryBudget>();SegmentBlockCache segment_block_cache;IndexPageCache segment_index_cache;
+ std::shared_ptr<BufferBudget> budget=std::make_shared<BufferBudget>();std::shared_ptr<IndexBudget> index_budget=std::make_shared<IndexBudget>(); size_t max_series=0; int fd=-1; int lock_fd=-1; int watermark_fd=-1; bool failed=false; Version version=0; bool has_cutoff=false; int64_t cutoff=0;
  std::string directory; std::shared_ptr<Series> series; std::vector<std::shared_ptr<Series>> frozen;
- std::unordered_map<uint64_t,int64_t> high,checkpoint_high;std::vector<SegmentRef> segments;Version checkpoint_version=0;uint64_t next_file_id=1;
+ std::unique_ptr<WatermarkCache> high;size_t historical_series=0,checkpoint_high_count=0;std::vector<SegmentRef> segments;Version checkpoint_version=0;uint64_t next_file_id=1;
+ uint64_t watermark_cache_hits=0,watermark_cache_misses=0,watermark_disk_lookups=0,watermark_backpressure_events=0;
+ // During replay this is the complete prefix in the current WAL, not EOF.
+ off_t recovery_wal_cut=-1;
+ bool lookup_high(uint64_t id,int64_t& value) {
+  if(high->get(id,value)){++watermark_cache_hits;return true;}++watermark_cache_misses;
+  if(!checkpoint_version)return false;
+  ++watermark_disk_lookups;
+  if(watermark_fd<0)fail("missing watermark index descriptor");
+  return find_watermark(watermark_fd,watermark_header_bytes,checkpoint_high_count,id,value);
+ }
+ // The ticket can outlive its group and request buffers during a queue
+ // handoff, so its fixed allocation has a separate budget charge.
+ struct CommitCompletion {size_t remaining=0;MemoryCharge charge;};
  struct Request {
+  struct ReleaseSignal {
+   State* owner;std::shared_ptr<CommitCompletion> completion;
+   explicit ReleaseSignal(State* s):owner(s){}
+   ~ReleaseSignal();
+  } release_signal;
   uint8_t type;const Point* points;size_t point_count;int64_t cutoff;bool sync;Version result=0;std::exception_ptr error;bool done=false,ready=false;
-  std::chrono::steady_clock::time_point enqueued,ready_at;uint64_t wait_us=0,prepare_us=0,ready_wait_us=0;
+  std::chrono::steady_clock::time_point enqueued,ready_at;uint64_t wait_us=0,prepare_us=0,ready_wait_us=0,profile_id=0,profile_group_id=0; bool profile_sampled=false;
   std::vector<uint8_t> payload;std::vector<BatchSeries> batch_series;MemoryCharge request_memory;
-  Request(uint8_t t,const Point* p,size_t n,int64_t c,bool s):type(t),points(p),point_count(n),cutoff(c),sync(s),enqueued(std::chrono::steady_clock::now()){}
+  Request(State* owner,uint8_t t,const Point* p,size_t n,int64_t c,bool s):release_signal(owner),type(t),points(p),point_count(n),cutoff(c),sync(s),enqueued(std::chrono::steady_clock::now()){}
  };
- std::mutex queue_mu;std::condition_variable queue_cv;std::deque<Request*> queue;size_t queued_points=0;bool queue_active=false;bool test_group_pause_used=false;
+ // All resources that must survive while a WAL group is in flight belong to
+ // the group rather than to the admission queue or to an individual request.
+ struct CommitGroup {
+  struct Prepared {Request* request;uint8_t type;Version version;std::vector<uint8_t> payload;};
+  struct InstallItem {uint64_t id;Item item;};
+  std::vector<Prepared> prepared;
+  std::vector<uint8_t> wal;
+  std::vector<uint64_t> watermark_ids;
+  std::unordered_map<uint64_t,int64_t> pending_high;
+  std::array<std::vector<InstallItem>,series_shards> install_shards;
+  MemoryCharge wal_memory,install_memory;
+  std::array<MemoryCharge,series_shards> storage_memory;
+  std::array<std::array<uint8_t,24>,1> wal_headers;
+  std::array<std::array<uint8_t,4>,1> wal_footers;
+  std::array<struct iovec,3> wal_vectors;
+  size_t wal_vector_count=0,wal_bytes=0;
+  Version first_version=0,last_version=0;
+  size_t reserved_points=0,reserved_series=0;
+  off_t wal_end=0;uint64_t wal_generation=0;
+  std::shared_ptr<CommitCompletion> completion;
+ };
+ // Protected by mu. Group storage belongs to its submitter and stays alive
+ // until it has been removed from this bounded registry.
+ std::array<CommitGroup*,2> pending_groups{};
+ uint64_t wal_generation=0;
+ void register_pending_group(CommitGroup& group) {
+  if(commits_pending>=pending_groups.size())fail("too many in-flight commit groups");
+  pending_groups[commits_pending++]=&group;
+ }
+ void unregister_pending_group(CommitGroup& group) noexcept {
+  size_t i=0;while(i<commits_pending&&pending_groups[i]!=&group)++i;
+  if(i==commits_pending)std::terminate();
+  for(size_t j=i+1;j<commits_pending;++j)pending_groups[j-1]=pending_groups[j];
+  pending_groups[--commits_pending]=nullptr;
+ }
+ bool lookup_pending_high(uint64_t id,int64_t& value) const {
+  for(size_t i=commits_pending;i>0;--i){auto it=pending_groups[i-1]->pending_high.find(id);if(it!=pending_groups[i-1]->pending_high.end()){value=it->second;return true;}}
+  return false;
+ }
+ uint64_t profile_next_request=0,profile_next_group=0;
+ std::mutex queue_mu;std::condition_variable queue_cv;std::deque<Request*> queue;size_t queued_points=0;uint32_t group_commit_wait_us=0;size_t queue_active=0,active_submitters=0;bool single_sync_pipeline=false,pipeline_admission_ready=false,write_admission_closed=false,test_group_pause_used=false,test_submit_release_pause_used=false;std::shared_ptr<CommitCompletion> pipeline_followup_completion;
+ void shutdown_writes();
  Version submit(uint8_t type,const Point* points,size_t point_count,int64_t cutoff,bool sync);
- void process_group(Request** requests,size_t count) noexcept;
+ void process_group(Request** requests,size_t count,std::shared_ptr<CommitCompletion> predecessor,WriteTraceGroup* trace) noexcept;
+ void append_wal_group(int wal_fd,CommitGroup& group,bool direct,bool& attempted,uint64_t& elapsed);
+ void sync_wal_group(int wal_fd,size_t group_size,bool& attempted,uint64_t& elapsed);
+ void record_shard_stage(size_t shard,uint64_t elapsed_us){
+  if(!write_profiling)return;static constexpr uint64_t upper[11]={0,1,2,5,10,25,50,100,250,500,1000};std::lock_guard<std::mutex> lock(write_profile_mu);auto& m=write_profile.shard_insert_by_id.at(shard);++m.count;m.total_microseconds+=elapsed_us;m.max_microseconds=std::max(m.max_microseconds,elapsed_us);size_t bucket=0;while(bucket<11&&elapsed_us>upper[bucket])++bucket;++m.histogram[bucket];
+ }
  void record_write_stage(TimingMetrics WriteProfileMetrics::*stage,uint64_t elapsed_us){
   if(!write_profiling)return;
   static constexpr uint64_t upper[11]={0,1,2,5,10,25,50,100,250,500,1000};
   std::lock_guard<std::mutex> lock(write_profile_mu);auto& m=write_profile.*stage;++m.count;m.total_microseconds+=elapsed_us;m.max_microseconds=std::max(m.max_microseconds,elapsed_us);size_t bucket=0;while(bucket<11&&elapsed_us>upper[bucket])++bucket;++m.histogram[bucket];
  }
- void retry_index_checkpoint(){std::lock_guard<std::mutex> lock(mu);if(index_retry_waiting&&!background_stop){index_retry_waiting=false;checkpoint_index_retry_waiting=false;compaction_index_retry_waiting=false;background_requested=true;compaction_requested=true;background_cv.notify_one();compaction_cv.notify_one();}}
- ~State(){ if(fd>=0) ::close(fd); if(lock_fd>=0) ::close(lock_fd); }
+ ~State(){ install_pool.shutdown(); if(fd>=0) ::close(fd); if(watermark_fd>=0)::close(watermark_fd);if(lock_fd>=0) ::close(lock_fd); }
  void apply(uint8_t type, Version ver, const uint8_t* p,size_t len,const std::vector<BatchSeries>* validated=nullptr) {
    if(ver!=version+1 || version==std::numeric_limits<Version>::max()) fail("WAL version discontinuity");
    if(type==1) { if(len%24 || !len || len/24>max_batch) fail("invalid WAL batch");
-     size_t used=budget->points.load(std::memory_order_relaxed);if(used>budget->maximum||len/24>budget->maximum-used)fail("buffer point limit exceeded during WAL replay");
-     size_t new_series=0;
+     size_t used=budget->points.load(std::memory_order_relaxed);if(len/24>budget->maximum)fail("WAL batch exceeds configured buffer point limit");if(used>budget->maximum||len/24>budget->maximum-used)throw ReplayCheckpointNeeded{};
+     size_t new_series=0;std::vector<uint64_t> ids;
      if(validated){
-      for(const auto& entry:*validated){auto old=high.find(entry.id);if((has_cutoff&&entry.first<cutoff)||(old!=high.end()&&entry.first<=old->second))fail("invalid prepared batch ordering");if(old==high.end())++new_series;}
+      for(const auto& entry:*validated){int64_t old=0;bool exists=lookup_high(entry.id,old);if((has_cutoff&&entry.first<cutoff)||(exists&&entry.first<=old))fail("invalid prepared batch ordering");if(!exists)++new_series;ids.push_back(entry.id);}
      }else{
       std::unordered_map<uint64_t,int64_t> last;
-      for(size_t i=0;i<len;i+=24) { uint64_t id=get64(p+i); int64_t t; uint64_t tb=get64(p+i+8); std::memcpy(&t,&tb,8); auto it=last.find(id); auto old=high.find(id); if((has_cutoff&&t<cutoff)||(it!=last.end()&&t<=it->second)||(it==last.end()&&old!=high.end()&&t<=old->second)) fail("invalid ordering in WAL"); last[id]=t; }
-      for(const auto& entry:last)if(high.find(entry.first)==high.end())++new_series;
+      for(size_t i=0;i<len;i+=24) { uint64_t id=get64(p+i); int64_t t; uint64_t tb=get64(p+i+8); std::memcpy(&t,&tb,8); auto it=last.find(id);int64_t old=0;bool exists=it==last.end()&&lookup_high(id,old);if((has_cutoff&&t<cutoff)||(it!=last.end()&&t<=it->second)||(exists&&t<=old)) fail("invalid ordering in WAL"); last[id]=t; }
+      for(const auto& entry:last){int64_t old=0;if(!lookup_high(entry.first,old))++new_series;ids.push_back(entry.first);}
      }
-     if(high.size()>max_series||new_series>max_series-high.size())fail("series limit exceeded during WAL replay");
-     if(new_series>std::numeric_limits<size_t>::max()/memory_high_charge)fail("historical series memory estimate overflow");
-     high_memory.reserve_more(memory,new_series*memory_high_charge);
-     for(size_t i=0;i<len;i+=24) { auto id=get64(p+i); auto tb=get64(p+i+8), vb=get64(p+i+16); int64_t t;double v; std::memcpy(&t,&tb,8);std::memcpy(&v,&vb,8);series->append(id,{t,v,ver});high[id]=t; }
+     if(historical_series>max_series||new_series>max_series-historical_series)fail("series limit exceeded during WAL replay");
+     std::sort(ids.begin(),ids.end());ids.erase(std::unique(ids.begin(),ids.end()),ids.end());
+     if(ids.size()>high->capacity())fail("WAL batch exceeds watermark cache capacity");
+     if(!high->reserve_batch(ids))throw ReplayCheckpointNeeded{};historical_series+=new_series;
+     for(size_t i=0;i<len;i+=24) { auto id=get64(p+i); auto tb=get64(p+i+8), vb=get64(p+i+16); int64_t t;double v; std::memcpy(&t,&tb,8);std::memcpy(&v,&vb,8);series->append(id,{t,v,ver});high->publish_reserved(id,t,ver); }
+     high->abort_reservations(ids);
    } else if(type==2) { if(len!=8) fail("invalid WAL expiration"); auto bits=get64(p); int64_t c; std::memcpy(&c,&bits,8); if(has_cutoff&&c<=cutoff) fail("invalid WAL expiration order"); cutoff=c; has_cutoff=true; }
    else fail("unsupported WAL record type");
    version=ver;

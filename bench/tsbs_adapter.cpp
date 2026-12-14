@@ -171,12 +171,66 @@ ParsedRow parse_influx_row(const std::string& line) {
   return row;
 }
 
-Options options_from_mib(uint64_t mib) {
+bool read_binary_point(std::istream& input, Point& point) {
+  unsigned char b[24];
+  input.read(reinterpret_cast<char*>(b), sizeof(b));
+  if (input.gcount() == 0 && input.eof()) return false;
+  if (input.gcount() != sizeof(b)) throw std::runtime_error("truncated binary point");
+  auto get = [&](int pos) {
+    uint64_t result = 0;
+    for (int i = 0; i < 8; ++i) result |= uint64_t(b[pos + i]) << (8 * i);
+    return result;
+  };
+  point.series_id = get(0);
+  uint64_t timestamp = get(8), value = get(16);
+  std::memcpy(&point.timestamp, &timestamp, 8);
+  std::memcpy(&point.value, &value, 8);
+  if (point.series_id < 10 || point.series_id >= 10010 || !std::isfinite(point.value))
+    throw std::runtime_error("invalid binary point");
+  return true;
+}
+
+Options options_from_mib(uint64_t mib, bool longlong = false) {
   if (mib < 64 || mib > 3584)
     throw std::runtime_error("engine memory limit must be between 64 and 3584 MiB");
   Options options;
   options.max_memory_bytes = size_t(mib) * 1024 * 1024;
+  if (const char* wait = std::getenv("TSDB_GROUP_COMMIT_WAIT_US")) {
+    size_t used = 0;
+    const std::string value(wait);
+    const auto parsed = std::stoull(value, &used);
+    if (used != value.size() || parsed > 1000000)
+      throw std::runtime_error("invalid group commit wait in microseconds");
+    options.group_commit_wait_us = static_cast<uint32_t>(parsed);
+  }
+  if (const char* pipeline = std::getenv("TSDB_SINGLE_SYNC_PIPELINE")) {
+    const std::string value(pipeline);
+    if (value != "0" && value != "1")
+      throw std::runtime_error("invalid single-sync pipeline setting");
+    options.single_sync_pipeline = value == "1";
+  }
+  if (const char* profile = std::getenv("TSDB_WRITE_PROFILING")) {
+    const std::string value(profile);
+    if (value != "0" && value != "1") throw std::runtime_error("invalid write profiling setting");
+    options.write_profiling = value == "1";
+  }
+  if (const char* pool=std::getenv("TSDB_REUSE_INSTALL_WORKERS")) {const std::string value(pool);if(value!="0"&&value!="1")throw std::runtime_error("invalid install worker setting");options.reuse_install_workers=value=="1";}
+  // TSBS timestamps are nanoseconds. A one-hour window avoids creating a
+  // separate window for each ten-second sample with the tick-based default.
+  if (longlong) options.time_window_ticks = 3600000000000LL;
   return options;
+}
+
+void configure_longlong_open_files() {
+  constexpr rlim_t required = 65536;
+  rlimit limits{};
+  if (getrlimit(RLIMIT_NOFILE, &limits)) throw std::runtime_error("getrlimit RLIMIT_NOFILE failed");
+  if (limits.rlim_max < required)
+    throw std::runtime_error("longlong requires RLIMIT_NOFILE hard limit >= 65536");
+  if (limits.rlim_cur < required) {
+    limits.rlim_cur = required;
+    if (setrlimit(RLIMIT_NOFILE, &limits)) throw std::runtime_error("cannot raise RLIMIT_NOFILE to 65536");
+  }
 }
 
 Operation parse_operation(const std::string& name) {
@@ -236,25 +290,113 @@ void write_latencies(const std::string& path,
   if (!output) throw std::runtime_error("failed writing latency samples");
 }
 
+void emit_profile(const tsdb::Metrics& m) {
+  const auto& w = m.write_profile;
+  std::cout << "{\"flushes\":" << m.completed_flushes << ",\"flush_us\":" << m.flush_microseconds
+            << ",\"install_batch_calls\":" << w.install_batch_calls << ",\"install_batch_points\":" << w.install_batch_points << ",\"install_single_calls\":" << w.install_single_calls
+            << ",\"compactions\":" << m.completed_compactions << ",\"compaction_us\":" << m.compaction_microseconds
+            << ",\"checkpoints\":" << m.completed_checkpoints << ",\"backpressure_events\":" << m.write_backpressure_events
+            << ",\"writes_during_checkpoint\":" << m.write_transactions_during_checkpoint
+            << ",\"writes_during_compaction\":" << m.write_transactions_during_compaction;
+  auto timing = [](const char* name, const tsdb::TimingMetrics& t) {
+    std::cout << ",\"" << name << "\":{\"count\":" << t.count << ",\"total_us\":" << t.total_microseconds << ",\"max_us\":" << t.max_microseconds << ",\"histogram\":[";
+    for(size_t i=0;i<t.histogram.size();++i){if(i)std::cout << ',';std::cout << t.histogram[i];}
+    std::cout << "]}";
+  };
+  std::cout << ",\"histogram_upper_bounds_us\":[0,1,2,5,10,25,50,100,250,500,1000,null]";
+#define EMIT_TIMING(x) timing(#x, w.x)
+  EMIT_TIMING(request_prepare); EMIT_TIMING(queue_lock_wait); EMIT_TIMING(queue_wait_after_ready);
+  EMIT_TIMING(state_lock_wait); EMIT_TIMING(post_wal_lock_wait); EMIT_TIMING(publish_lock_wait);
+  EMIT_TIMING(wal_lock_wait); EMIT_TIMING(validation_and_grouping); EMIT_TIMING(memory_prepare);
+  EMIT_TIMING(wal_encode); EMIT_TIMING(wal_write); EMIT_TIMING(wal_sync); EMIT_TIMING(memory_install);
+  EMIT_TIMING(publish); EMIT_TIMING(backpressure_wait); EMIT_TIMING(collection_wait);
+  EMIT_TIMING(request_initial_reserve); EMIT_TIMING(request_group_and_validate); EMIT_TIMING(request_payload_encode); EMIT_TIMING(request_fused_prepare);
+  EMIT_TIMING(watermark_validate); EMIT_TIMING(shard_partition_copy); EMIT_TIMING(watermark_publish_and_version); EMIT_TIMING(generation_freeze);
+  EMIT_TIMING(install_budget_reserve); EMIT_TIMING(storage_budget_reserve); EMIT_TIMING(wal_buffer_reserve);
+  EMIT_TIMING(install_pool_start); EMIT_TIMING(install_pool_dispatch); EMIT_TIMING(install_pool_wait); EMIT_TIMING(installer_thread_create); EMIT_TIMING(installer_thread_join); EMIT_TIMING(shard_insert);
+#undef EMIT_TIMING
+  std::cout << ",\"shard_insert_by_id\":[";
+  for(size_t i=0;i<w.shard_insert_by_id.size();++i){const auto& x=w.shard_insert_by_id[i];if(i)std::cout << ",";std::cout << "{\"shard\":" << i << ",\"count\":" << x.count << ",\"total_us\":" << x.total_microseconds << ",\"max_us\":" << x.max_microseconds << "}";}
+  std::cout << "]";
+  std::cout << ",\"flush_bytes_written\":" << m.flush_bytes_written << ",\"compaction_bytes_read\":" << m.compaction_bytes_read << ",\"compaction_bytes_written\":" << m.compaction_bytes_written;
+  const auto& mp=m.maintenance_profile;
+  std::cout << ",\"generation_events_dropped\":" << mp.generation_dropped << ",\"generation_events\":[";
+  for(size_t i=0;i<mp.generations.size();++i){const auto& e=mp.generations[i];if(i)std::cout << ',';std::cout << "{\"id\":" << e.id << ",\"frozen_us\":" << e.frozen_us << ",\"flush_start_us\":" << e.flush_start_us << ",\"flush_end_us\":" << e.flush_end_us << ",\"points\":" << e.points << ",\"charged_bytes\":" << e.charged_bytes << '}';}
+  std::cout << "],\"compaction_events_dropped\":" << mp.compaction_dropped << ",\"compaction_events\":[";
+  for(size_t i=0;i<mp.compactions.size();++i){const auto& e=mp.compactions[i];if(i)std::cout << ',';std::cout << "{\"start_us\":" << e.start_us << ",\"end_us\":" << e.end_us << ",\"publication_wait_us\":" << e.publication_wait_us << '}';}
+  std::cout << "],\"checkpoint_events_dropped\":" << mp.checkpoint_dropped << ",\"checkpoint_events\":[";
+  for(size_t i=0;i<mp.checkpoints.size();++i){const auto& e=mp.checkpoints[i];if(i)std::cout << ',';std::cout << "{\"start_us\":" << e.start_us << ",\"lock_wait_us\":" << e.lock_wait_us << ",\"elapsed_us\":" << e.elapsed_us << ",\"exclusive_ns\":[";for(size_t j=0;j<e.exclusive_ns.size();++j){if(j)std::cout << ',';std::cout << e.exclusive_ns[j];}std::cout << "]}";}
+  std::cout << "],\"backpressure_events\":[";
+  for(size_t i=0;i<m.backpressure_profile.events.size();++i){const auto& e=m.backpressure_profile.events[i];if(i)std::cout << ',';std::cout << "{\"start_us\":" << e.start_us << ",\"duration_us\":" << e.duration_us << ",\"reasons\":" << e.reasons << ",\"frozen_generations\":" << e.frozen_generations << ",\"pending_bytes\":" << e.pending_bytes << ",\"affected_window_files\":" << e.affected_window_files << '}';}
+  std::cout << "]";
+  timing("checkpoint_lock_wait", m.maintenance_profile.checkpoint_lock_wait);
+  timing("checkpoint_completed", m.maintenance_profile.checkpoint_completed);
+  const char* pressure_names[] = {"buffer_full", "checkpoint_running", "frozen_limit", "pending_flush_limit", "segment_limit"};
+  std::cout << ",\"backpressure_reasons\":{";
+  for (size_t i = 0; i < m.backpressure_profile.reasons.size(); ++i) {
+    const auto& reason = m.backpressure_profile.reasons[i];
+    if (i) std::cout << ',';
+    std::cout << '\"' << pressure_names[i] << "\":{\"count\":" << reason.count
+              << ",\"total_us\":" << reason.total_microseconds
+              << ",\"max_us\":" << reason.max_microseconds << '}';
+  }
+  std::cout << "},\"backpressure_events_recorded\":" << m.backpressure_profile.events.size()
+            << ",\"backpressure_events_dropped\":" << m.backpressure_profile.dropped;
+  std::cout << ",\"trace_group_interval\":16,\"trace_groups_dropped\":" << w.trace_groups_dropped
+            << ",\"trace_requests_dropped\":" << w.trace_requests_dropped << ",\"trace_groups\":[";
+  for (size_t i=0;i<w.trace_groups.size();++i) {
+    const auto& e=w.trace_groups[i]; if(i) std::cout << ',';
+    std::cout << "{\"id\":" << e.id << ",\"elapsed_us\":" << e.elapsed_us << ",\"requests\":" << e.requests << ",\"points\":" << e.points << ",\"failures\":" << e.failures << ",\"validation_us\":" << e.validation_us << ",\"memory_prepare_us\":" << e.memory_prepare_us << ",\"wal_encode_us\":" << e.wal_encode_us << ",\"wal_write_us\":" << e.wal_write_us << ",\"wal_sync_us\":" << e.wal_sync_us << ",\"sync_attempted\":" << (e.sync_attempted?"true":"false") << ",\"install_us\":" << e.install_us << ",\"publish_us\":" << e.publish_us << ",\"backpressure_us\":" << e.backpressure_us << '}';
+  }
+  std::cout << "],\"trace_requests\":[";
+  for (size_t i=0;i<w.trace_requests.size();++i) {
+    const auto& e=w.trace_requests[i]; if(i) std::cout << ',';
+    std::cout << "{\"id\":" << e.id << ",\"group_id\":" << e.group_id << ",\"elapsed_us\":" << e.elapsed_us << ",\"prepare_us\":" << e.prepare_us << ",\"ready_wait_us\":" << e.ready_wait_us << ",\"points\":" << e.points << ",\"failed\":" << (e.failed?"true":"false") << '}';
+  }
+  std::cout << ']';
+  const char* names[] = {"prepare_merge", "read_decode", "gorilla_encode", "file_write", "file_sync", "manifest_publish", "metadata_install", "wal_rotate", "freeze_prepare"};
+  for (size_t i = 0; i < tsdb::StageCount; ++i)
+    std::cout << ",\"flush_" << names[i] << "_ns\":" << m.maintenance_profile.flush_ns[i]
+              << ",\"compaction_" << names[i] << "_ns\":" << m.maintenance_profile.compaction_ns[i];
+  std::cout << "}";
+}
+
 int load(const std::string& input_path, const std::string& directory,
          size_t writer_count, size_t batch_size, uint64_t memory_mib,
-         const std::string& latency_path) {
-  if (writer_count != 1 && writer_count != 4)
-    throw std::runtime_error("TSBS load supports 1 or 4 writers");
+         const std::string& latency_path, bool append = false,
+         bool sync = false, double target_rate = 0, bool binary = false,
+         uint64_t point_limit = 0) {
+  if (writer_count != 1 && writer_count != 4 && writer_count != 8)
+    throw std::runtime_error("TSBS load supports 1, 4, or 8 writers");
   if (!batch_size || batch_size > 1000000)
     throw std::runtime_error("batch size must be 1..1000000 points");
-  if (batch_size % kPointsPerHost != 0)
+  if (!binary && !sync && batch_size % kPointsPerHost != 0)
     throw std::runtime_error("batch size must be divisible by the 10 cpu fields per row");
-  if (fs::exists(directory))
+  if (!append && fs::exists(directory))
     throw std::runtime_error("database directory already exists; refusing to overwrite it");
-  std::ifstream input(input_path);
+  if (append && !fs::is_directory(directory))
+    throw std::runtime_error("append requires an existing database directory");
+  if (!std::isfinite(target_rate) || target_rate < 0)
+    throw std::runtime_error("target rate must be finite and nonnegative");
+  std::ifstream input(input_path, std::ios::binary);
   if (!input) throw std::runtime_error("cannot open input: " + input_path);
 
-  auto db = DB::open(directory, options_from_mib(memory_mib));
+  const auto options = options_from_mib(memory_mib, sync || binary);
+  auto db = DB::open(directory, options);
   std::vector<Worker> workers(writer_count);
   std::vector<std::thread> threads;
+  std::atomic<bool> aborted{false};
+  auto abort_all = [&] {
+    aborted.store(true);
+    for (auto& worker : workers) {
+      std::lock_guard<std::mutex> lock(worker.mutex);
+      worker.ready.notify_all();
+      worker.space.notify_all();
+    }
+  };
   const auto begin = Clock::now();
   const auto start = begin;
+  std::atomic<uint64_t> scheduled_points{0};
   constexpr size_t kQueueDepth = 16;
   for (size_t writer = 0; writer < writer_count; ++writer) {
     threads.emplace_back([&, writer] {
@@ -264,8 +406,8 @@ int load(const std::string& input_path, const std::string& directory,
         std::vector<Point> points;
         {
           std::unique_lock<std::mutex> lock(worker.mutex);
-          worker.ready.wait(lock, [&] { return worker.done || !worker.queue.empty(); });
-          if (worker.queue.empty() && worker.done) break;
+          worker.ready.wait(lock, [&] { return aborted.load() || worker.done || !worker.queue.empty(); });
+          if (aborted.load() || (worker.queue.empty() && worker.done)) break;
           points = std::move(worker.queue.front());
           worker.queue.pop_front();
           worker.space.notify_one();
@@ -273,12 +415,18 @@ int load(const std::string& input_path, const std::string& directory,
         TimedBatch sample;
         sample.sequence = sequence++;
         sample.points = points.size();
+        if (target_rate > 0) {
+          const uint64_t first = scheduled_points.fetch_add(points.size());
+          const auto due = start + std::chrono::duration_cast<Clock::duration>(
+              std::chrono::duration<double>(double(first) / target_rate));
+          std::this_thread::sleep_until(due);
+        }
         sample.start_us = std::chrono::duration_cast<std::chrono::microseconds>(
                               Clock::now() - start)
                               .count();
         for (;;) {
           try {
-            db->write_batch(points);
+            db->write_batch(points, tsdb::WriteOptions{sync});
             sample.success = true;
             worker.succeeded_points += points.size();
             ++worker.succeeded_batches;
@@ -326,6 +474,7 @@ int load(const std::string& input_path, const std::string& directory,
                             Clock::now() - start)
                             .count();
         worker.samples.push_back(std::move(sample));
+        if (!worker.samples.back().success) abort_all();
       }
     });
   }
@@ -340,48 +489,67 @@ int load(const std::string& input_path, const std::string& directory,
   uint64_t max_timestamp = 0;
   std::string line;
   try {
-    while (std::getline(input, line)) {
+    auto add_point = [&](const Point& point) {
+      const size_t writer = ((point.series_id / 10) - 1) % writer_count;
+      pending[writer].push_back(point);
+      ++points;
+      if (pending[writer].size() >= batch_size) {
+        Worker& target = workers[writer];
+        std::unique_lock<std::mutex> lock(target.mutex);
+        target.space.wait(lock, [&] { return aborted.load() || target.queue.size() < kQueueDepth; });
+        if (aborted.load()) throw std::runtime_error("write failure; see latency samples");
+        target.queue.push_back(std::move(pending[writer]));
+        pending[writer].clear();
+        pending[writer].reserve(batch_size);
+        target.ready.notify_one();
+      }
+      min_timestamp = std::min(min_timestamp, static_cast<uint64_t>(point.timestamp));
+      max_timestamp = std::max(max_timestamp, static_cast<uint64_t>(point.timestamp));
+    };
+    if (binary) {
+      std::vector<int64_t> previous(10010);
+      std::vector<bool> seen(10010);
+      Point point{};
+      while ((!point_limit || rows < point_limit) && read_binary_point(input, point)) {
+        if (seen[point.series_id] && point.timestamp <= previous[point.series_id])
+          throw std::runtime_error("binary input is not strictly increasing per series");
+        seen[point.series_id] = true;
+        previous[point.series_id] = point.timestamp;
+        add_point(point);
+        ++rows;
+      }
+    } else while (std::getline(input, line)) {
       if (line.empty()) continue;
       const ParsedRow row = parse_influx_row(line);
       if (seen_host[row.host] && row.timestamp <= previous_timestamp[row.host])
         throw std::runtime_error("TSBS input is not strictly increasing per host");
       seen_host[row.host] = true;
       previous_timestamp[row.host] = row.timestamp;
-      const size_t writer = row.host % writer_count;
       for (size_t metric = 0; metric < kPointsPerHost; ++metric) {
-        pending[writer].push_back(
-            {series_id(row.host, metric), row.timestamp, row.values[metric]});
-        ++points;
+        add_point({series_id(row.host, metric), row.timestamp, row.values[metric]});
       }
       ++rows;
-      min_timestamp = std::min(min_timestamp, static_cast<uint64_t>(row.timestamp));
-      max_timestamp = std::max(max_timestamp, static_cast<uint64_t>(row.timestamp));
-      if (pending[writer].size() >= batch_size) {
-        Worker& target = workers[writer];
-        std::unique_lock<std::mutex> lock(target.mutex);
-        target.space.wait(lock, [&] { return target.queue.size() < kQueueDepth; });
-        target.queue.push_back(std::move(pending[writer]));
-        pending[writer].clear();
-        pending[writer].reserve(batch_size);
-        target.ready.notify_one();
-      }
     }
-    if (!input.eof()) throw std::runtime_error("error reading TSBS input");
+    if (point_limit && rows != point_limit) throw std::runtime_error("binary input shorter than point limit");
+    if (!point_limit && !input.eof()) throw std::runtime_error("error reading TSBS input");
     for (size_t writer = 0; writer < writer_count; ++writer) {
       if (pending[writer].empty()) continue;
       Worker& target = workers[writer];
       std::unique_lock<std::mutex> lock(target.mutex);
-      target.space.wait(lock, [&] { return target.queue.size() < kQueueDepth; });
+      target.space.wait(lock, [&] { return aborted.load() || target.queue.size() < kQueueDepth; });
+      if (aborted.load()) throw std::runtime_error("write failure; see latency samples");
       target.queue.push_back(std::move(pending[writer]));
       target.ready.notify_one();
     }
   } catch (...) {
+    abort_all();
     for (auto& worker : workers) {
       std::lock_guard<std::mutex> lock(worker.mutex);
       worker.done = true;
       worker.ready.notify_all();
     }
     for (auto& thread : threads) thread.join();
+    write_latencies(latency_path, workers);
     throw;
   }
   for (auto& worker : workers) {
@@ -390,7 +558,19 @@ int load(const std::string& input_path, const std::string& directory,
     worker.ready.notify_all();
   }
   for (auto& thread : threads) thread.join();
+  if (aborted.load()) {
+    write_latencies(latency_path, workers);
+    throw std::runtime_error("write failure; see latency samples");
+  }
   const auto finish = Clock::now();
+  const auto load_metrics = db->metrics();
+  // Finish the full observation interval even if the last batch was admitted
+  // just before its deadline; the throughput timer ends at write completion.
+  if (target_rate > 0) {
+    const auto observation_end = begin + std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(double(scheduled_points.load()) / target_rate));
+    std::this_thread::sleep_until(observation_end);
+  }
   const double elapsed = seconds(begin, finish);
   const uint64_t succeeded_points = [&] {
     uint64_t total = 0;
@@ -415,6 +595,14 @@ int load(const std::string& input_path, const std::string& directory,
             << "{\"mode\":\"load\",\"input\":\"" << input_path
             << "\",\"writers\":" << writer_count
             << ",\"batch_points\":" << batch_size
+            << ",\"sync\":" << (sync ? "true" : "false")
+            << ",\"write_profiling\":" << (options.write_profiling ? "true" : "false")
+            << ",\"reuse_install_workers\":" << (options.reuse_install_workers ? "true" : "false")
+            << ",\"single_sync_pipeline\":" << (options.single_sync_pipeline ? "true" : "false")
+            << ",\"group_commit_wait_us\":" << options.group_commit_wait_us
+            << ",\"append\":" << (append ? "true" : "false")
+            << ",\"target_points_per_second\":" << target_rate
+            << ",\"open_file_soft_limit\":" << []{ rlimit r{}; return getrlimit(RLIMIT_NOFILE, &r) ? 0ULL : static_cast<unsigned long long>(r.rlim_cur); }()
             << ",\"engine_memory_limit_mib\":" << memory_mib
             << ",\"rows\":" << rows << ",\"points\":" << points
             << ",\"succeeded_points\":" << succeeded_points
@@ -431,7 +619,15 @@ int load(const std::string& input_path, const std::string& directory,
             << ",\"engine_peak_rss_kib\":" << peak_rss_kib()
             << ",\"memory_used_bytes_after_checkpoint\":" << metrics.memory_used_bytes
             << ",\"completed_checkpoints\":" << metrics.completed_checkpoints
-            << ",\"disk_bytes_after_checkpoint\":";
+            << ",\"wal_syncs\":" << metrics.wal_syncs
+            << ",\"wal_synced_transactions\":" << metrics.wal_synced_transactions
+            << ",\"wal_max_group\":" << metrics.wal_max_group
+            << ",\"wal_sync_microseconds\":" << metrics.wal_sync_microseconds
+            << ",\"profile_at_load_end\":";
+  emit_profile(load_metrics);
+  std::cout << ",\"profile_after_final_checkpoint\":";
+  emit_profile(metrics);
+  std::cout << ",\"disk_bytes_after_checkpoint\":";
   uint64_t disk_bytes = 0;
   for (const auto& entry : fs::recursive_directory_iterator(directory))
     if (entry.is_regular_file()) disk_bytes += entry.file_size();
@@ -475,6 +671,105 @@ int verify(const std::string& input_path, const std::string& directory,
   print_fingerprint(actual);
   std::cout << "}\n";
   return equal ? 0 : 1;
+}
+
+int longlong_query_results(const std::string& directory, const std::vector<uint64_t>& ids,
+                   std::map<uint64_t, Fingerprint>& expected, int64_t start, int64_t end,
+                   uint64_t expected_per_series, uint64_t memory_mib, const std::string& csv_path,
+                   bool multi_only = false) {
+  for (auto id : ids)
+    if (expected[id].count != expected_per_series)
+      throw std::runtime_error("query source does not contain expected points per series");
+  auto db = DB::open(directory, options_from_mib(memory_mib, true));
+  std::ofstream output(csv_path, std::ios::trunc);
+  if (!output) throw std::runtime_error("cannot create query samples");
+  output << "pass,kind,series_id,points,latency_ms,matched\n";
+  bool all_match = true;
+  auto run = [&](const std::vector<uint64_t>& selected, const char* pass,
+                 const char* kind) {
+    std::map<uint64_t, Fingerprint> actual;
+    const auto begin = Clock::now();
+    auto cursor = db->scan(selected, start, end);
+    Point point{};
+    while (cursor->next(point)) actual[point.series_id].add(point);
+    cursor->close();
+    const auto elapsed = seconds(begin, Clock::now()) * 1000;
+    bool match = actual.size() == selected.size();
+    uint64_t count = 0;
+    for (auto id : selected) {
+      const auto& a = actual[id];
+      const auto& e = expected[id];
+      count += a.count;
+      match = match && a.count == e.count && a.sum == e.sum &&
+              a.sum2 == e.sum2 && a.xor_rotated == e.xor_rotated;
+    }
+    all_match = all_match && match;
+    output << pass << ',' << kind << ',' << (selected.size() == 1 ? selected[0] : 0)
+           << ',' << count << ',' << std::setprecision(12) << elapsed << ',' << match << '\n';
+  };
+  for (const char* pass : {"first_access_not_verified_as_cold", "warm"}) {
+    if (!multi_only) for (auto id : ids) run({id}, pass, "single");
+    run(ids, pass, "multi");
+  }
+  if (!output) throw std::runtime_error("query sample write failed");
+  std::cout << "{\"mode\":\"longlong-query\",\"matched\":"
+            << (all_match ? "true" : "false") << ",\"series_count\":" << ids.size()
+            << ",\"points_per_series\":" << expected_per_series
+            << ",\"memory_used_bytes\":" << db->metrics().memory_used_bytes << "}\n";
+  return all_match ? 0 : 1;
+}
+
+int longlong_query(const std::string& input_path, const std::string& directory,
+                   uint64_t hosts, int64_t start, int64_t end,
+                   uint64_t expected_per_series, uint64_t memory_mib,
+                   const std::string& csv_path) {
+  if (!hosts || hosts > 10 || start >= end || !expected_per_series)
+    throw std::runtime_error("invalid longlong query bounds or host count");
+  const auto ids = all_series(hosts);
+  std::map<uint64_t, Fingerprint> expected;
+  std::ifstream input(input_path);
+  if (!input) throw std::runtime_error("cannot open query source");
+  std::string line;
+  while (std::getline(input, line)) {
+    if (line.empty()) continue;
+    const auto row = parse_influx_row(line);
+    if (row.host >= hosts || row.timestamp < start || row.timestamp >= end) continue;
+    for (size_t metric = 0; metric < kPointsPerHost; ++metric)
+      expected[series_id(row.host, metric)].add({series_id(row.host, metric), row.timestamp, row.values[metric]});
+  }
+  if (!input.eof()) throw std::runtime_error("query source read failed");
+  return longlong_query_results(directory, ids, expected, start, end, expected_per_series, memory_mib, csv_path);
+}
+
+int longlong_query_binary(const std::string& first, const std::string& second,
+                          const std::string& directory, const std::string& id_csv,
+                          int64_t start, int64_t end, uint64_t expected_per_series,
+                          uint64_t memory_mib, const std::string& csv_path, bool multi_only = false) {
+  if (start >= end || !expected_per_series) throw std::runtime_error("invalid query range");
+  std::vector<uint64_t> ids;
+  std::stringstream stream(id_csv);
+  std::string token;
+  while (std::getline(stream, token, ',')) {
+    size_t used = 0;
+    const auto id = std::stoull(token, &used);
+    if (used != token.size() || id < 10 || id >= 10010) throw std::runtime_error("invalid query ID");
+    ids.push_back(id);
+  }
+  std::sort(ids.begin(), ids.end());
+  if (ids.empty() || ids.size() > 100 || std::adjacent_find(ids.begin(), ids.end()) != ids.end())
+    throw std::runtime_error("query requires up to 100 distinct IDs");
+  std::array<bool, 10010> selected{};
+  for (auto id : ids) selected[id] = true;
+  std::map<uint64_t, Fingerprint> expected;
+  for (const auto& path : {first, second}) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("cannot open binary query source");
+    Point point{};
+    while (read_binary_point(input, point))
+      if (selected[point.series_id] && point.timestamp >= start && point.timestamp < end)
+        expected[point.series_id].add(point);
+  }
+  return longlong_query_results(directory, ids, expected, start, end, expected_per_series, memory_mib, csv_path, multi_only);
 }
 
 int scan(const std::string& directory, uint64_t host, size_t metric,
@@ -1213,6 +1508,7 @@ void usage() {
   std::cerr
       << "Usage:\n"
       << "  tsbs_adapter load INPUT.lines DB_DIR WRITERS BATCH_POINTS MEMORY_MIB LATENCIES.csv\n"
+      << "  tsbs_adapter longlong-load INPUT.lines DB_DIR WRITERS BATCH_POINTS MEMORY_MIB LATENCIES.csv APPEND TARGET_RATE\n"
       << "  tsbs_adapter verify INPUT.lines DB_DIR HOST_COUNT\n"
       << "  tsbs_adapter scan DB_DIR HOST METRIC_INDEX START_NS END_NS\n"
       << "  tsbs_adapter aggregate DB_DIR HOST METRIC_INDEX START_NS END_NS WINDOW_NS OP ITERATIONS LATENCIES.csv\n"
@@ -1229,8 +1525,40 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "load" && argc == 8)
       return load(argv[2], argv[3], std::stoull(argv[4]),
                   std::stoull(argv[5]), std::stoull(argv[6]), argv[7]);
+    if ((argc == 10 || argc == 11 || argc == 12) && (std::string(argv[1]) == "longlong-load" ||
+                       std::string(argv[1]) == "longlong-load-binary")) {
+      configure_longlong_open_files();
+      const std::string append = argv[8];
+      if (append != "0" && append != "1")
+        throw std::runtime_error("APPEND must be 0 or 1");
+      const std::string sync = argc >= 11 ? argv[10] : "0";
+      if (sync != "0" && sync != "1")
+        throw std::runtime_error("SYNC must be 0 or 1");
+      const bool binary = std::string(argv[1]) == "longlong-load-binary";
+      if (argc == 12 && (!binary || std::string(argv[11]).empty() || argv[11][0] == '-'))
+        throw std::runtime_error("point limit requires binary input and a positive integer");
+      const uint64_t point_limit = argc == 12 ? std::stoull(argv[11]) : 0;
+      if (argc == 12 && !point_limit) throw std::runtime_error("point limit must be positive");
+      return load(argv[2], argv[3], std::stoull(argv[4]),
+                  std::stoull(argv[5]), std::stoull(argv[6]), argv[7],
+                  append == "1", sync == "1", std::stod(argv[9]), binary, point_limit);
+    }
     if (argc == 5 && std::string(argv[1]) == "verify")
       return verify(argv[2], argv[3], std::stoull(argv[4]));
+    if (argc == 10 && std::string(argv[1]) == "longlong-query")
+      return longlong_query(argv[2], argv[3], std::stoull(argv[4]),
+                            std::stoll(argv[5]), std::stoll(argv[6]),
+                            std::stoull(argv[7]), std::stoull(argv[8]), argv[9]);
+    if (argc == 11 && std::string(argv[1]) == "longlong-query-binary") {
+      configure_longlong_open_files();
+      return longlong_query_binary(argv[2], argv[3], argv[4], argv[5], std::stoll(argv[6]),
+                                   std::stoll(argv[7]), std::stoull(argv[8]), std::stoull(argv[9]), argv[10]);
+    }
+    if (argc == 11 && std::string(argv[1]) == "longlong-query-binary-multi-only") {
+      configure_longlong_open_files();
+      return longlong_query_binary(argv[2], argv[3], argv[4], argv[5], std::stoll(argv[6]),
+                                   std::stoll(argv[7]), std::stoull(argv[8]), std::stoull(argv[9]), argv[10], true);
+    }
     if (argc == 7 && std::string(argv[1]) == "scan")
       return scan(argv[2], std::stoull(argv[3]), std::stoull(argv[4]),
                   std::stoll(argv[5]), std::stoll(argv[6]));

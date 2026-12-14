@@ -1,4 +1,4 @@
-> 写入模式更新：`put` 和 `write_batch` 默认 `sync=false`，可通过 `WriteOptions{true}` 要求同步。异步写入在 WAL 追加、内存安装和版本发布完成后返回，但机器断电或系统崩溃可能丢失最近已确认的写入；进程单独崩溃时，已写入操作系统的 WAL 通常仍可恢复。`expire_before` 保持同步。队列按连续相同同步模式分组，后续同步或 checkpoint 可以持久化此前的异步写入。下文涉及同步的描述适用于同步组。
+> 写入模式更新：`put` 和 `write_batch` 默认 `sync=false`，可通过 `WriteOptions{true}` 选择同步。异步写入在 WAL 追加、内存安装和版本发布完成后返回，但机器断电或系统崩溃可能丢失最近已确认的写入；进程单独崩溃时，已写入操作系统的 WAL 通常仍可恢复。`expire_before` 保持同步。队列按连续相同同步模式分组，后续同步或 checkpoint 可以持久化此前的异步写入。下文涉及同步的描述适用于同步组。
 
 # Commit ordering and group sync
 
@@ -11,6 +11,23 @@ request reserves estimated bytes for its input, encoded payload, per-series
 summary and preparation map. The selected group's WAL frame buffer and
 per-shard install vectors reserve additional bytes before WAL append.
 
+`Options::group_commit_wait_us` defaults to 500 microseconds; setting it to 0
+selects the adaptive arrival-window policy. `Options::single_sync_pipeline`
+is experimental and defaults to false. When explicitly enabled, at most two
+synchronous nonempty write groups can be in flight: the second can validate
+against the first group's reserved versions and watermarks and append to WAL
+while the first is syncing. WAL appends and syncs each remain serialized; each
+sync confirms its own already-appended prefix. A group installs and publishes
+only after its sync and all earlier groups have published. Async writes, empty
+batches, and expiration are FIFO barriers. Checkpoint freeze and WAL rotation
+block admission and wait for in-flight groups; resource pressure can also force
+the second group to wait for the first and for checkpoint progress.
+When closing an explicitly pipelined database, write admission closes, writers
+waiting for pre-WAL resources are woken and rejected, and already appended
+groups finish or report their errors before background workers stop. The caller
+must still synchronize the DB object's lifetime: no thread may start or invoke
+a DB method after destruction begins.
+
 `Options::max_series` (default 1,000,000) separately limits the number of
 distinct series ever committed in the database. This includes series whose
 points have all expired, since their ordering watermarks remain necessary.
@@ -22,8 +39,20 @@ historical series count fails, including during WAL replay; reopen with a
 sufficient limit to use the database. The option is not persisted in the file
 format and changing it does not delete data.
 
-This is a cardinality limit. The shared byte budget separately charges the
-historical watermark map and every pinned segment index. A separate loaded-index
+This is a cardinality limit. Historical watermarks live in a sorted disk index;
+one in-memory LRU table holds dirty updates and recently used watermarks.
+`Options::high_watermark_cache_bytes` defaults to 16 MiB of estimated admission
+charges and is part of the shared memory budget. When all entries are dirty,
+new writes request a checkpoint and wait; with background maintenance disabled
+they return a recoverable error. A batch whose distinct series cannot fit is
+rejected before WAL append. Recovery checkpoints complete WAL prefixes when
+the table or buffer fills, preserving the unprocessed WAL suffix.
+`metrics()` reports cache entries, estimated bytes, dirty entries, hits, misses,
+disk lookups, evictions, and watermark backpressure events. Checkpoint snapshot
+memory is charged separately. Allocator RSS and OS page cache can differ from
+these estimates.
+
+The shared byte budget separately charges every pinned segment index. A separate loaded-index
 entry limit is described in CHECKPOINT.md. Each loaded segment is checked
 against the series limit before its index is allocated, but several segments
 may each contain the same series. Test cardinality semantics with

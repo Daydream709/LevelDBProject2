@@ -136,6 +136,12 @@ void pause_wal_sync_for_test() {
  if(notify&&resume){char c='x';ssize_t n;do{n=::write(std::atoi(notify),&c,1);}while(n<0&&errno==EINTR);if(n!=1)fail("WAL sync pause notify failed");do{n=::read(std::atoi(resume),&c,1);}while(n<0&&errno==EINTR);if(n!=1)fail("WAL sync pause resume failed");}
 #endif
 }
+void pause_submit_release_for_test() {
+#ifdef TSDB_FAULT_INJECTION
+ const char* notify=std::getenv("TSDB_TEST_SUBMIT_RELEASE_NOTIFY_FD");const char* resume=std::getenv("TSDB_TEST_SUBMIT_RELEASE_RESUME_FD");
+ if(notify&&resume){char c='x';ssize_t n;do{n=::write(std::atoi(notify),&c,1);}while(n<0&&errno==EINTR);if(n!=1)fail("submit release notify failed");do{n=::read(std::atoi(resume),&c,1);}while(n<0&&errno==EINTR);if(n!=1)fail("submit release resume failed");}
+#endif
+}
 void pause_shard_publish_for_test() {
 #ifdef TSDB_FAULT_INJECTION
  const char* notify=std::getenv("TSDB_TEST_SHARD_PUBLISH_NOTIFY_FD");const char* resume=std::getenv("TSDB_TEST_SHARD_PUBLISH_RESUME_FD");

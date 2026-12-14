@@ -1,0 +1,2 @@
+# The launcher is installed root-owned and accepts no arguments.
+tyj ALL=(root) NOPASSWD: /usr/local/sbin/tsdb-cgroup-run ""

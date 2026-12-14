@@ -82,7 +82,20 @@ int main(int argc,char** argv){
      <<",\"memory_used_bytes\":"<<m.memory_used_bytes<<",\"wal_syncs\":"<<m.wal_syncs
      <<",\"background_error_active\":"<<(!m.background_error.empty()?"true":"false");
 #if defined(TSDB_ENTERPRISE_BACKEND)
-    metrics<<",\"completed_flushes\":"<<m.completed_flushes<<",\"flush_microseconds\":"<<m.flush_microseconds
+    metrics<<",\"historical_series\":"<<m.historical_series
+     <<",\"segment_index_entries\":"<<m.segment_index_entries
+     <<",\"segment_index_cache_bytes\":"<<m.segment_index_cache_bytes<<",\"segment_index_temporary_bytes\":"<<m.segment_index_temporary_bytes
+     <<",\"segment_index_cache_hits\":"<<m.segment_index_cache_hits<<",\"segment_index_cache_misses\":"<<m.segment_index_cache_misses
+     <<",\"segment_index_page_reads\":"<<m.segment_index_page_reads<<",\"segment_index_cache_evictions\":"<<m.segment_index_cache_evictions
+     <<",\"segment_index_budget_failures\":"<<m.segment_index_budget_failures
+     <<",\"active_points\":"<<m.active_points<<",\"active_charged_bytes\":"<<m.active_charged_bytes
+     <<",\"frozen_points\":"<<m.frozen_points<<",\"frozen_charged_bytes\":"<<m.frozen_charged_bytes
+     <<",\"active_query_series\":"<<m.active_query_series<<",\"active_query_heads\":"<<m.active_query_heads
+     <<",\"watermark_cache_entries\":"<<m.watermark_cache_entries<<",\"watermark_cache_bytes\":"<<m.watermark_cache_bytes
+     <<",\"watermark_dirty_entries\":"<<m.watermark_dirty_entries<<",\"watermark_cache_hits\":"<<m.watermark_cache_hits
+     <<",\"watermark_cache_misses\":"<<m.watermark_cache_misses<<",\"watermark_disk_lookups\":"<<m.watermark_disk_lookups
+     <<",\"watermark_cache_evictions\":"<<m.watermark_cache_evictions<<",\"watermark_backpressure_events\":"<<m.watermark_backpressure_events
+     <<",\"completed_flushes\":"<<m.completed_flushes<<",\"flush_microseconds\":"<<m.flush_microseconds
      <<",\"flush_bytes_written\":"<<m.flush_bytes_written<<",\"completed_compactions\":"<<m.completed_compactions
      <<",\"compaction_microseconds\":"<<m.compaction_microseconds<<",\"compaction_bytes_read\":"<<m.compaction_bytes_read
      <<",\"compaction_bytes_written\":"<<m.compaction_bytes_written<<",\"segment_files\":"<<m.segment_files
