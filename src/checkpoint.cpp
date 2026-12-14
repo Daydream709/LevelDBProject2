@@ -35,6 +35,7 @@ template<class F> auto profile_call(State& s,bool c,MaintenanceStage k,F&& f)->d
 class SegmentWriter {
  struct SeriesBuild {uint64_t id=0,count=0,first_block=0;int64_t low=0,high=0;uint32_t block_count=0;};
  std::array<uint64_t,3> write_calls_{},write_bytes_{};
+ size_t buffered_block_bytes_=0;
  State& state_;int fd_=-1;uint64_t id_=0;int64_t window_=0;std::string tmp_,final_;uint32_t level_=0;bool compaction_=false,renamed_=false,completed_=false;
  std::vector<SeriesBuild> series_;std::vector<SegmentBlock> blocks_;std::array<Item,Segment::block_points> pending_{};std::array<uint8_t,8+16+Segment::block_points*24> block_buffer_{};size_t pending_count_=0;uint64_t body_bytes_=0,point_count_=0,compaction_writeback_offset_=0;Version min_version_=std::numeric_limits<Version>::max(),max_version_=0;int64_t min_timestamp_=std::numeric_limits<int64_t>::max(),max_timestamp_=std::numeric_limits<int64_t>::min();size_t target_bytes_=0;MemoryCharge workspace_;
  void open_file(){
@@ -63,14 +64,31 @@ class SegmentWriter {
   if(advice!=0&&advice!=EINVAL){errno=advice;sysfail("release compaction segment page cache");}
   compaction_writeback_offset_=end;
  }
+ void write_buffered_blocks(){
+  if(!buffered_block_bytes_)return;
+  profile_call(state_,compaction_,FileWrite,[&]{
+   checkpoint_write(state_,fd_,block_buffer_.data(),buffered_block_bytes_,SegmentBlockData);
+   if(state_.write_profiling){++write_calls_[0];write_bytes_[0]+=buffered_block_bytes_;}
+  });
+  buffered_block_bytes_=0;
+ }
  void flush_block(){
   if(!pending_count_)return;
   if(blocks_.size()==std::numeric_limits<uint32_t>::max())fail("segment block count exhausted");
   auto encoded=profile_call(state_,compaction_,GorillaEncode,[&]{return encode_gorilla_block(pending_.data(),pending_count_);});
-  uint32_t sum=checksum(encoded.data(),encoded.size());off_t position=::lseek(fd_,0,SEEK_CUR);if(position<0)sysfail("locate segment block");
-  if(encoded.size()>block_buffer_.size()-8)fail("encoded block exceeds output buffer");put32(block_buffer_.data(),uint32_t(pending_count_));put32(block_buffer_.data()+4,sum);std::memcpy(block_buffer_.data()+8,encoded.data(),encoded.size());profile_call(state_,compaction_,FileWrite,[&]{checkpoint_write(state_,fd_,block_buffer_.data(),8+encoded.size(),SegmentBlockData);if(state_.write_profiling){++write_calls_[0];write_bytes_[0]+=8+encoded.size();}});
-  uint32_t payload=uint32_t(8+encoded.size());workspace_.reserve_more(state_.memory,block_row_bytes);body_bytes_+=payload;blocks_.push_back({uint64_t(position),pending_[0].t,pending_[pending_count_-1].t,uint32_t(pending_count_),sum,payload});
-  reclaim_compaction_file_cache();
+  uint32_t sum=checksum(encoded.data(),encoded.size());
+  if(encoded.size()>block_buffer_.size()-8)fail("encoded block exceeds output buffer");
+  uint32_t payload=uint32_t(8+encoded.size());
+  // Include pending flush data when assigning offsets in the on-disk block index.
+  uint64_t position=segment_header_bytes+body_bytes_;
+  if(compaction_){off_t offset=::lseek(fd_,0,SEEK_CUR);if(offset<0)sysfail("locate segment block");position=uint64_t(offset);}
+  if(payload>block_buffer_.size()-buffered_block_bytes_)write_buffered_blocks();
+  uint8_t* dest=block_buffer_.data()+buffered_block_bytes_;
+  put32(dest,uint32_t(pending_count_));put32(dest+4,sum);
+  std::memcpy(dest+8,encoded.data(),encoded.size());buffered_block_bytes_+=payload;
+  if(compaction_)write_buffered_blocks();
+  workspace_.reserve_more(state_.memory,block_row_bytes);body_bytes_+=payload;blocks_.push_back({position,pending_[0].t,pending_[pending_count_-1].t,uint32_t(pending_count_),sum,payload});
+  if(compaction_)reclaim_compaction_file_cache();
   auto& series=series_.back();series.count+=pending_count_;series.high=pending_[pending_count_-1].t;++series.block_count;point_count_+=pending_count_;pending_count_=0;
  }
  public:
@@ -95,6 +113,7 @@ class SegmentWriter {
  SegmentRef finish(){
   if(series_.empty())fail("cannot publish an empty segment");
   flush_block();
+  write_buffered_blocks();
   { MaintenanceSpan index_write(state_,compaction_,FileWrite);
   constexpr size_t index_batch_capacity=16*1024;MemoryCharge index_batch_charge;index_batch_charge.acquire(state_.memory,index_batch_capacity);
   auto index_batch=std::make_unique<uint8_t[]>(index_batch_capacity);size_t index_batch_used=0;

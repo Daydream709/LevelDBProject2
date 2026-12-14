@@ -18,13 +18,24 @@ int main() {
   auto root = fs::temp_directory_path() / ("tsdb-blocks-" + std::to_string(getpid()));
   fs::remove_all(root);
   auto dir = root / "normal";
-  auto db = DB::open(dir.string());
+  Options profiled;
+  profiled.write_profiling = true;
+  auto db = DB::open(dir.string(), profiled);
+  constexpr int points_per_generation = 4099;
+  auto value_at = [](int timestamp) {
+    return double(uint32_t(timestamp) * 2654435761u);
+  };
   for (int generation = 0; generation < 2; ++generation) {
     std::vector<Point> batch;
-    for (int i = 0; i < 1000; ++i)
-      batch.push_back({42, generation * 1000 + i, double(generation * 1000 + i)});
+    for (int i = 0; i < points_per_generation; ++i) {
+      int timestamp = generation * points_per_generation + i;
+      batch.push_back({42, timestamp, value_at(timestamp)});
+    }
     db->write_batch(batch);
     db->checkpoint();
+    auto event = db->metrics().maintenance_profile.checkpoints.back();
+    assert(event.writes[SegmentBlockData].calls > 1);
+    assert(event.writes[SegmentBlockData].calls < 17);  // 16 full blocks and one tail
   }
   auto metrics = db->metrics();
   assert(metrics.completed_flushes == 2);
@@ -33,11 +44,11 @@ int main() {
   assert(metrics.checkpoint_segment_read_bytes == 0);
   db.reset();
   db = DB::open(dir.string());
-  auto cursor = db->scan({42}, 0, 2000);
+  auto cursor = db->scan({42}, 0, 2 * points_per_generation);
   Point point;
   int index = 0;
-  while (cursor->next(point)) { assert(point.timestamp == index && point.value == double(index)); ++index; }
-  assert(index == 2000);
+  while (cursor->next(point)) { assert(point.timestamp == index && point.value == value_at(index)); ++index; }
+  assert(index == 2 * points_per_generation);
   cursor->close();
   db.reset();
 

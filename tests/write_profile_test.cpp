@@ -48,7 +48,9 @@ int main() {
     assert(checkpoint.writes[SegmentBlockIndex].calls==1);
     assert(checkpoint.writes[SegmentHeader].calls==2);
 
-    assert(metrics.maintenance_profile.flush_segment_write_calls[0]==4);
+    assert(checkpoint.writes[SegmentBlockData].calls==1);
+    assert(metrics.maintenance_profile.flush_segment_write_calls[0]==1);
+    assert(metrics.maintenance_profile.flush_segment_write_bytes[0]==checkpoint.writes[SegmentBlockData].bytes);
     assert(metrics.maintenance_profile.flush_segment_write_calls[1]==1);
     assert(metrics.maintenance_profile.flush_segment_write_calls[2]==1);
     for(size_t i=0;i<3;++i)assert(metrics.maintenance_profile.flush_segment_write_bytes[i]>0);
