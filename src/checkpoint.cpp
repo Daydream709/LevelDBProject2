@@ -156,13 +156,83 @@ void remove_obsolete_segments(const std::string& directory,const std::vector<Seg
  if(removed){sync_directory(directory);fault("segment_gc_after_dirsync");}
 }
 
-void rotate_wal(State& s,Version version,off_t wal_cut){
- fault("wal_rotate_before_create");auto tmp=s.directory+"/WAL.tmp",path=s.directory+"/WAL";int fd=::open(tmp.c_str(),O_CREAT|O_TRUNC|O_RDWR|O_APPEND|O_CLOEXEC,0644);if(fd<0)sysfail("create rotated WAL");
- try{std::vector<uint8_t> marker;u32(marker,magic);u32(marker,8);u64(marker,version);u32(marker,3);u32(marker,crc(marker.data(),marker.size()));u64(marker,version);u32(marker,crc(marker.data(),marker.size()));checkpoint_write(s,fd,marker.data(),marker.size(),RotatedWal);
-  struct stat wal_stat;if(fstat(s.fd,&wal_stat)<0)sysfail("stat WAL for rotation");if(wal_stat.st_size<wal_cut)fail("WAL shrank during checkpoint");std::vector<uint8_t> chunk(65536);for(off_t pos=wal_cut;pos<wal_stat.st_size;){size_t n=size_t(std::min<off_t>(off_t(chunk.size()),wal_stat.st_size-pos));if(read_at(s.fd,chunk.data(),n,pos)!=n)fail("short WAL read during rotation");checkpoint_write(s,fd,chunk.data(),n,RotatedWal);pos+=off_t(n);}
-  fault("wal_rotate_after_copy");fault("wal_rotate_before_sync");if(fsync_once(fd)<0)sysfail("sync rotated WAL");fault("wal_rotate_after_sync");fault("wal_rotate_before_rename");if(::rename(tmp.c_str(),path.c_str())<0)sysfail("install rotated WAL");fault("wal_rotate_after_rename");sync_directory(s.directory);fault("wal_rotate_after_dirsync");int previous=s.fd;s.fd=fd;fd=-1;++s.wal_generation;::close(previous);
- }catch(...){if(fd>=0)::close(fd);throw;}
-}
+class WalRotation {
+ State& state_;
+ Version version_;
+ off_t copied_end_;
+ uint64_t generation_;
+ std::string temporary_;
+ int fd_=-1;
+
+ off_t wal_size() const {
+  struct stat st;
+  if(fstat(state_.fd,&st)<0)sysfail("stat WAL for rotation");
+  if(st.st_size<copied_end_)fail("WAL shrank during checkpoint");
+  return st.st_size;
+ }
+ void open_output(){
+  fault("wal_rotate_before_create");
+  fd_=::open(temporary_.c_str(),O_CREAT|O_TRUNC|O_RDWR|O_APPEND|O_CLOEXEC,0644);
+  if(fd_<0)sysfail("create rotated WAL");
+  std::vector<uint8_t> marker;
+  u32(marker,magic);u32(marker,8);u64(marker,version_);u32(marker,3);
+  u32(marker,crc(marker.data(),marker.size()));u64(marker,version_);
+  u32(marker,crc(marker.data(),marker.size()));
+  checkpoint_write(state_,fd_,marker.data(),marker.size(),RotatedWal);
+ }
+ void copy_to(off_t end){
+  std::array<uint8_t,65536> chunk;
+  while(copied_end_<end){
+   size_t size=size_t(std::min<off_t>(end-copied_end_,off_t(chunk.size())));
+   if(read_at(state_.fd,chunk.data(),size,copied_end_)!=size)fail("short WAL read during rotation");
+   checkpoint_write(state_,fd_,chunk.data(),size,RotatedWal);
+   copied_end_+=off_t(size);
+  }
+ }
+ public:
+ WalRotation(State& s,Version version,off_t wal_cut):
+  state_(s),version_(version),copied_end_(wal_cut),generation_(s.wal_generation),temporary_(s.directory+"/WAL.tmp"){}
+ ~WalRotation(){if(fd_>=0){::close(fd_);::unlink(temporary_.c_str());}}
+ void prepare(){
+  off_t stable_end;
+  {
+   std::lock_guard<std::mutex> lock(state_.mu);
+   if(state_.failed)fail("WAL failed during flush; reopen required");
+   if(state_.recovery_wal_cut>=0)return;
+   stable_end=wal_size();
+   // Pending groups have immutable encoded sizes, but may still be appending.
+   // Deduct their full sizes to get a lower bound on the committed prefix.
+   for(size_t i=0;i<state_.commits_pending;++i){
+    size_t bytes=state_.pending_groups[i]->wal_bytes;
+    if(bytes>=uint64_t(stable_end-copied_end_))return;
+    stable_end-=off_t(bytes);
+   }
+  }
+  if(stable_end==copied_end_)return;
+  // flush_mu pins the descriptor. Later commits can only append past this boundary.
+  open_output();
+  copy_to(stable_end);
+#ifdef TSDB_FAULT_INJECTION
+  if(const char* notice=std::getenv("TSDB_TEST_WAL_PRECOPY_NOTIFY_FD")){
+   const char* resume=std::getenv("TSDB_TEST_WAL_PRECOPY_RESUME_FD");char byte='x';
+   if(!resume||::write(std::atoi(notice),&byte,1)!=1||::read(std::atoi(resume),&byte,1)!=1)fail("WAL precopy pause failed");
+  }
+#endif
+ }
+ // All pending commits have drained and both the state and WAL locks are held.
+ void finish(){
+  if(state_.wal_generation!=generation_)fail("WAL generation changed during checkpoint");
+  if(fd_<0)open_output();
+  copy_to(wal_size());
+  fault("wal_rotate_after_copy");fault("wal_rotate_before_sync");
+  if(fsync_once(fd_)<0)sysfail("sync rotated WAL");
+  fault("wal_rotate_after_sync");fault("wal_rotate_before_rename");
+  auto path=state_.directory+"/WAL";
+  if(::rename(temporary_.c_str(),path.c_str())<0)sysfail("install rotated WAL");
+  fault("wal_rotate_after_rename");sync_directory(state_.directory);fault("wal_rotate_after_dirsync");
+  int previous=state_.fd;state_.fd=fd_;fd_=-1;++state_.wal_generation;::close(previous);
+ }
+};
 
 struct Running {
  State& state;
@@ -333,17 +403,33 @@ void DB::checkpoint(){
    try{auto info=publish_watermark_index(s.directory,watermark_path,old_fd,old_high_count,version,high_snapshot.entries);new_high_count=size_t(info.count);watermark_published=true;if(old_fd>=0)::close(old_fd);}catch(...){if(old_fd>=0)::close(old_fd);throw;}}
   new_watermark_fd=::open(watermark_path.c_str(),O_RDONLY|O_CLOEXEC);if(new_watermark_fd<0)sysfail("open new watermark index");
   profile_call(s,false,ManifestPublish,[&]{publish_manifest(s,"checkpoint",version,has_cutoff,cutoff,next_id,replacement,new_high_count,manifest_attempted);});
+  WalRotation rotation(s,version,wal_cut);
+  rotation.prepare();
   {
    std::unique_lock<std::mutex> lock(s.mu);PipelineCheckpointBarrier barrier(s);s.commit_cv.wait(lock,[&]{return s.commits_pending==0||s.failed;});std::lock_guard<std::mutex> wal_lock(s.wal_mu);if(s.failed)fail("WAL failed during flush; reopen required");
    if(s.frozen.size()<frozen.size()||!std::equal(frozen.begin(),frozen.end(),s.frozen.begin()))fail("checkpoint frozen generation prefix changed; reopen required");
    fault("checkpoint_before_frozen_remove");MaintenanceSpan install(s,false,MetadataInstall);s.segments=replacement;s.checkpoint_version=version;s.checkpoint_has_cutoff=has_cutoff;s.checkpoint_cutoff=cutoff;s.checkpoint_high_count=new_high_count;int old_watermark_fd=s.watermark_fd;s.watermark_fd=new_watermark_fd;new_watermark_fd=-1;if(old_watermark_fd>=0)::close(old_watermark_fd);s.high->mark_persisted(high_snapshot.entries);s.frozen.erase(s.frozen.begin(),s.frozen.begin()+frozen.size());fault("checkpoint_after_frozen_remove");
-   profile_call(s,false,WalRotate,[&]{rotate_wal(s,version,wal_cut);});if(s.background_error.rfind("checkpoint failed:",0)==0)s.background_error.clear();durable_installed=true;++s.completed_checkpoints;++s.completed_flushes;saturating_add(s.flush_microseconds,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-operation_start).count()));saturating_add(s.flush_bytes_written,write_bytes);saturating_add(s.segment_bytes_written,write_bytes);saturating_add(s.expired_points_filtered,expired_points);s.maintenance_cv.notify_all();
+   try {
+    profile_call(s,false,WalRotate,[&]{rotation.finish();});
+   } catch(...) {
+    // A failed directory sync can leave fd referring to the replaced inode.
+    // Refuse foreground commits before releasing the final checkpoint barrier.
+    s.failed=true;
+    s.commit_cv.notify_all();
+    s.maintenance_cv.notify_all();
+    throw;
+   }
+   if(s.background_error.rfind("checkpoint failed:",0)==0)s.background_error.clear();durable_installed=true;++s.completed_checkpoints;++s.completed_flushes;saturating_add(s.flush_microseconds,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-operation_start).count()));saturating_add(s.flush_bytes_written,write_bytes);saturating_add(s.segment_bytes_written,write_bytes);saturating_add(s.expired_points_filtered,expired_points);s.maintenance_cv.notify_all();
   }
   remove_obsolete_segments(s.directory,old_segments,replacement);
   if(old_checkpoint_version){auto previous=s.directory+"/WATERMARK-"+std::to_string(old_checkpoint_version);if(::unlink(previous.c_str())<0&&errno!=ENOENT)sysfail("remove obsolete watermark");sync_directory(s.directory);}
   schedule_compaction(s);
   if(s.write_profiling){auto end=std::chrono::steady_clock::now();uint64_t elapsed=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(end-operation_start).count());s.record_checkpoint_timing(&MaintenanceProfile::checkpoint_completed,elapsed);capture.event.start_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(lock_start.time_since_epoch()).count());capture.event.lock_wait_us=lock_wait_us;capture.event.elapsed_us=elapsed;s.record_checkpoint_event(capture.event);auto start_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(operation_start.time_since_epoch()).count());auto end_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(end.time_since_epoch()).count());for(const auto& generation:frozen)s.record_generation({generation->profiling_generation_id,generation->profiling_frozen_us,start_us,end_us,generation->points.load(std::memory_order_relaxed),generation->resident_bytes.load(std::memory_order_relaxed)});}
- }catch(...){if(new_watermark_fd>=0)::close(new_watermark_fd);std::string cleanup_error;if(!manifest_attempted){cleanup_error=discard_unpublished_outputs(s.directory,outputs);if(watermark_published){if(::unlink(watermark_path.c_str())<0&&errno!=ENOENT)cleanup_error+="; cannot remove unpublished watermark";else try{sync_directory(s.directory);}catch(...){cleanup_error+="; cannot sync watermark cleanup";}}}std::lock_guard<std::mutex> lock(s.mu);if(manifest_attempted&&!durable_installed)s.failed=true;if(!cleanup_error.empty()&&s.background_error.empty())s.background_error=std::string("checkpoint failed: ")+cleanup_error;throw;}
+ }catch(...){
+#ifdef TSDB_FAULT_INJECTION
+  if(std::getenv("TSDB_TEST_PAUSE_CHECKPOINT_ERROR_CLEANUP"))pause_checkpoint_for_test();
+#endif
+  if(new_watermark_fd>=0)::close(new_watermark_fd);std::string cleanup_error;if(!manifest_attempted){cleanup_error=discard_unpublished_outputs(s.directory,outputs);if(watermark_published){if(::unlink(watermark_path.c_str())<0&&errno!=ENOENT)cleanup_error+="; cannot remove unpublished watermark";else try{sync_directory(s.directory);}catch(...){cleanup_error+="; cannot sync watermark cleanup";}}}std::lock_guard<std::mutex> lock(s.mu);if(manifest_attempted&&!durable_installed)s.failed=true;if(!cleanup_error.empty()&&s.background_error.empty())s.background_error=std::string("checkpoint failed: ")+cleanup_error;throw;}
 }
 
 void DB::compact(){
