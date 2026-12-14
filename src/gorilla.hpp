@@ -8,21 +8,46 @@
 #include <limits>
 
 namespace tsdb::internal {
+template<class T> inline uint64_t gorilla_bits(const T& value) {
+ static_assert(sizeof(T)==sizeof(uint64_t));
+ uint64_t bits;std::memcpy(&bits,&value,sizeof(bits));return bits;
+}
+
+template<class T>
+inline void append_gorilla_raw_column(std::vector<uint8_t>& out,const Item* items,
+                                      size_t count,T Item::*member) {
+ const size_t start=out.size();
+ out.resize(start+count*8);
+ for(size_t i=0;i<count;++i)put64(out.data()+start+i*8,gorilla_bits(items[i].*member));
+}
+
 // Each column is independently selected between raw and compressed encoding.
 // Header: three encoding bytes, one reserved zero, then three LE32 lengths.
 // The enclosing segment block supplies count and checksum.
 inline std::vector<uint8_t> encode_gorilla_block(const Item* items, size_t count) {
  if (!count || count > 256) fail("invalid compression block count");
- std::vector<uint8_t> raw[3], compressed[3];
- for(auto& column:raw)column.resize(count*8);
- for(size_t i=0;i<count;++i){uint64_t t,v;std::memcpy(&t,&items[i].t,8);std::memcpy(&v,&items[i].v,8);put64(raw[0].data()+i*8,t);put64(raw[1].data()+i*8,v);put64(raw[2].data()+i*8,items[i].version);}
+ const size_t raw_size=count*8;
+ std::vector<uint8_t> out;
+ // A candidate can overshoot the raw limit by at most one encoded item.
+ out.reserve(16+count*24+10);
+ out.resize(16);
+ size_t start=out.size();
+ auto finish_column=[&](unsigned index,auto member,bool valid=true){
+  if(valid&&out.size()-start<raw_size)out[index]=1;
+  else{
+   out.resize(start);
+   append_gorilla_raw_column(out,items,count,member);
+  }
+  put32(out.data()+4+index*4,uint32_t(out.size()-start));
+  start=out.size();
+ };
  // First two timestamps are stored in full; subsequent differences of
  // differences use signed two's complement. Wide arithmetic avoids overflow.
- bool time_ok=true;
- if(count>=2){
-  u64(compressed[0],get64(raw[0].data()));u64(compressed[0],get64(raw[0].data()+8));
-  BitWriter bits; __int128 previous=(__int128)items[1].t-items[0].t;
-  for(size_t i=2;i<count;++i){
+ bool time_ok=count>2;
+ if(time_ok){
+  u64(out,gorilla_bits(items[0].t));u64(out,gorilla_bits(items[1].t));
+  BitWriter bits(out); __int128 previous=(__int128)items[1].t-items[0].t;
+  for(size_t i=2;i<count&&out.size()-start<raw_size;++i){
    __int128 delta=(__int128)items[i].t-items[i-1].t, dd=delta-previous;previous=delta;
    if(dd<std::numeric_limits<int64_t>::min()||dd>std::numeric_limits<int64_t>::max()){time_ok=false;break;}
    int64_t d=(int64_t)dd;uint64_t x;std::memcpy(&x,&d,8);
@@ -32,25 +57,25 @@ inline std::vector<uint8_t> encode_gorilla_block(const Item* items, size_t count
    else if(d>=-2048&&d<=2047){bits.put(14,4);bits.put(x&4095,12);}
    else {bits.put(15,4);bits.put(x,64);}
   }
-  compressed[0].insert(compressed[0].end(),bits.bytes().begin(),bits.bytes().end());
- }else time_ok=false;
+ }
+ finish_column(0,&Item::t,time_ok);
  // Gorilla XOR: reuse an earlier significant-bit window where possible.
- u64(compressed[1],get64(raw[1].data())); BitWriter values;
+ u64(out,gorilla_bits(items[0].v)); BitWriter values(out);
  unsigned prev_leading=0,prev_trailing=0;bool have_window=false;
- for(size_t i=1;i<count;++i){uint64_t x=get64(raw[1].data()+i*8)^get64(raw[1].data()+(i-1)*8);
+ for(size_t i=1;i<count&&out.size()-start<raw_size;++i){uint64_t x=gorilla_bits(items[i].v)^gorilla_bits(items[i-1].v);
   if(!x){values.put(0,1);continue;}
   unsigned leading=unsigned(__builtin_clzll(x)),trailing=unsigned(__builtin_ctzll(x));
   values.put(1,1);
   if(have_window&&leading>=prev_leading&&trailing>=prev_trailing){values.put(0,1);values.put(x>>prev_trailing,64-prev_leading-prev_trailing);}
   else {values.put(1,1);unsigned width=64-leading-trailing;values.put(leading,6);values.put(width-1,6);values.put(x>>trailing,width);prev_leading=leading;prev_trailing=trailing;have_window=true;}
  }
- compressed[1].insert(compressed[1].end(),values.bytes().begin(),values.bytes().end());
+ finish_column(1,&Item::v);
  // Runs store an eight-byte version and one-byte run length minus one.
- for(size_t i=0;i<count;){size_t end=i+1;while(end<count&&items[end].version==items[i].version)++end;u64(compressed[2],items[i].version);compressed[2].push_back(uint8_t(end-i-1));i=end;}
- uint8_t type[3];for(int c=0;c<3;++c)type[c]=uint8_t((c!=0||time_ok)&&compressed[c].size()<raw[c].size());
- std::vector<uint8_t> out;out.reserve(16+count*24);for(auto x:type)out.push_back(x);out.push_back(0);
- for(int c=0;c<3;++c)u32(out,uint32_t(type[c]?compressed[c].size():raw[c].size()));
- for(int c=0;c<3;++c){auto& col=type[c]?compressed[c]:raw[c];out.insert(out.end(),col.begin(),col.end());}
+ for(size_t i=0;i<count&&out.size()-start<raw_size;){
+  size_t end=i+1;while(end<count&&items[end].version==items[i].version)++end;
+  u64(out,items[i].version);out.push_back(uint8_t(end-i-1));i=end;
+ }
+ finish_column(2,&Item::version);
  return out;
 }
 

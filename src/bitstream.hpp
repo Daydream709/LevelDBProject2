@@ -13,6 +13,7 @@ namespace tsdb::internal {
 // caller bounds the input size and the number of bits emitted for a block.
 class BitWriter {
  public:
+  explicit BitWriter(std::vector<uint8_t>& output) : bytes_(output) {}
   void put(uint64_t value, unsigned bits) {
     if (bits > 64) throw std::invalid_argument("bit width exceeds 64");
     while (bits) {
@@ -27,9 +28,8 @@ class BitWriter {
       bits -= take;
     }
   }
-  const std::vector<uint8_t>& bytes() const { return bytes_; }
  private:
-  std::vector<uint8_t> bytes_;
+  std::vector<uint8_t>& bytes_;
   size_t size_ = 0;
 };
 
