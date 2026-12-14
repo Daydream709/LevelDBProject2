@@ -8,7 +8,7 @@ using State=DB::State;
 namespace {
 constexpr uint32_t segment_magic=0x35475354;
 constexpr uint64_t segment_header_bytes=120,series_row_bytes=56,block_row_bytes=40;
-constexpr size_t writer_series_limit=8192;
+constexpr size_t writer_series_limit=16384;
 
 void saturating_add(uint64_t& target,uint64_t value){target=value>std::numeric_limits<uint64_t>::max()-target?std::numeric_limits<uint64_t>::max():target+value;}
 size_t compaction_bytes_at_level(size_t base,uint32_t level){size_t value=base;for(uint32_t i=0;i<level;++i){if(value>std::numeric_limits<size_t>::max()/2)return std::numeric_limits<size_t>::max();value*=2;}return value;}

@@ -109,16 +109,17 @@ int main() {
   many.compaction_trigger_files = 2;
   many.compaction_backpressure_files = 4;
   db = DB::open(dir.string(), many);
+  constexpr size_t series_count = 17000;
   std::vector<Point> many_points;
-  many_points.reserve(9000);
-  for (uint64_t series = 0; series < 9000; ++series)
+  many_points.reserve(series_count);
+  for (uint64_t series = 0; series < series_count; ++series)
     many_points.push_back({series, 0, double(series)});
   db->write_batch(many_points);
   db->checkpoint();
   assert(segment_count(dir) == 2);
   db->compact();
   assert(segment_count(dir) == 1);
-  std::vector<uint64_t> many_ids(9000);
+  std::vector<uint64_t> many_ids(series_count);
   for (uint64_t i = 0; i < many_ids.size(); ++i) many_ids[i] = i;
   auto many_cursor = db->scan(many_ids, 0, 1);
   assert(read_count(*many_cursor) == many_ids.size());
