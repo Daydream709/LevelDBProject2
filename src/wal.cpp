@@ -355,13 +355,8 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
     std::array<uint64_t,series_shards> shard_elapsed{};
     auto install_shard=[&](size_t shard){
      auto shard_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-     auto& entries=install_shards[shard];size_t begin=0;
-     while(begin<entries.size()){
-      size_t end=begin+1;while(end<entries.size()&&entries[end].id==entries[begin].id)++end;
-      if(end-begin>1){series->append_batch(entries[begin].id,entries,begin,end,&storage_memory[shard]);if(write_profiling){++install_counts[shard].batches;install_counts[shard].points+=end-begin;}}
-      else {series->append(entries[begin].id,entries[begin].item,&storage_memory[shard]);if(write_profiling)++install_counts[shard].singles;}
-      begin=end;
-     }
+     series->install_shard(shard, install_shards[shard], storage_memory[shard],
+                           write_profiling ? &install_counts[shard] : nullptr);
      if(write_profiling)shard_elapsed[shard]=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-shard_start).count());fault("install_after_shard");
     };
     if(active_shards<=1){for(size_t shard=0;shard<install_shards.size();++shard)if(!install_shards[shard].empty())install_shard(shard);}

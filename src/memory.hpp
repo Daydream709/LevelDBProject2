@@ -133,15 +133,74 @@ struct Series {
  std::vector<std::pair<uint64_t,const std::vector<Item>*>> snapshot() const {std::vector<std::pair<uint64_t,const std::vector<Item>*>> result;result.reserve(size());for(const auto& shard:shards){std::lock_guard<std::mutex> lock(shard.mu);for(const auto& entry:shard.data)result.emplace_back(entry.first,&entry.second);}return result;}
  bool position(uint64_t id,int64_t start,size_t& result) const {auto& shard=shards[shard_for(id)];std::lock_guard<std::mutex> lock(shard.mu);auto it=shard.data.find(id);if(it==shard.data.end())return false;const auto& items=it->second;result=size_t(std::lower_bound(items.begin(),items.end(),start,[](const Item& item,int64_t t){return item.t<t;})-items.begin());return true;}
  bool item(uint64_t id,size_t index,Item& result) const {auto& shard=shards[shard_for(id)];std::lock_guard<std::mutex> lock(shard.mu);auto it=shard.data.find(id);if(it==shard.data.end()||index>=it->second.size())return false;result=it->second[index];return true;}
- void append(uint64_t id,const Item& value,MemoryCharge* reserved=nullptr){auto& shard=shards[shard_for(id)];std::lock_guard<std::mutex> lock(shard.mu);auto it=shard.data.find(id);if(it==shard.data.end()){if(reserved)reserved->consume(memory_series_charge,resident_bytes);else{memory->reserve(memory_series_charge);resident_bytes.fetch_add(memory_series_charge,std::memory_order_relaxed);}it=shard.data.try_emplace(id).first;}if(reserved)reserved->consume(memory_point_charge,resident_bytes);else{memory->reserve(memory_point_charge);resident_bytes.fetch_add(memory_point_charge,std::memory_order_relaxed);}it->second.push_back(value);points.fetch_add(1,std::memory_order_relaxed);budget->points.fetch_add(1,std::memory_order_relaxed);}
- template<class Entries>void append_batch(uint64_t id,const Entries& entries,size_t begin,size_t end,MemoryCharge* reserved=nullptr){
-  const size_t count=end-begin;if(!count)return;auto& shard=shards[shard_for(id)];std::lock_guard<std::mutex> lock(shard.mu);auto it=shard.data.find(id);
-  if(it==shard.data.end()){if(reserved)reserved->consume(memory_series_charge,resident_bytes);else{memory->reserve(memory_series_charge);resident_bytes.fetch_add(memory_series_charge,std::memory_order_relaxed);}it=shard.data.try_emplace(id).first;}
-  if(count>std::numeric_limits<size_t>::max()/memory_point_charge)fail("series point memory estimate overflow");const size_t point_bytes=count*memory_point_charge;if(reserved)reserved->consume(point_bytes,resident_bytes);else{memory->reserve(point_bytes);resident_bytes.fetch_add(point_bytes,std::memory_order_relaxed);}
-  auto& values=it->second;if(count>values.max_size()-values.size())fail("series point vector size overflow");const size_t needed=values.size()+count;
-  if(values.capacity()<needed){size_t capacity=values.capacity();if(capacity<=values.max_size()/2)capacity*=2;else capacity=values.max_size();if(capacity<needed)capacity=needed;values.reserve(capacity);}
-  for(size_t i=begin;i<end;++i)values.push_back(entries[i].item);
-  points.fetch_add(count,std::memory_order_relaxed);budget->points.fetch_add(count,std::memory_order_relaxed);
+ void append(uint64_t id, const Item& value) {
+  auto& shard = shards[shard_for(id)];
+  std::lock_guard<std::mutex> lock(shard.mu);
+  auto it = shard.data.find(id);
+  if (it == shard.data.end()) {
+   memory->reserve(memory_series_charge);
+   resident_bytes.fetch_add(memory_series_charge, std::memory_order_relaxed);
+   it = shard.data.try_emplace(id).first;
+  }
+  memory->reserve(memory_point_charge);
+  resident_bytes.fetch_add(memory_point_charge, std::memory_order_relaxed);
+  it->second.push_back(value);
+  points.fetch_add(1, std::memory_order_relaxed);
+  budget->points.fetch_add(1, std::memory_order_relaxed);
+ }
+
+ template<class Entries, class Counts>
+ void install_shard(size_t index, const Entries& entries, MemoryCharge& reserved, Counts* counts) {
+  auto& shard = shards[index];
+  std::lock_guard<std::mutex> lock(shard.mu);
+  // Transfer only charges for completed insertions, including on allocation failure.
+  struct Installed {
+   Series& generation;
+   MemoryCharge& reserved;
+   size_t bytes = 0;
+   size_t points = 0;
+   ~Installed() {
+    reserved.bytes -= bytes;
+    generation.resident_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    generation.points.fetch_add(points, std::memory_order_relaxed);
+    generation.budget->points.fetch_add(points, std::memory_order_relaxed);
+   }
+  } installed{*this, reserved};
+  if (entries.size() > reserved.bytes / memory_point_charge)
+   fail("insufficient point reservation");
+  size_t series_bytes = reserved.bytes - entries.size() * memory_point_charge;
+
+  for (size_t begin = 0; begin < entries.size();) {
+   const uint64_t id = entries[begin].id;
+   size_t end = begin + 1;
+   while (end < entries.size() && entries[end].id == id) ++end;
+   const size_t count = end - begin;
+   auto [it, inserted] = shard.data.try_emplace(id);
+   if (inserted) {
+    if (series_bytes < memory_series_charge) fail("insufficient series reservation");
+    series_bytes -= memory_series_charge;
+    installed.bytes += memory_series_charge;
+   }
+   auto& values = it->second;
+   if (count > values.max_size() - values.size()) fail("series point vector size overflow");
+   const size_t needed = values.size() + count;
+   if (values.capacity() < needed) {
+    const size_t capacity = values.capacity();
+    const size_t grown = capacity <= values.max_size() / 2 ? capacity * 2 : capacity;
+    values.reserve(std::max({needed, grown, size_t{2}}));
+   }
+   for (size_t i = begin; i < end; ++i) values.push_back(entries[i].item);
+   installed.points += count;
+   installed.bytes += count * memory_point_charge;
+   if (counts) {
+    if (count == 1) ++counts->singles;
+    else {
+     ++counts->batches;
+     counts->points += count;
+    }
+   }
+   begin = end;
+  }
  }
  template<class F>void for_each(F&& visit) const {for(const auto& shard:shards){std::lock_guard<std::mutex> lock(shard.mu);for(const auto& entry:shard.data)visit(entry.first,entry.second);}}
  template<class F>bool visit(uint64_t id,F&& callback) const {auto& shard=shards[shard_for(id)];std::lock_guard<std::mutex> lock(shard.mu);auto it=shard.data.find(id);if(it==shard.data.end())return false;callback(it->second);return true;}
