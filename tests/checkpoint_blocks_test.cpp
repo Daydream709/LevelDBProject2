@@ -14,9 +14,57 @@ template<class F> static bool fails(F&& function) {
   return false;
 }
 
+static void check_compaction_reads(const fs::path& dir, bool small_budget) {
+  Options options;
+  options.background_maintenance = false;
+  options.compaction_trigger_files = 2;
+  if (small_budget) {
+    options.max_memory_bytes = 12 * 1024 * 1024;
+    options.high_watermark_cache_bytes = 1024 * 1024;
+    options.segment_index_cache_bytes = 1024 * 1024;
+    options.segment_block_cache_bytes = 1024 * 1024;
+  }
+  auto db = DB::open(dir.string(), options);
+  constexpr int count = 16387;
+  auto value_at = [](uint64_t t) { return double(t * 0x9e3779b97f4a7c15ULL); };
+  for (int generation = 0; generation < 2; ++generation) {
+    std::vector<Point> batch;
+    for (int i = 0; i < count; ++i) {
+      int t = generation * count + i;
+      batch.push_back({42, t, value_at(t)});
+    }
+    db->write_batch(batch);
+    db->checkpoint();
+  }
+  db->compact();
+  const auto metrics = db->metrics();
+  assert(metrics.completed_compactions == 1);
+  // Each input spans multiple windows and ends with a partial block.
+  constexpr size_t window = 64 * 1024;
+  assert(metrics.checkpoint_segment_read_bytes > 2 * window);
+  if (small_budget) {
+    assert(metrics.checkpoint_segment_read_requests == 2 * ((count + 255) / 256));
+  } else {
+    assert(metrics.checkpoint_segment_read_requests > 2);
+    assert(metrics.checkpoint_segment_read_requests * window >= metrics.checkpoint_segment_read_bytes);
+    assert(metrics.checkpoint_segment_read_requests * window < metrics.checkpoint_segment_read_bytes + 2 * window);
+  }
+  db.reset();
+  db = DB::open(dir.string(), options);
+  auto cursor = db->scan({42}, 0, 2 * count);
+  Point point;
+  for (int t = 0; t < 2 * count; ++t) {
+    assert(cursor->next(point));
+    assert(point.timestamp == t && point.value == value_at(t));
+  }
+  assert(!cursor->next(point));
+}
+
 int main() {
   auto root = fs::temp_directory_path() / ("tsdb-blocks-" + std::to_string(getpid()));
   fs::remove_all(root);
+  check_compaction_reads(root / "prefetch", false);
+  check_compaction_reads(root / "fallback", true);
   auto dir = root / "normal";
   Options profiled;
   profiled.write_profiling = true;

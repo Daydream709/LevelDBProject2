@@ -58,17 +58,43 @@ bool Segment::find_disk_index_from(uint64_t id,SegmentEntry& entry,uint64_t& nex
  entry=item.second;++next;return true;
 }
 
-size_t Segment::read_block(const SegmentEntry& entry,uint64_t local_block,std::array<Item,block_points>& out,uint64_t* requests,uint64_t* bytes) const {
+const uint8_t* CompactionReadWindow::read(int fd,uint64_t data_end,const SegmentBlock& block,uint64_t* requests,uint64_t* bytes){
+ // Keep the prefix of a block that straddles two reads and fetch only the missing suffix.
+ size_t kept=0;
+ if(block.offset>=offset&&block.offset-offset<valid){
+  const size_t pos=size_t(block.offset-offset);
+  kept=valid-pos;
+  if(kept>=block.payload)return data.data()+pos;
+  std::memmove(data.data(),data.data()+pos,kept);
+ }
+ offset=block.offset;
+ valid=size_t(std::min<uint64_t>(data.size(),data_end-offset));
+ const size_t got=read_at(fd,data.data()+kept,valid-kept,off_t(offset+kept));
+ if(requests)++*requests;
+ if(bytes)*bytes+=got;
+ if(got!=valid-kept)fail("truncated segment column block");
+ return data.data();
+}
+
+size_t Segment::read_block(const SegmentEntry& entry,uint64_t local_block,std::array<Item,block_points>& out,uint64_t* requests,uint64_t* bytes,CompactionReadWindow* window) const {
  if(local_block>=entry.block_count)fail("segment block index out of bounds");
  const auto block=read_block_index(entry.first_block+local_block);
  if(!block.count||block.count>block_points)fail("invalid segment block size");
- std::array<uint8_t,24+block_points*24> raw{};size_t length=block.payload;
- if(length<24||length>raw.size())fail("invalid segment block length");
- size_t got=read_at(fd,raw.data(),length,off_t(block.offset));
- if(requests)++*requests;if(bytes)*bytes+=got;
- if(got!=length)fail("truncated segment column block");
- if(get32(raw.data())!=block.count||get32(raw.data()+4)!=block.checksum||crc(raw.data()+8,length-8)!=block.checksum)fail("segment block checksum error");
- decode_gorilla_block(raw.data()+8,length-8,block.count,out.data());
+ std::array<uint8_t,24+block_points*24> scratch;
+ const size_t length=block.payload;
+ if(length<24||length>scratch.size())fail("invalid segment block length");
+ const uint8_t* raw;
+ if(window&&length<=window->data.size()){
+  raw=window->read(fd,series_offset,block,requests,bytes);
+ }else{
+  const size_t got=read_at(fd,scratch.data(),length,off_t(block.offset));
+  if(requests)++*requests;
+  if(bytes)*bytes+=got;
+  if(got!=length)fail("truncated segment column block");
+  raw=scratch.data();
+ }
+ if(get32(raw)!=block.count||get32(raw+4)!=block.checksum||crc(raw+8,length-8)!=block.checksum)fail("segment block checksum error");
+ decode_gorilla_block(raw+8,length-8,block.count,out.data());
  int64_t previous=0;
  for(size_t i=0;i<block.count;++i){
   auto& item=out[i];

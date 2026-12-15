@@ -19,10 +19,16 @@ namespace tsdb::internal {
 struct Item { int64_t t; double v; Version version; };
 struct MemoryBudget {
  std::atomic<size_t> used{0};size_t maximum=0;std::function<void(size_t)> reclaim;
+ bool try_reserve(size_t bytes){
+  size_t old=used.load(std::memory_order_relaxed);
+  for(;;){
+   if(old>maximum||bytes>maximum-old)return false;
+   if(used.compare_exchange_weak(old,old+bytes,std::memory_order_relaxed))return true;
+  }
+ }
  void reserve(size_t bytes){
-  auto attempt=[&]{size_t old=used.load(std::memory_order_relaxed);for(;;){if(old>maximum||bytes>maximum-old)return false;if(used.compare_exchange_weak(old,old+bytes,std::memory_order_relaxed))return true;}};
-  if(attempt())return;
-  if(bytes<=maximum&&reclaim){size_t current=used.load(std::memory_order_relaxed);reclaim(current<=maximum-bytes?0:current-(maximum-bytes));if(attempt())return;}
+  if(try_reserve(bytes))return;
+  if(bytes<=maximum&&reclaim){size_t current=used.load(std::memory_order_relaxed);reclaim(current<=maximum-bytes?0:current-(maximum-bytes));if(try_reserve(bytes))return;}
   fail("memory byte budget exceeded; close cursors or checkpoint, then retry");
  }
  void release(size_t bytes){used.fetch_sub(bytes,std::memory_order_relaxed);}
@@ -33,6 +39,10 @@ struct MemoryCharge {
  MemoryCharge(MemoryCharge&& other) noexcept:budget(std::move(other.budget)),bytes(other.bytes){other.bytes=0;}
  MemoryCharge& operator=(MemoryCharge&& other) noexcept {if(this!=&other){if(budget&&bytes)budget->release(bytes);budget=std::move(other.budget);bytes=other.bytes;other.bytes=0;}return *this;}
  void acquire(std::shared_ptr<MemoryBudget> b,size_t n){if(n){b->reserve(n);budget=std::move(b);bytes=n;}}
+ bool try_acquire(std::shared_ptr<MemoryBudget> b,size_t n){
+  if(!b->try_reserve(n))return false;
+  budget=std::move(b);bytes=n;return true;
+ }
  void reserve_more(std::shared_ptr<MemoryBudget> b,size_t n){if(!n)return;if(!budget)budget=std::move(b);else if(budget!=b)fail("memory reservation budget mismatch");budget->reserve(n);bytes+=n;}
  void consume(size_t n,std::atomic<size_t>& target){if(n>bytes)fail("memory reservation underflow");bytes-=n;target.fetch_add(n,std::memory_order_relaxed);}
  void release(size_t n){if(n>bytes)fail("memory reservation release underflow");bytes-=n;if(budget)budget->release(n);}

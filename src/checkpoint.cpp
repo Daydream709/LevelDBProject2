@@ -1,6 +1,7 @@
 #include "state.hpp"
 #include "gorilla.hpp"
 #include "watermark.hpp"
+#include <new>
 
 namespace tsdb {
 using namespace internal;
@@ -304,6 +305,17 @@ bool compact_once(State& s){
   workspace.acquire(s.memory,workspace_bytes);
   fault("compaction_before_merge");pause_compaction_for_test();
   { MaintenanceSpan merge(s,true,PrepareMerge);
+  // One window per input, reused across series. Skip speculative reads under pressure.
+  MemoryCharge read_charge;
+  std::unique_ptr<CompactionReadWindow[]> read_windows;
+  if(inputs.size()<=s.memory->maximum/128/sizeof(CompactionReadWindow)&&
+     s.memory->used.load(std::memory_order_relaxed)<s.memory->maximum/2){
+   const size_t bytes=inputs.size()*sizeof(CompactionReadWindow);
+   if(read_charge.try_acquire(s.memory,bytes)){
+    read_windows.reset(new(std::nothrow) CompactionReadWindow[inputs.size()]);
+    if(!read_windows)read_charge.release(bytes);
+   }
+  }
   struct IndexCursor{size_t source=0,index=0;std::pair<uint64_t,SegmentEntry> value;};auto index_greater=[](const IndexCursor& a,const IndexCursor& b){return a.value.first>b.value.first;};std::vector<IndexCursor> index_heap;index_heap.reserve(inputs.size());for(size_t i=0;i<inputs.size();++i)if(inputs[i].segment->series_count)index_heap.push_back({i,0,inputs[i].segment->read_series_index(0)});std::make_heap(index_heap.begin(),index_heap.end(),index_greater);
   std::unique_ptr<SegmentWriter> writer;auto append_output=[&](uint64_t id,const Item& item){if(!writer)writer=std::make_unique<SegmentWriter>(s,selected_window,output_level,true,output_target);writer->append(id,item);if(writer->should_roll()){outputs.push_back(writer->finish());writer.reset();}};
   while(!index_heap.empty()){
@@ -311,14 +323,32 @@ bool compact_once(State& s){
    auto advance_index=[&](IndexCursor cursor){size_t next=cursor.index+1;if(next<inputs[cursor.source].segment->series_count){index_heap.push_back({cursor.source,next,inputs[cursor.source].segment->read_series_index(next)});std::push_heap(index_heap.begin(),index_heap.end(),index_greater);}};
    advance_index(first);
    while(!index_heap.empty()&&index_heap.front().value.first==id){std::pop_heap(index_heap.begin(),index_heap.end(),index_greater);auto cursor=index_heap.back();index_heap.pop_back();same.push_back(cursor);advance_index(cursor);}
-   struct Source {const Segment* segment=nullptr;SegmentEntry entry{};uint64_t position=0,block_start=0;size_t block_count=0;std::array<Item,Segment::block_points> cache{};};
+   struct Source {const Segment* segment=nullptr;CompactionReadWindow* window=nullptr;SegmentEntry entry{};uint64_t position=0,block_start=0;size_t block_count=0;std::array<Item,Segment::block_points> cache{};};
    struct PointHead {uint64_t source=0;Item item{};};auto point_greater=[](const PointHead& a,const PointHead& b){return a.item.t>b.item.t;};std::vector<Source> sources;sources.reserve(same.size());std::vector<PointHead> heap;heap.reserve(same.size());
-   for(const auto& cursor:same){const auto& ref=inputs[cursor.source];Source source;source.segment=ref.segment.get();source.entry=cursor.value.second;source.block_count=profile_call(s,true,ReadDecode,[&]{return source.segment->read_block(source.entry,0,source.cache,&read_requests,&read_bytes);});source.position=0;source.block_start=0;heap.push_back({sources.size(),source.cache[0]});sources.push_back(std::move(source));}
+   auto load_block=[&](Source& source){
+    const uint64_t block=source.position/Segment::block_points;
+    source.block_count=profile_call(s,true,ReadDecode,[&]{
+     return source.segment->read_block(source.entry,block,source.cache,&read_requests,&read_bytes,source.window);
+    });
+    source.block_start=block*Segment::block_points;
+   };
+   for(const auto& cursor:same){
+    Source& source=sources.emplace_back();
+    source.segment=inputs[cursor.source].segment.get();
+    if(read_windows)source.window=&read_windows[cursor.source];
+    source.entry=cursor.value.second;
+    load_block(source);
+    heap.push_back({sources.size()-1,source.cache[0]});
+   }
    std::make_heap(heap.begin(),heap.end(),point_greater);int64_t previous_time=std::numeric_limits<int64_t>::min();bool have_previous=false;
    while(!heap.empty()){
     std::pop_heap(heap.begin(),heap.end(),point_greater);auto head=heap.back();heap.pop_back();auto& source=sources[head.source];if(have_previous&&head.item.t==previous_time)fail("duplicate timestamp found during compaction");previous_time=head.item.t;have_previous=true;
     if(!has_cutoff||head.item.t>=cutoff)append_output(id,head.item);else ++expired;
-    ++source.position;if(source.position<source.entry.count){uint64_t block=source.position/Segment::block_points;if(source.position-source.block_start>=source.block_count){source.block_count=profile_call(s,true,ReadDecode,[&]{return source.segment->read_block(source.entry,block,source.cache,&read_requests,&read_bytes);});source.block_start=block*Segment::block_points;}Item next=source.cache[size_t(source.position-source.block_start)];heap.push_back({head.source,next});std::push_heap(heap.begin(),heap.end(),point_greater);}
+    if(++source.position==source.entry.count)continue;
+    if(source.position-source.block_start>=source.block_count)load_block(source);
+    const auto& next=source.cache[size_t(source.position-source.block_start)];
+    heap.push_back({head.source,next});
+    std::push_heap(heap.begin(),heap.end(),point_greater);
    }
   }
   if(writer){outputs.push_back(writer->finish());writer.reset();}for(const auto& ref:outputs)saturating_add(output_bytes,ref.segment->file_bytes);fault("compaction_after_merge"); } if(!expiration_cleanup&&outputs.size()>=inputs.size())fail("compaction did not reduce the segment file count");

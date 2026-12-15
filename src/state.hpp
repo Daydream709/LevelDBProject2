@@ -47,6 +47,12 @@ using internal::get32;
 using internal::get64;
 using internal::crc;
 using namespace internal;
+struct CompactionReadWindow {
+ std::array<uint8_t,64*1024> data;
+ size_t valid=0;
+ uint64_t offset=0;
+ const uint8_t* read(int fd,uint64_t data_end,const SegmentBlock& block,uint64_t* requests,uint64_t* bytes);
+};
 struct Segment {
  static constexpr size_t block_points=256;
  int fd=-1;uint64_t file_id=0;int64_t window_id=0,time_window_ticks=0,min_timestamp=0,max_timestamp=0;Version min_version=0,max_version=0;uint64_t file_bytes=0;
@@ -56,7 +62,7 @@ struct Segment {
  SegmentBlock read_block_index(uint64_t row) const;
  bool find_disk_index(uint64_t id,SegmentEntry& entry) const;
  bool find_disk_index_from(uint64_t id,SegmentEntry& entry,uint64_t& next,IndexPageCursor& cursor) const;
- size_t read_block(const SegmentEntry&,uint64_t,std::array<Item,block_points>&,uint64_t* requests=nullptr,uint64_t* bytes=nullptr) const;
+ size_t read_block(const SegmentEntry&,uint64_t,std::array<Item,block_points>&,uint64_t* requests=nullptr,uint64_t* bytes=nullptr,CompactionReadWindow* window=nullptr) const;
  uint64_t lower_bound(const SegmentEntry&,int64_t,std::array<Item,block_points>&,size_t&,SegmentBlockCache* cache=nullptr,std::shared_ptr<DecodedBlock>* cached=nullptr,uint64_t* requests=nullptr,uint64_t* bytes=nullptr) const;
  template<class F>void for_each(const SegmentEntry& e,std::array<Item,block_points>& scratch,uint64_t* requests,uint64_t* bytes,F&& consume) const {
   for(uint64_t block=0;block<e.block_count;++block){size_t n=read_block(e,block,scratch,requests,bytes);for(size_t i=0;i<n;++i)consume(scratch[i]);}
