@@ -185,13 +185,44 @@ struct DB::State {
  };
  // All resources that must survive while a WAL group is in flight belong to
  // the group rather than to the admission queue or to an individual request.
+ // One bounded table per in-flight group. The request owns its BatchSeries
+ // array until the group leaves pending_groups and returns to the caller.
+ class PendingHigh {
+  std::vector<const BatchSeries*> slots;
+  size_t used = 0;
+  size_t index(uint64_t id) const {
+   uint64_t hash = id ^ (id >> 33);
+   hash *= 0xff51afd7ed558ccdULL;
+   hash ^= hash >> 33;
+   size_t pos = size_t(hash) & (slots.size() - 1);
+   while (slots[pos] && slots[pos]->id != id) pos = (pos + 1) & (slots.size() - 1);
+   return pos;
+  }
+ public:
+  void reserve(size_t upper) {
+   // At most four pointer slots per admitted point, covered by request_memory.
+   size_t capacity = 1;
+   while (capacity < 2 * upper) capacity *= 2;
+   slots.resize(capacity);
+  }
+  size_t size() const { return used; }
+  const BatchSeries* find(uint64_t id) const { return slots[index(id)]; }
+  void update(const BatchSeries& entry, std::vector<uint64_t>& ids) {
+   auto& slot = slots[index(entry.id)];
+   if (!slot) {
+    ids.push_back(entry.id);
+    ++used;
+   }
+   slot = &entry;
+  }
+ };
  struct CommitGroup {
   struct Prepared {Request* request;uint8_t type;Version version;std::vector<uint8_t> payload;};
   struct InstallItem {uint64_t id;Item item;};
   std::vector<Prepared> prepared;
   std::vector<uint8_t> wal;
   std::vector<uint64_t> watermark_ids;
-  std::unordered_map<uint64_t,int64_t> pending_high;
+  PendingHigh pending_high;
   std::array<std::vector<InstallItem>,series_shards> install_shards;
   MemoryCharge wal_memory,install_memory;
   std::array<MemoryCharge,series_shards> storage_memory;
@@ -218,7 +249,12 @@ struct DB::State {
   pending_groups[--commits_pending]=nullptr;
  }
  bool lookup_pending_high(uint64_t id,int64_t& value) const {
-  for(size_t i=commits_pending;i>0;--i){auto it=pending_groups[i-1]->pending_high.find(id);if(it!=pending_groups[i-1]->pending_high.end()){value=it->second;return true;}}
+  for (size_t i = commits_pending; i > 0; --i) {
+   if (auto* entry = pending_groups[i - 1]->pending_high.find(id)) {
+    value = entry->last;
+    return true;
+   }
+  }
   return false;
  }
  uint64_t profile_next_request=0,profile_next_group=0;

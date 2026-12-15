@@ -120,6 +120,17 @@ class WatermarkCache {
     ++dirty_;
   }
 
+  // The group index already guarantees unique IDs. A complete hit needs
+  // no eviction, so the order of the IDs does not matter.
+  bool pin_existing(const std::vector<uint64_t>& ids) {
+    for (auto id : ids) {
+      if (entries_.find(id) == entries_.end()) return false;
+    }
+    for (auto id : ids) ++entries_.find(id)->second.pins;
+    ++reservation_batches_;
+    return true;
+  }
+
   // ids must be sorted and unique. Existing clean entries in the batch are
   // protected from eviction. Reserved placeholders have no visible value;
   // abort_reservations removes them if preparation fails before WAL append.

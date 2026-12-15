@@ -167,6 +167,10 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
   for(size_t i=0;i<count;++i){++queue_requests;queue_wait_microseconds+=requests[i]->wait_us;max_queue_wait_microseconds=std::max(max_queue_wait_microseconds,requests[i]->wait_us);}
   if(failed)fail("engine poisoned; reopen required");
   prepared.reserve(count);
+  size_t series_upper = 0;
+  for (size_t i = 0; i < count; ++i) series_upper += requests[i]->batch_series.size();
+  pending_high.reserve(series_upper);
+  watermark_ids.reserve(series_upper);
   Version pending_version=commits_pending?pending_groups[commits_pending-1]->last_version:version;bool pending_has_cutoff=has_cutoff;int64_t pending_cutoff=cutoff;size_t reserved_points=0,reserved_series=0;bool expiration_changed=false;
   auto reject=[](Request* req,const char* reason){req->error=std::make_exception_ptr(std::runtime_error(reason));};auto validation_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
   for(size_t r=0;r<count;++r){auto* req=requests[r];
@@ -189,19 +193,31 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
     wait_checkpoint_barrier();
     if(req->error)continue;
     if(pending_version==std::numeric_limits<Version>::max()){reject(req,"commit version exhausted");continue;}
-    bool valid=true;size_t new_series=0;
+    bool valid=true;size_t new_series=0, additional=0;
     auto watermark_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-    for(const auto& entry:req->batch_series){auto pending_it=pending_high.find(entry.id);int64_t old=0;bool exists=pending_it==pending_high.end()&&(lookup_pending_high(entry.id,old)||lookup_high(entry.id,old));
-     if((pending_has_cutoff&&entry.first<pending_cutoff)||(pending_it!=pending_high.end()&&entry.first<=pending_it->second)||(exists&&entry.first<=old)){valid=false;break;}
-     if(!exists&&pending_it==pending_high.end())++new_series;
+    for (const auto& entry : req->batch_series) {
+     const auto* prior = pending_high.find(entry.id);
+     int64_t old = 0;
+     bool exists = false;
+     if (prior) {
+      old = prior->last;
+      exists = true;
+     } else {
+      ++additional;
+      exists = lookup_pending_high(entry.id, old) || lookup_high(entry.id, old);
+      if (!exists) ++new_series;
+     }
+     if ((pending_has_cutoff && entry.first < pending_cutoff) || (exists && entry.first <= old)) {
+      valid = false;
+      break;
+     }
     }
     if(write_profiling)record_write_stage(&WriteProfileMetrics::watermark_validate,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-watermark_start).count()));
     if(!valid){reject(req,"timestamp order or expiration violation");continue;}
     size_t earlier_series=0;for(size_t i=0;i<commits_pending;++i)earlier_series+=pending_groups[i]->reserved_series;
     if(historical_series>max_series||earlier_series>max_series-historical_series||reserved_series>max_series-historical_series-earlier_series||new_series>max_series-historical_series-earlier_series-reserved_series){reject(req,"series limit exceeded");continue;}
-    size_t additional=0;for(const auto& entry:req->batch_series)if(pending_high.find(entry.id)==pending_high.end())++additional;
     if(additional>high->capacity()-std::min(high->capacity(),pending_high.size())){reject(req,"batch exceeds watermark cache capacity");continue;}
-    for(const auto& entry:req->batch_series)pending_high[entry.id]=entry.last;
+    for (const auto& entry : req->batch_series) pending_high.update(entry, watermark_ids);
     ++pending_version;reserved_points+=req->point_count;reserved_series+=new_series;req->result=pending_version;prepared.push_back({req,1,pending_version,std::move(req->payload)});
    }else{
     if(pending_has_cutoff&&req->cutoff<pending_cutoff){reject(req,"expiration cannot move backwards");continue;}
@@ -244,7 +260,7 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
   auto generation_pressure=[&](){return background_maintenance&&reserved_points&&(frozen.size()>=max_frozen_generations||pending_bytes()>max_pending_flush_bytes);};
   auto pressure_mask=[&](){return generation_backpressure_mask(reserved_points&&frozen.size()>=max_frozen_generations,false,frozen.size(),max_frozen_generations,reserved_points?pending_bytes():0,max_pending_flush_bytes,file_pressure());};
   auto max_window_files=[&](){size_t maximum=0;for(auto window:affected_windows){size_t n=directory_view->count(window);maximum=std::max(maximum,n);}return maximum;};
-  watermark_ids.reserve(pending_high.size());for(const auto& entry:pending_high)watermark_ids.push_back(entry.first);std::sort(watermark_ids.begin(),watermark_ids.end());
+  bool ids_sorted = false;
   bool waited_for_watermark=false;
  retry_pipeline_pressure:
   wait_checkpoint_barrier();
@@ -274,6 +290,11 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
   for(;;){
    if(write_shutdown)fail("database is closing");
    if(waited_for_watermark){if(failed)fail("engine poisoned; reopen required");if(!background_error.empty())fail("maintenance backpressure: "+background_error);}
+   if (high->pin_existing(watermark_ids)) break;
+   if (!ids_sorted) {
+    std::sort(watermark_ids.begin(), watermark_ids.end());
+    ids_sorted = true;
+   }
    if(high->reserve_batch(watermark_ids))break;
    if(single_sync_pipeline&&commits_pending){++write_backpressure_events;++watermark_backpressure_events;commit_cv.wait(lock,[&]{return failed||write_shutdown||commits_pending==0;});if(write_shutdown)fail("database is closing");if(failed)fail("engine poisoned; reopen required");goto retry_pipeline_pressure;}
    if(!background_maintenance)fail("watermark cache capacity exceeded; checkpoint before retry");
