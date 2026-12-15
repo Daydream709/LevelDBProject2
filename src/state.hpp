@@ -73,6 +73,36 @@ struct Segment {
 std::shared_ptr<Segment> load_segment(const std::string&,uint64_t,size_t,const std::shared_ptr<IndexBudget>&);
 std::string segment_path(const std::string&,uint64_t);
 struct SegmentRef {std::shared_ptr<Segment> segment;uint32_t level=0;};
+struct WindowEntry {
+ int64_t id=0;
+ std::vector<SegmentRef> files;
+ uint64_t bytes=0;
+ size_t index_entries=0;
+ MemoryCharge charge;
+};
+using WindowRef=std::shared_ptr<const WindowEntry>;
+
+struct SegmentDirectory {
+ std::vector<WindowRef> windows;
+ size_t file_count=0,index_entries=0,pending_bytes=0;
+ const WindowEntry* candidate=nullptr;
+ bool expiration=false;
+ MemoryCharge charge;
+
+ auto lower_bound(int64_t id) const {
+  return std::lower_bound(windows.begin(),windows.end(),id,
+      [](const WindowRef& entry,int64_t key){return entry->id<key;});
+ }
+ size_t count(int64_t id) const {
+  auto it=lower_bound(id);
+  return it!=windows.end()&&(*it)->id==id?(*it)->files.size():0;
+ }
+ std::vector<WindowRef> range(int64_t first,int64_t last) const;
+ std::vector<SegmentRef> flatten() const;
+ SegmentDirectory(const std::vector<SegmentRef>& ordered,const SegmentDirectory* previous,
+                  const std::shared_ptr<MemoryBudget>& memory,size_t trigger,bool has_cutoff,int64_t cutoff);
+};
+
 struct BatchSeries {uint64_t id;int64_t first,last;size_t payload_count=0,payload_cursor=0;};
 struct ReplayCheckpointNeeded {};
 struct Manifest {
@@ -109,7 +139,7 @@ struct DB::State {
  std::shared_ptr<MemoryBudget> memory=std::make_shared<MemoryBudget>();SegmentBlockCache segment_block_cache;IndexPageCache segment_index_cache;
  std::shared_ptr<BufferBudget> budget=std::make_shared<BufferBudget>();std::shared_ptr<IndexBudget> index_budget=std::make_shared<IndexBudget>(); size_t max_series=0; int fd=-1; int lock_fd=-1; int watermark_fd=-1; bool failed=false; Version version=0; bool has_cutoff=false; int64_t cutoff=0;
  std::string directory; std::shared_ptr<Series> series; std::vector<std::shared_ptr<Series>> frozen;
- std::unique_ptr<WatermarkCache> high;size_t historical_series=0,checkpoint_high_count=0;std::vector<SegmentRef> segments;Version checkpoint_version=0;uint64_t next_file_id=1;
+ std::unique_ptr<WatermarkCache> high;size_t historical_series=0,checkpoint_high_count=0;std::shared_ptr<const SegmentDirectory> directory_view;Version checkpoint_version=0;uint64_t next_file_id=1;
  uint64_t watermark_cache_hits=0,watermark_cache_misses=0,watermark_disk_lookups=0,watermark_backpressure_events=0;
  // During replay this is the complete prefix in the current WAL, not EOF.
  off_t recovery_wal_cut=-1;

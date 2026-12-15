@@ -36,7 +36,13 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& options) {
  struct stat initial_wal;if(fstat(s->fd,&initial_wal)<0)sysfail("stat recovery WAL");s->recovery.wal_size_bytes=uint64_t(initial_wal.st_size);
  auto checkpoint_start=std::chrono::steady_clock::now();auto manifest=load_manifest(dir,s->time_window_ticks,s->max_series,s->index_budget);
  fault("checkpoint_recovery_loaded");
- s->segments=std::move(manifest.segments);s->checkpoint_version=manifest.version;s->version=manifest.version;s->has_cutoff=manifest.has_cutoff;s->cutoff=manifest.cutoff;s->checkpoint_has_cutoff=manifest.has_cutoff;s->checkpoint_cutoff=manifest.cutoff;s->next_file_id=manifest.next_file_id;
+ std::sort(manifest.segments.begin(),manifest.segments.end(),[](const auto& a,const auto& b){
+  return std::tie(a.segment->window_id,a.segment->file_id)<std::tie(b.segment->window_id,b.segment->file_id);
+ });
+ s->directory_view=std::make_shared<SegmentDirectory>(manifest.segments,nullptr,s->memory,
+     s->compaction_trigger_files,manifest.has_cutoff,manifest.cutoff);
+ std::vector<SegmentRef>().swap(manifest.segments);
+ s->checkpoint_version=manifest.version;s->version=manifest.version;s->has_cutoff=manifest.has_cutoff;s->cutoff=manifest.cutoff;s->checkpoint_has_cutoff=manifest.has_cutoff;s->checkpoint_cutoff=manifest.cutoff;s->next_file_id=manifest.next_file_id;
  s->historical_series=manifest.high_count;s->checkpoint_high_count=manifest.high_count;
  if(s->checkpoint_version){auto index=dir+"/WATERMARK-"+std::to_string(s->checkpoint_version);s->watermark_fd=::open(index.c_str(),O_RDONLY|O_CLOEXEC);if(s->watermark_fd<0)sysfail("open watermark index");}
  const Version checkpoint_version=s->version;s->recovery.checkpoint_version=checkpoint_version;
@@ -99,13 +105,13 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& options) {
  if(torn&&ftruncate(s->fd,current_wal_offset(pos))<0)sysfail("truncate WAL tail");
  auto replay_end=std::chrono::steady_clock::now();s->recovery.wal_replay_us=std::chrono::duration_cast<std::chrono::microseconds>(replay_end-replay_start).count();
  if(!established) install_root(dir,s->time_window_ticks);
- cleanup_orphan_segment_files(dir,s->segments);
+ cleanup_orphan_segment_files(dir,s->directory_view->flatten());
  cleanup_orphan_watermarks(dir,s->checkpoint_version);
  DB* owner=db.get();
  db->worker_=std::thread([owner]{auto state=owner->state_;for(;;){std::unique_lock<std::mutex> lock(state->mu);state->background_cv.wait(lock,[&]{return state->background_requested||state->background_stop;});if(state->background_stop)break;state->background_requested=false;lock.unlock();try{owner->checkpoint();std::lock_guard<std::mutex> guard(state->mu);if(state->background_error.rfind("checkpoint failed:",0)==0)state->background_error.clear();state->maintenance_cv.notify_all();}catch(const std::exception& e){std::lock_guard<std::mutex> guard(state->mu);state->background_error=std::string("checkpoint failed: ")+e.what();state->maintenance_cv.notify_all();}catch(...){std::lock_guard<std::mutex> guard(state->mu);state->background_error="checkpoint failed: unknown exception";state->maintenance_cv.notify_all();}}});
  db->compaction_worker_=std::thread([owner]{auto state=owner->state_;for(;;){std::unique_lock<std::mutex> lock(state->mu);state->compaction_cv.wait(lock,[&]{return state->compaction_requested||state->background_stop;});if(state->background_stop)break;state->compaction_requested=false;lock.unlock();try{owner->compact();std::lock_guard<std::mutex> guard(state->mu);if(state->background_error.rfind("compaction failed:",0)==0)state->background_error.clear();state->maintenance_cv.notify_all();}catch(const std::exception& e){std::lock_guard<std::mutex> guard(state->mu);state->background_error=std::string("compaction failed: ")+e.what();state->maintenance_cv.notify_all();}catch(...){std::lock_guard<std::mutex> guard(state->mu);state->background_error="compaction failed: unknown exception";state->maintenance_cv.notify_all();}}});
  bool flush_due=false,compaction_due=false;{
-  std::lock_guard<std::mutex> lock(db->state_->mu);auto& state=*db->state_;flush_due=state.background_maintenance&&(state.series->points.load(std::memory_order_relaxed)>=state.flush_points||(state.has_cutoff&&(!state.checkpoint_has_cutoff||state.cutoff>state.checkpoint_cutoff)));std::map<int64_t,size_t> window_files;for(const auto& ref:state.segments){size_t count=++window_files[ref.segment->window_id];if(state.background_maintenance&&(count>=state.compaction_trigger_files||(state.checkpoint_has_cutoff&&ref.segment->min_timestamp<state.checkpoint_cutoff&&ref.segment->max_timestamp>=state.checkpoint_cutoff)))compaction_due=true;}if(flush_due)state.background_requested=true;if(compaction_due)state.compaction_requested=true;
+  std::lock_guard<std::mutex> lock(db->state_->mu);auto& state=*db->state_;flush_due=state.background_maintenance&&(state.series->points.load(std::memory_order_relaxed)>=state.flush_points||(state.has_cutoff&&(!state.checkpoint_has_cutoff||state.cutoff>state.checkpoint_cutoff)));compaction_due=state.background_maintenance&&state.directory_view->candidate;if(flush_due)state.background_requested=true;if(compaction_due)state.compaction_requested=true;
  }
  if(flush_due)db->state_->background_cv.notify_one();
  if(compaction_due)db->state_->compaction_cv.notify_one();

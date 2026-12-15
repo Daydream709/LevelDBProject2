@@ -253,11 +253,8 @@ struct CompactionRunning {
 
 void schedule_compaction(State& s){
  if(!s.background_maintenance)return;
- std::lock_guard<std::mutex> lock(s.mu);std::map<int64_t,size_t> windows;bool due=false;
- for(const auto& ref:s.segments){size_t count=++windows[ref.segment->window_id];if(count>=s.compaction_trigger_files)due=true;
-  if(s.checkpoint_has_cutoff&&ref.segment->min_timestamp<s.checkpoint_cutoff&&ref.segment->max_timestamp>=s.checkpoint_cutoff)due=true;
- }
- if(due&&!s.background_stop){s.compaction_requested=true;s.compaction_cv.notify_one();}
+ std::lock_guard<std::mutex> lock(s.mu);
+ if(s.directory_view->candidate&&!s.background_stop){s.compaction_requested=true;s.compaction_cv.notify_one();}
 }
 
 std::string discard_unpublished_outputs(const std::string& directory,const std::vector<SegmentRef>& outputs){
@@ -271,11 +268,14 @@ bool compact_once(State& s){
  std::lock_guard<std::mutex> compaction_lock(s.compaction_mu);std::vector<SegmentRef> inputs;int64_t selected_window=0;bool has_cutoff=false,expiration_cleanup=false;int64_t cutoff=0;uint32_t output_level=0,source_level=0;size_t input_bytes=0,input_limit=0,output_target=0;
  {
   std::lock_guard<std::mutex> lock(s.mu);if(s.failed)fail("engine poisoned; reopen required");
-  std::map<int64_t,std::vector<SegmentRef>> windows;for(const auto& ref:s.segments)windows[ref.segment->window_id].push_back(ref);
-  has_cutoff=s.checkpoint_has_cutoff;cutoff=s.checkpoint_cutoff;size_t best=0;bool best_expiration=false;
-  for(auto& [window,files]:windows){bool expiration=false;for(const auto& ref:files)if(has_cutoff&&ref.segment->min_timestamp<cutoff&&ref.segment->max_timestamp>=cutoff){expiration=true;break;}bool eligible=files.size()>=s.compaction_trigger_files||expiration;if(eligible&&(files.size()>best||(files.size()==best&&expiration&&!best_expiration))){best=files.size();best_expiration=expiration;selected_window=window;}}
-  expiration_cleanup=best_expiration;if(!best_expiration&&best<s.compaction_trigger_files)return false;
-  auto& files=windows[selected_window];std::sort(files.begin(),files.end(),[](const auto& a,const auto& b){if(a.level!=b.level)return a.level<b.level;return a.segment->file_id<b.segment->file_id;});
+  auto candidate=s.directory_view->candidate;
+  if(!candidate)return false;
+  selected_window=candidate->id;
+  has_cutoff=s.checkpoint_has_cutoff;
+  cutoff=s.checkpoint_cutoff;
+  expiration_cleanup=s.directory_view->expiration;
+  auto files=candidate->files;
+  std::sort(files.begin(),files.end(),[](const auto& a,const auto& b){if(a.level!=b.level)return a.level<b.level;return a.segment->file_id<b.segment->file_id;});
   std::vector<SegmentRef> candidates;
   if(expiration_cleanup){auto expired=std::find_if(files.begin(),files.end(),[&](const auto& ref){return ref.segment->min_timestamp<cutoff&&ref.segment->max_timestamp>=cutoff;});if(expired==files.end())return false;source_level=expired->level;candidates.push_back(*expired);for(const auto& ref:files)if(ref.level==source_level&&ref.segment->file_id!=expired->segment->file_id)candidates.push_back(ref);}
   else {
@@ -364,18 +364,42 @@ bool compact_once(State& s){
   if(writer){outputs.push_back(writer->finish());writer.reset();}for(const auto& ref:outputs)saturating_add(output_bytes,ref.segment->file_bytes);fault("compaction_after_merge"); } if(!expiration_cleanup&&outputs.size()>=inputs.size())fail("compaction did not reduce the segment file count");
   std::unordered_set<uint64_t> input_ids;for(const auto& ref:inputs)input_ids.insert(ref.segment->file_id);
   {
-   auto publication_start=s.write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};publication_lock.lock();if(s.write_profiling)running.event.publication_wait_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-publication_start).count());std::vector<SegmentRef> replacement;bool stale=false;uint64_t next_id=0;
+   auto publication_start=s.write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};publication_lock.lock();if(s.write_profiling)running.event.publication_wait_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-publication_start).count());
+   std::shared_ptr<const SegmentDirectory> previous;
+   uint64_t next_id;
    {
-    std::lock_guard<std::mutex> lock(s.mu);if(s.failed)fail("engine poisoned during compaction publication");
-    for(const auto& input:inputs){auto found=std::find_if(s.segments.begin(),s.segments.end(),[&](const auto& ref){return ref.segment->file_id==input.segment->file_id;});if(found==s.segments.end()||found->segment!=input.segment){stale=true;break;}}
-    if(!stale){replacement.reserve(s.segments.size()-inputs.size()+outputs.size());for(const auto& ref:s.segments)if(!input_ids.count(ref.segment->file_id))replacement.push_back(ref);for(const auto& ref:outputs)replacement.push_back(ref);std::sort(replacement.begin(),replacement.end(),[](const auto& a,const auto& b){if(a.segment->window_id!=b.segment->window_id)return a.segment->window_id<b.segment->window_id;return a.segment->file_id<b.segment->file_id;});next_id=s.next_file_id;}
+    std::lock_guard<std::mutex> lock(s.mu);
+    if(s.failed)fail("engine poisoned during compaction publication");
+    previous=s.directory_view;
+    next_id=s.next_file_id;
+   }
+   auto window=previous->lower_bound(selected_window);
+   bool stale=window==previous->windows.end()||(*window)->id!=selected_window;
+   if(!stale){
+    const auto& files=(*window)->files;
+    for(const auto& input:inputs){
+     if(std::none_of(files.begin(),files.end(),[&](const auto& ref){return ref.segment==input.segment;})){
+      stale=true;
+      break;
+     }
+    }
    }
    if(stale){for(const auto& ref:outputs){auto path=segment_path(s.directory,ref.segment->file_id);if(::unlink(path.c_str())<0&&errno!=ENOENT)sysfail("discard stale compaction output");}if(!outputs.empty())sync_directory(s.directory);return true;}
+   auto replacement=previous->flatten();
+   replacement.erase(std::remove_if(replacement.begin(),replacement.end(),[&](const auto& ref){
+    return input_ids.count(ref.segment->file_id);
+   }),replacement.end());
+   replacement.insert(replacement.end(),outputs.begin(),outputs.end());
+   std::sort(replacement.begin(),replacement.end(),[](const auto& a,const auto& b){
+    return std::tie(a.segment->window_id,a.segment->file_id)<std::tie(b.segment->window_id,b.segment->file_id);
+   });
+   auto next=std::make_shared<SegmentDirectory>(replacement,previous.get(),s.memory,
+       s.compaction_trigger_files,s.checkpoint_has_cutoff,s.checkpoint_cutoff);
    profile_call(s,true,ManifestPublish,[&]{publish_manifest(s,"compaction",s.checkpoint_version,s.checkpoint_has_cutoff,s.checkpoint_cutoff,next_id,replacement,s.checkpoint_high_count,manifest_attempted);});
    {
     std::lock_guard<std::mutex> lock(s.mu);if(s.failed)fail("engine poisoned during compaction publication");
-    for(const auto& input:inputs){auto found=std::find_if(s.segments.begin(),s.segments.end(),[&](const auto& ref){return ref.segment->file_id==input.segment->file_id;});if(found==s.segments.end()||found->segment!=input.segment)fail("compaction input set changed during publication");}
-    MaintenanceSpan install(s,true,MetadataInstall);s.segments=std::move(replacement);++s.completed_compactions;saturating_add(s.compaction_microseconds,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-operation_start).count()));saturating_add(s.compaction_bytes_read,read_bytes);saturating_add(s.compaction_bytes_written,output_bytes);saturating_add(s.segment_bytes_written,output_bytes);saturating_add(s.checkpoint_segment_read_requests,read_requests);saturating_add(s.checkpoint_segment_read_bytes,read_bytes);saturating_add(s.expired_points_filtered,expired);if(s.background_error.rfind("compaction failed:",0)==0)s.background_error.clear();s.maintenance_cv.notify_all();
+    if(s.directory_view!=previous)fail("compaction input set changed during publication");
+    MaintenanceSpan install(s,true,MetadataInstall);s.directory_view=std::move(next);++s.completed_compactions;saturating_add(s.compaction_microseconds,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-operation_start).count()));saturating_add(s.compaction_bytes_read,read_bytes);saturating_add(s.compaction_bytes_written,output_bytes);saturating_add(s.segment_bytes_written,output_bytes);saturating_add(s.checkpoint_segment_read_requests,read_requests);saturating_add(s.checkpoint_segment_read_bytes,read_bytes);saturating_add(s.expired_points_filtered,expired);if(s.background_error.rfind("compaction failed:",0)==0)s.background_error.clear();s.maintenance_cv.notify_all();
    }
   }
   publication_lock.unlock();
@@ -392,7 +416,7 @@ void DB::checkpoint(){
  std::unique_lock<std::mutex> publication_lock(s.checkpoint_mu);
  uint64_t lock_wait_us=0;if(s.write_profiling){lock_wait_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-lock_start).count());s.record_checkpoint_timing(&MaintenanceProfile::checkpoint_lock_wait,lock_wait_us);}
  MemoryCharge workspace;Running running(s);auto operation_start=std::chrono::steady_clock::now();CheckpointCapture capture;CaptureScope capture_scope(s.write_profiling?&capture:nullptr);
- Version version=0,old_checkpoint_version=0;size_t old_high_count=0,new_high_count=0;bool has_cutoff=false;int64_t cutoff=0;off_t wal_cut=0;std::vector<std::shared_ptr<Series>> frozen;std::vector<SegmentRef> old_segments;WatermarkCache::Snapshot high_snapshot;
+ Version version=0,old_checkpoint_version=0;size_t old_high_count=0,new_high_count=0;bool has_cutoff=false;int64_t cutoff=0;off_t wal_cut=0;std::vector<std::shared_ptr<Series>> frozen;std::shared_ptr<const SegmentDirectory> previous_view;WatermarkCache::Snapshot high_snapshot;
  {
   MaintenanceSpan freeze(s,false,FreezePrepare);std::unique_lock<std::mutex> lock(s.mu);PipelineCheckpointBarrier barrier(s);s.commit_cv.wait(lock,[&]{return s.commits_pending==0||s.failed;});if(s.failed)fail("engine poisoned; reopen required");if(s.version==0||s.checkpoint_version==s.version)return;
   fault("checkpoint_before_freeze");high_snapshot=s.high->snapshot(s.version);
@@ -434,21 +458,24 @@ void DB::checkpoint(){
    if(s.failed)fail("engine poisoned during checkpoint publication");
    if(s.frozen.size()<frozen.size()||!std::equal(frozen.begin(),frozen.end(),s.frozen.begin()))fail("checkpoint frozen generation prefix changed");
    // Compaction may have installed new files while we wrote the frozen generation.
-   old_segments=s.segments;
+   previous_view=s.directory_view;
    next_id=s.next_file_id;
   }
+  auto old_segments=previous_view->flatten();
   std::vector<SegmentRef> replacement;replacement.reserve(old_segments.size()+outputs.size());for(const auto& ref:old_segments){if(!has_cutoff||ref.segment->max_timestamp>=cutoff)replacement.push_back(ref);else for(uint64_t i=0;i<ref.segment->series_count;++i)expired_points+=ref.segment->read_series_index(i).second.count;}replacement.insert(replacement.end(),outputs.begin(),outputs.end());std::sort(replacement.begin(),replacement.end(),[](const auto& a,const auto& b){if(a.segment->window_id!=b.segment->window_id)return a.segment->window_id<b.segment->window_id;return a.segment->file_id<b.segment->file_id;});
   {
-   int old_fd=-1;if(old_checkpoint_version){auto old_path=s.directory+"/WATERMARK-"+std::to_string(old_checkpoint_version);old_fd=::open(old_path.c_str(),O_RDONLY|O_CLOEXEC);if(old_fd<0)sysfail("open previous watermark index");}
+   int old_fd = -1;if(old_checkpoint_version){auto old_path=s.directory+"/WATERMARK-"+std::to_string(old_checkpoint_version);old_fd=::open(old_path.c_str(),O_RDONLY|O_CLOEXEC);if(old_fd<0)sysfail("open previous watermark index");}
    try{auto info=publish_watermark_index(s.directory,watermark_path,old_fd,old_high_count,version,high_snapshot.entries);new_high_count=size_t(info.count);watermark_published=true;if(old_fd>=0)::close(old_fd);}catch(...){if(old_fd>=0)::close(old_fd);throw;}}
   new_watermark_fd=::open(watermark_path.c_str(),O_RDONLY|O_CLOEXEC);if(new_watermark_fd<0)sysfail("open new watermark index");
+  auto next_view=std::make_shared<SegmentDirectory>(replacement,previous_view.get(),s.memory,
+      s.compaction_trigger_files,has_cutoff,cutoff);
   profile_call(s,false,ManifestPublish,[&]{publish_manifest(s,"checkpoint",version,has_cutoff,cutoff,next_id,replacement,new_high_count,manifest_attempted);});
   WalRotation rotation(s,version,wal_cut);
   rotation.prepare();
   {
    std::unique_lock<std::mutex> lock(s.mu);PipelineCheckpointBarrier barrier(s);s.commit_cv.wait(lock,[&]{return s.commits_pending==0||s.failed;});std::lock_guard<std::mutex> wal_lock(s.wal_mu);if(s.failed)fail("WAL failed during flush; reopen required");
    if(s.frozen.size()<frozen.size()||!std::equal(frozen.begin(),frozen.end(),s.frozen.begin()))fail("checkpoint frozen generation prefix changed; reopen required");
-   fault("checkpoint_before_frozen_remove");MaintenanceSpan install(s,false,MetadataInstall);s.segments=replacement;s.checkpoint_version=version;s.checkpoint_has_cutoff=has_cutoff;s.checkpoint_cutoff=cutoff;s.checkpoint_high_count=new_high_count;int old_watermark_fd=s.watermark_fd;s.watermark_fd=new_watermark_fd;new_watermark_fd=-1;if(old_watermark_fd>=0)::close(old_watermark_fd);s.high->mark_persisted(high_snapshot.entries);s.frozen.erase(s.frozen.begin(),s.frozen.begin()+frozen.size());fault("checkpoint_after_frozen_remove");
+   fault("checkpoint_before_frozen_remove");MaintenanceSpan install(s,false,MetadataInstall);s.directory_view=std::move(next_view);s.checkpoint_version=version;s.checkpoint_has_cutoff=has_cutoff;s.checkpoint_cutoff=cutoff;s.checkpoint_high_count=new_high_count;int old_watermark_fd=s.watermark_fd;s.watermark_fd=new_watermark_fd;new_watermark_fd=-1;if(old_watermark_fd>=0)::close(old_watermark_fd);s.high->mark_persisted(high_snapshot.entries);s.frozen.erase(s.frozen.begin(),s.frozen.begin()+frozen.size());fault("checkpoint_after_frozen_remove");
    try {
     profile_call(s,false,WalRotate,[&]{rotation.finish();});
    } catch(...) {

@@ -4,6 +4,70 @@
 #include "watermark.hpp"
 
 namespace tsdb::internal {
+std::vector<WindowRef> SegmentDirectory::range(int64_t first,int64_t last) const {
+ auto begin=lower_bound(first);
+ auto end=std::upper_bound(begin,windows.end(),last,
+     [](int64_t key,const WindowRef& entry){return key<entry->id;});
+ return {begin,end};
+}
+
+std::vector<SegmentRef> SegmentDirectory::flatten() const {
+ std::vector<SegmentRef> result;
+ result.reserve(file_count);
+ for(const auto& window:windows)
+  result.insert(result.end(),window->files.begin(),window->files.end());
+ return result;
+}
+
+// Prepared before MANIFEST publication. Unchanged windows remain shared by old readers.
+SegmentDirectory::SegmentDirectory(const std::vector<SegmentRef>& ordered,const SegmentDirectory* previous,
+                                   const std::shared_ptr<MemoryBudget>& memory,size_t trigger,bool has_cutoff,int64_t cutoff)
+ :file_count(ordered.size()){
+ if(ordered.empty())return;
+ size_t count=1;
+ for(size_t i=1;i<ordered.size();++i)
+  if(ordered[i-1].segment->window_id!=ordered[i].segment->window_id)++count;
+ charge.acquire(memory,sizeof(SegmentDirectory)+count*sizeof(WindowRef));
+ windows.reserve(count);
+ for(auto first=ordered.begin();first!=ordered.end();){
+  int64_t id=first->segment->window_id;
+  auto end=first+1;
+  while(end!=ordered.end()&&end->segment->window_id==id)++end;
+  WindowRef entry;
+  if(previous){
+   auto old=previous->lower_bound(id);
+   if(old!=previous->windows.end()&&(*old)->id==id&&
+      std::equal(first,end,(*old)->files.begin(),(*old)->files.end(),
+                 [](const SegmentRef& a,const SegmentRef& b){return a.segment==b.segment&&a.level==b.level;}))
+    entry=*old;
+  }
+  if(!entry){
+   auto window=std::make_shared<WindowEntry>();
+   window->charge.acquire(memory,sizeof(WindowEntry)+size_t(end-first)*sizeof(SegmentRef));
+   window->id=id;
+   window->files.assign(first,end);
+   for(const auto& ref:window->files){
+    window->bytes+=ref.segment->file_bytes;
+    window->index_entries+=ref.segment->series_count+ref.segment->block_count;
+   }
+   entry=std::move(window);
+  }
+  index_entries+=entry->index_entries;
+  bool cleanup=has_cutoff&&std::any_of(first,end,[&](const SegmentRef& ref){
+   return ref.segment->min_timestamp<cutoff&&ref.segment->max_timestamp>=cutoff;
+  });
+  size_t files=entry->files.size();
+  if(files>=trigger)pending_bytes+=std::min<uint64_t>(entry->bytes,SIZE_MAX-pending_bytes);
+  if((cleanup||files>=trigger)&&(!candidate||files>candidate->files.size()||
+     (files==candidate->files.size()&&cleanup&&!expiration))){
+   candidate=entry.get();
+   expiration=cleanup;
+  }
+  windows.push_back(std::move(entry));
+  first=end;
+ }
+}
+
 namespace {
 // IEEE CRC-32, identical to the persisted format. Only query reads use this.
 inline uint32_t query_crc(const uint8_t* p, size_t n) {

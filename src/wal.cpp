@@ -240,10 +240,10 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
   };
   bool freeze_after_commit=background_maintenance&&series->points.load(std::memory_order_relaxed)+reserved_points>=flush_points;
   std::unordered_set<int64_t> affected_windows;for(const auto& item:prepared)if(item.type==1)for(size_t offset=0;offset<item.payload.size();offset+=24){int64_t timestamp;uint64_t bits=get64(item.payload.data()+offset+8);std::memcpy(&timestamp,&bits,8);affected_windows.insert(window_id(timestamp,time_window_ticks));}
-  auto file_pressure=[&](){if(!background_maintenance)return false;for(auto window:affected_windows){size_t files=0;for(const auto& ref:segments)if(ref.segment->window_id==window)++files;if(files>=compaction_backpressure_files)return true;}return false;};
+  auto file_pressure=[&](){if(!background_maintenance)return false;for(auto window:affected_windows){size_t files=directory_view->count(window);if(files>=compaction_backpressure_files)return true;}return false;};
   auto generation_pressure=[&](){return background_maintenance&&reserved_points&&(frozen.size()>=max_frozen_generations||pending_bytes()>max_pending_flush_bytes);};
   auto pressure_mask=[&](){return generation_backpressure_mask(reserved_points&&frozen.size()>=max_frozen_generations,false,frozen.size(),max_frozen_generations,reserved_points?pending_bytes():0,max_pending_flush_bytes,file_pressure());};
-  auto max_window_files=[&](){size_t maximum=0;for(auto window:affected_windows){size_t n=0;for(const auto& ref:segments)if(ref.segment->window_id==window)++n;maximum=std::max(maximum,n);}return maximum;};
+  auto max_window_files=[&](){size_t maximum=0;for(auto window:affected_windows){size_t n=directory_view->count(window);maximum=std::max(maximum,n);}return maximum;};
   watermark_ids.reserve(pending_high.size());for(const auto& entry:pending_high)watermark_ids.push_back(entry.first);std::sort(watermark_ids.begin(),watermark_ids.end());
   bool waited_for_watermark=false;
  retry_pipeline_pressure:

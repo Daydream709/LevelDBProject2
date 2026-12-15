@@ -476,10 +476,17 @@ class ScanImpl final:public ScanCursor {
 
   auto sorted=ids;std::sort(sorted.begin(),sorted.end());sorted.erase(std::unique(sorted.begin(),sorted.end()),sorted.end());int64_t first_window=0,last_window=-1;
   {
-   std::lock_guard<std::mutex> lock(s->mu);if(s->checkpoint_running)++s->queries_started_during_checkpoint;if(s->compaction_running)++s->queries_started_during_compaction;view=s->version;memory=s->frozen;memory.push_back(s->series);segments=s->segments;
+   std::lock_guard<std::mutex> lock(s->mu);if(s->checkpoint_running)++s->queries_started_during_checkpoint;if(s->compaction_running)++s->queries_started_during_compaction;view=s->version;memory=s->frozen;memory.push_back(s->series);
    if(s->has_cutoff&&s->cutoff>start)start=s->cutoff;
    if(start>=end)return;
    first_window=window_id(start,s->time_window_ticks);last_window=window_id(int64_t(__int128(end)-1),s->time_window_ticks);
+   auto windows=s->directory_view->range(first_window,last_window);
+   size_t files=0;
+   for(const auto& window:windows)files+=window->files.size();
+   lease->reserve_memory(files*sizeof(SegmentRef));
+   segments.reserve(files);
+   for(const auto& window:windows)
+    segments.insert(segments.end(),window->files.begin(),window->files.end());
    // Each generation shard protects its own vector. The published version
    // filters writes that finish after this query captures its view.
    for(auto id:sorted)for(size_t source=0;source<memory.size();++source){size_t position;if(memory[source]->position(id,start,position))add_memory(source,id,position);}
