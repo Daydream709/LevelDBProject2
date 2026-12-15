@@ -74,7 +74,19 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
     auto group_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     for(size_t point_index=0;point_index<weight;++point_index){const auto& p=points[point_index];auto inserted=positions.emplace(p.series_id,request.batch_series.size());if(inserted.second)request.batch_series.push_back({p.series_id,p.timestamp,p.timestamp});else{auto& series=request.batch_series[inserted.first->second];if(p.timestamp<=series.last)fail("timestamp order or expiration violation");series.last=p.timestamp;}auto& series=request.batch_series[inserted.first->second];++series.payload_count;point_series.push_back(uint32_t(inserted.first->second));}
     if(write_profiling)record_write_stage(&WriteProfileMetrics::request_group_and_validate,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-group_start).count()));
-    size_t payload_offset=0;for(auto& series:request.batch_series){series.payload_cursor=payload_offset;payload_offset+=series.payload_count*24;}
+    request.shard_offsets.resize(series_shards + 1);
+    for (const auto& entry : request.batch_series)
+     request.shard_offsets[Series::shard_for(entry.id) + 1] += entry.payload_count;
+    std::array<size_t, series_shards> cursor{};
+    for (size_t i = 0; i < series_shards; ++i) {
+     cursor[i] = request.shard_offsets[i] * 24;
+     request.shard_offsets[i+1] += request.shard_offsets[i];
+    }
+    for (auto& entry : request.batch_series) {
+     auto& offset = cursor[Series::shard_for(entry.id)];
+     entry.payload_cursor = offset;
+     offset += 24 * entry.payload_count;
+    }
     request.payload.resize(weight*24);
     auto encode_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     for(size_t point_index=0;point_index<weight;++point_index){const auto& p=points[point_index];auto& series=request.batch_series[point_series[point_index]];size_t offset=series.payload_cursor;uint64_t t,v;std::memcpy(&t,&p.timestamp,8);std::memcpy(&v,&p.value,8);put64(request.payload.data()+offset,p.series_id);put64(request.payload.data()+offset+8,t);put64(request.payload.data()+offset+16,v);series.payload_cursor+=24;}
@@ -83,7 +95,7 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
     auto fused_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     request.payload.reserve(weight*24);
     std::array<uint8_t,24> encoded;
-    for(size_t point_index=0;point_index<weight;++point_index){const auto& p=points[point_index];auto inserted=positions.emplace(p.series_id,request.batch_series.size());if(inserted.second)request.batch_series.push_back({p.series_id,p.timestamp,p.timestamp});else{auto& series=request.batch_series[inserted.first->second];if(p.timestamp<=series.last)fail("timestamp order or expiration violation");series.last=p.timestamp;}uint64_t t,v;std::memcpy(&t,&p.timestamp,8);std::memcpy(&v,&p.value,8);put64(encoded.data(),p.series_id);put64(encoded.data()+8,t);put64(encoded.data()+16,v);request.payload.insert(request.payload.end(),encoded.data(),encoded.data()+encoded.size());}
+    for(size_t point_index=0;point_index<weight;++point_index){const auto& p=points[point_index];auto inserted=positions.emplace(p.series_id,request.batch_series.size());if(inserted.second)request.batch_series.push_back({p.series_id,p.timestamp,p.timestamp});else{auto& series=request.batch_series[inserted.first->second];if(p.timestamp<=series.last)fail("timestamp order or expiration violation");series.last=p.timestamp;}++request.batch_series[inserted.first->second].payload_count;uint64_t t,v;std::memcpy(&t,&p.timestamp,8);std::memcpy(&v,&p.value,8);put64(encoded.data(),p.series_id);put64(encoded.data()+8,t);put64(encoded.data()+16,v);request.payload.insert(request.payload.end(),encoded.data(),encoded.data()+encoded.size());}
     if(write_profiling)record_write_stage(&WriteProfileMetrics::request_fused_prepare,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-fused_start).count()));
    }
   }
@@ -310,8 +322,34 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
    auto reserve_install_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
    install_memory.acquire(memory,reserved_points*(sizeof(InstallItem)+48)+(reserved_points?4096:0));
    if(write_profiling)record_write_stage(&WriteProfileMetrics::install_budget_reserve,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-reserve_install_start).count()));
-   std::array<size_t,series_shards> shard_points{},shard_series{};std::unordered_set<uint64_t> new_active_ids;if(count>1)new_active_ids.reserve(reserved_points);
-   for(const auto& item:prepared)if(item.type==1){const bool grouped_payload=item.request->point_count>=1024&&item.request->batch_series.size()>1;if(grouped_payload){for(const auto& entry:item.request->batch_series){size_t shard=Series::shard_for(entry.id);if(!series->contains(entry.id)&&(count==1||new_active_ids.insert(entry.id).second))++shard_series[shard];shard_points[shard]+=entry.payload_count;}}else{for(const auto& entry:item.request->batch_series){size_t shard=Series::shard_for(entry.id);if(!series->contains(entry.id)&&(count==1||new_active_ids.insert(entry.id).second))++shard_series[shard];}for(size_t offset=0;offset<item.payload.size();offset+=24)++shard_points[Series::shard_for(get64(item.payload.data()+offset))];}}
+   std::array<size_t,series_shards> shard_points{},shard_series{};
+   std::array<size_t,series_shards> positions{};
+   for (uint64_t id : watermark_ids) ++positions[Series::shard_for(id)];
+   size_t total = 0;
+   for (auto& count : positions) {
+    total += count;
+    count = total;
+   }
+   std::vector<uint64_t> grouped_ids(total);
+   for (uint64_t id : watermark_ids) grouped_ids[--positions[Series::shard_for(id)]] = id;
+   for (size_t shard = 0; shard < series_shards; ++shard) {
+    const size_t end = shard + 1 < series_shards ? positions[shard + 1] : total;
+    if (positions[shard] == end) continue;
+    auto& active = series->shards[shard];
+    std::lock_guard<std::mutex> guard(active.mu);
+    for (size_t i = positions[shard]; i < end; ++i)
+     shard_series[shard] += active.data.find(grouped_ids[i]) == active.data.end();
+   }
+   for (const auto& item : prepared) {
+    if (item.type != 1) continue;
+    const auto& offsets = item.request->shard_offsets;
+    if (offsets.empty()) {
+     for (const auto& entry : item.request->batch_series)
+      shard_points[Series::shard_for(entry.id)] += entry.payload_count;
+    } else {
+     for (size_t i = 0; i < series_shards; ++i) shard_points[i] += offsets[i+1] - offsets[i];
+    }
+   }
    auto reserve_storage_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
    for(size_t shard=0;shard<series_shards;++shard){if(shard_points[shard]>(std::numeric_limits<size_t>::max()-shard_series[shard]*memory_series_charge)/memory_point_charge)fail("buffer memory estimate overflow");storage_memory[shard].acquire(memory,shard_points[shard]*memory_point_charge+shard_series[shard]*memory_series_charge);}
    if(write_profiling)record_write_stage(&WriteProfileMetrics::storage_budget_reserve,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-reserve_storage_start).count()));
@@ -323,8 +361,28 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
    auto reserve_wal_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
    if(!direct_wal){if(wal_bytes>std::numeric_limits<size_t>::max()/2)fail("WAL memory estimate overflow");wal_memory.acquire(memory,wal_bytes*2);wal.reserve(wal_bytes);}
    if(write_profiling)record_write_stage(&WriteProfileMetrics::wal_buffer_reserve,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-reserve_wal_start).count()));
+   for (size_t shard = 0; shard < series_shards; ++shard) install_shards[shard].reserve(shard_points[shard]);
    auto shard_copy_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-   for(const auto& item:prepared)if(item.type==1)for(size_t offset=0;offset<item.payload.size();offset+=24){uint64_t id=get64(item.payload.data()+offset),tb=get64(item.payload.data()+offset+8),vb=get64(item.payload.data()+offset+16);int64_t t;double v;std::memcpy(&t,&tb,8);std::memcpy(&v,&vb,8);install_shards[Series::shard_for(id)].push_back({id,{t,v,item.version}});}
+   for (const auto& item : prepared) {
+    if (item.type != 1) continue;
+    const auto& offsets = item.request->shard_offsets;
+    auto append = [&](size_t shard, const uint8_t* p) {
+     auto tb = get64(p+8), vb = get64(p+16);
+     int64_t t;
+     double v;
+     std::memcpy(&t, &tb, 8);
+     std::memcpy(&v, &vb, 8);
+     install_shards[shard].push_back({get64(p), {t, v, item.version}});
+    };
+    if (offsets.empty()) {
+     for (size_t off = 0; off < item.payload.size(); off += 24)
+      append(Series::shard_for(get64(item.payload.data()+off)), item.payload.data()+off);
+    } else {
+     for (size_t shard = 0; shard < series_shards; ++shard)
+      for (size_t i = offsets[shard]; i < offsets[shard+1]; ++i)
+       append(shard, item.payload.data()+i*24);
+    }
+   }
    if(write_profiling)record_write_stage(&WriteProfileMetrics::shard_partition_copy,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-shard_copy_start).count()));
   }
   if(write_profiling)

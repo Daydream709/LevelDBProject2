@@ -180,6 +180,7 @@ struct DB::State {
   } release_signal;
   uint8_t type;const Point* points;size_t point_count;int64_t cutoff;bool sync;Version result=0;std::exception_ptr error;bool done=false,ready=false;
   std::chrono::steady_clock::time_point enqueued,ready_at;uint64_t wait_us=0,prepare_us=0,ready_wait_us=0,profile_id=0,profile_group_id=0; bool profile_sampled=false;
+  std::vector<uint32_t> shard_offsets;
   std::vector<uint8_t> payload;std::vector<BatchSeries> batch_series;MemoryCharge request_memory;
   Request(State* owner,uint8_t t,const Point* p,size_t n,int64_t c,bool s):release_signal(owner),type(t),points(p),point_count(n),cutoff(c),sync(s),enqueued(std::chrono::steady_clock::now()){}
  };
