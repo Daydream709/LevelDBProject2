@@ -340,13 +340,25 @@ bool compact_once(State& s){
    }
    std::make_heap(heap.begin(),heap.end(),point_greater);int64_t previous_time=std::numeric_limits<int64_t>::min();bool have_previous=false;
    while(!heap.empty()){
-    std::pop_heap(heap.begin(),heap.end(),point_greater);auto head=heap.back();heap.pop_back();auto& source=sources[head.source];if(have_previous&&head.item.t==previous_time)fail("duplicate timestamp found during compaction");previous_time=head.item.t;have_previous=true;
-    if(!has_cutoff||head.item.t>=cutoff)append_output(id,head.item);else ++expired;
-    if(++source.position==source.entry.count)continue;
-    if(source.position-source.block_start>=source.block_count)load_block(source);
-    const auto& next=source.cache[size_t(source.position-source.block_start)];
-    heap.push_back({head.source,next});
-    std::push_heap(heap.begin(),heap.end(),point_greater);
+    std::pop_heap(heap.begin(),heap.end(),point_greater);
+    auto head=heap.back();
+    heap.pop_back();
+    auto& source=sources[head.source];
+    for(;;){
+     if(have_previous&&head.item.t==previous_time)fail("duplicate timestamp found during compaction");
+     previous_time=head.item.t;
+     have_previous=true;
+     if(!has_cutoff||head.item.t>=cutoff)append_output(id,head.item);
+     else ++expired;
+     if(++source.position==source.entry.count)break;
+     if(source.position-source.block_start>=source.block_count)load_block(source);
+     head.item=source.cache[size_t(source.position-source.block_start)];
+     // Stay on this source only while it strictly precedes every other head.
+     if(heap.empty()||head.item.t<heap.front().item.t)continue;
+     heap.push_back(head);
+     std::push_heap(heap.begin(),heap.end(),point_greater);
+     break;
+    }
    }
   }
   if(writer){outputs.push_back(writer->finish());writer.reset();}for(const auto& ref:outputs)saturating_add(output_bytes,ref.segment->file_bytes);fault("compaction_after_merge"); } if(!expiration_cleanup&&outputs.size()>=inputs.size())fail("compaction did not reduce the segment file count");
