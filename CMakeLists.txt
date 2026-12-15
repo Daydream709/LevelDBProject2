@@ -63,6 +63,7 @@ foreach(test_name IN ITEMS
   expiration_suffix_matrix_test
   checkpoint_blocks_test
   time_window_backend_test
+  window_snapshot_test
   query_cache_test
   write_profile_test
   many_series_test

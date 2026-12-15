@@ -64,7 +64,7 @@ int main(){
  dir=std::filesystem::temp_directory_path()/("project2-version-overflow-"+std::to_string(getpid()));std::filesystem::remove_all(dir);
  db=DB::open(dir.string());assert(db->put({42,1,42})==1);db->checkpoint();db.reset();
  const uint64_t version_max=std::numeric_limits<uint64_t>::max();
- auto segment=read_bytes(dir/"SEG5-1");assert(segment.size()>=120);set_le64(segment,32,version_max);set_le32(segment,116,test_crc32(segment.data(),116));write_bytes(dir/"SEG5-1",segment);
+ auto segment=read_bytes(dir/"SEG6-1");assert(segment.size()>=120);set_le64(segment,32,version_max);set_le32(segment,116,test_crc32(segment.data(),116));write_bytes(dir/"SEG6-1",segment);
  auto watermark=read_bytes(dir/"WATERMARK-1");assert(watermark.size()>=32);set_le64(watermark,8,version_max);set_le32(watermark,24,test_crc32(watermark.data(),24));write_bytes(dir/("WATERMARK-"+std::to_string(version_max)),watermark);std::filesystem::remove(dir/"WATERMARK-1");
  auto manifest=read_bytes(dir/"MANIFEST");assert(manifest.size()>=128);set_le64(manifest,8,version_max);size_t segment_row=60;set_le64(manifest,segment_row+32,version_max);set_le32(manifest,segment_row+60,test_crc32(manifest.data()+segment_row,60));set_le32(manifest,manifest.size()-4,test_crc32(manifest.data(),manifest.size()-4));write_bytes(dir/"MANIFEST",manifest);
  auto wal=read_bytes(dir/"WAL");assert(wal.size()==36);set_le64(wal,8,version_max);set_le64(wal,24,version_max);set_le32(wal,20,test_crc32(wal.data(),20));set_le32(wal,32,test_crc32(wal.data(),32));write_bytes(dir/"WAL",wal);

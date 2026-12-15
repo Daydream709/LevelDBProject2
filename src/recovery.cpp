@@ -14,8 +14,8 @@ void cleanup_orphan_watermarks(const std::string& directory,Version version){
  if(removed)sync_directory(directory);
 }
 void cleanup_orphan_segment_files(const std::string& directory,const std::vector<SegmentRef>& segments){
- std::unordered_set<std::string> live;for(const auto& ref:segments)live.insert("SEG5-"+std::to_string(ref.segment->file_id));bool removed=false;
- for(const auto& entry:std::filesystem::directory_iterator(directory)){auto name=entry.path().filename().string();if(name.rfind("SEG5-",0)!=0)continue;bool orphan=name.size()>9&&name.substr(name.size()-4)==".tmp";if(!orphan&&name.size()>5){bool numeric=true;for(size_t i=5;i<name.size();++i)if(name[i]<'0'||name[i]>'9'){numeric=false;break;}orphan=numeric&&!live.count(name);}if(orphan){if(::unlink(entry.path().c_str())<0&&errno!=ENOENT)sysfail("remove orphan segment");removed=true;}}
+ std::unordered_set<std::string> live;for(const auto& ref:segments)live.insert("SEG6-"+std::to_string(ref.segment->file_id));bool removed=false;
+ for(const auto& entry:std::filesystem::directory_iterator(directory)){auto name=entry.path().filename().string();if(name.rfind("SEG6-",0)!=0)continue;bool orphan=name.size()>9&&name.substr(name.size()-4)==".tmp";if(!orphan&&name.size()>5){bool numeric=true;for(size_t i=5;i<name.size();++i)if(name[i]<'0'||name[i]>'9'){numeric=false;break;}orphan=numeric&&!live.count(name);}if(orphan){if(::unlink(entry.path().c_str())<0&&errno!=ENOENT)sysfail("remove orphan segment");removed=true;}}
  if(removed)sync_directory(directory);
 }
 void reject_legacy_segment_names(const std::string& directory){for(const auto& entry:std::filesystem::directory_iterator(directory)){auto name=entry.path().filename().string();if(name.rfind("SEG-",0)==0||name.rfind("SEG4-",0)==0||name=="MANIFEST"||(name=="WAL"&&std::filesystem::file_size(entry.path())!=0))fail("legacy database segment files found; open the previous version and export the data before creating a new database");}}
@@ -30,6 +30,10 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& options) {
  s->single_sync_pipeline=options.single_sync_pipeline;
  s->max_active_queries=options.max_active_queries;s->max_query_series=options.max_query_series;s->max_active_query_series=options.max_active_query_series;s->max_active_query_heads=options.max_active_query_heads;s->max_series=options.max_series;
  auto lock=dir+"/LOCK"; s->lock_fd=::open(lock.c_str(),O_CREAT|O_RDWR|O_CLOEXEC,0644); if(s->lock_fd<0) sysfail("open lock"); if(flock(s->lock_fd,LOCK_EX|LOCK_NB)<0) sysfail("database locked");
+ for(const auto& file:std::filesystem::directory_iterator(dir)){
+  if(file.path().filename().string().rfind("SEG5-",0)==0)
+   fail("unsupported TSG5 segment; use a new database directory");
+ }
  bool established=root_exists(dir,s->time_window_ticks);if(!established)reject_legacy_segment_names(dir);
  auto path=dir+"/WAL"; s->fd=::open(path.c_str(),O_RDWR|O_APPEND|O_CLOEXEC|(established?0:O_CREAT),0644); if(s->fd<0) sysfail(established?"open required WAL":"open WAL");
  sync_directory(dir);

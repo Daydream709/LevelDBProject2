@@ -17,7 +17,7 @@ cmake -E chdir build ctest --output-on-failure
 - `put`、`write_batch` 默认在返回前同步 WAL。可使用 `WriteOptions{false}` 显式选择异步写入：追加 WAL、安装并发布后返回，但机器断电或系统崩溃时最近已确认的异步写入可能丢失。仅进程崩溃且操作系统继续运行时，已交给操作系统的 WAL 通常仍可恢复。`expire_before` 保持同步。同步和异步请求分别组提交；异步请求仍可能在 FIFO 队列中等待前面的同步事务或后台背压。后续同步和 checkpoint 也可能使此前异步写入持久化。
 - 同一序列时间戳必须严格递增；batch 在验证和发布时保持原子。跨窗口 batch 仍作为一个事务提交，查询只会看见完整事务。
 - `Options::time_window_ticks` 默认 `1,000,000`，单位是调用方使用的整数时间戳单位。负时间使用向下取整，窗口为 `[start,end)`。创建库时宽度写入 `IDENTITY`；所有重开配置都必须匹配。
-- Segment 使用独立递增文件 ID，可由一个事务版本生成多个文件。TSG5 文件以 256 点为块，分离时间戳、原始 double 位模式和值版本列，并包含校验和序列／时间块索引。flush 默认目标 16 MiB。
+- Segment 使用独立递增文件 ID，可由一个事务版本生成多个文件。TSG6 文件以 256 点为块，分离时间戳、原始 double 位模式和版本列。时间窗口目录支持按需扫描，密集段的块索引可直接回答完整块的 COUNT、MIN 和 MAX。flush 默认目标 16 MiB。带有 TSG5 段的旧库需先用旧版导出到新库。
 - MANIFEST 以原子替换发布 checkpoint 版本、cutoff、时间窗口、文件范围和高水位索引计数；对应版本的 `WATERMARK-*` 文件保存各序列历史最高时间戳。WAL 只有在覆盖目标版本的所有窗口数据发布后才旋转。`checkpoint()` 等待该全局持久化屏障，但不等待后台 compaction。
 - 查询固定版本、cutoff 和文件视图，按窗口、序列和块裁剪后合并内存代与不可变文件。游标可跨 manifest 替换继续读取旧文件视图。
 

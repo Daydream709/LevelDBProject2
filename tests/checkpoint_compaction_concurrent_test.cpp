@@ -34,7 +34,7 @@ static void flush_preserves_published_compaction(const fs::path& dir) {
   }
   std::vector<fs::path> inputs;
   for (const auto& entry : fs::directory_iterator(dir))
-    if (entry.path().filename().string().rfind("SEG5-", 0) == 0)
+    if (entry.path().filename().string().rfind("SEG6-", 0) == 0)
       inputs.push_back(entry.path());
   assert(inputs.size() == 2);
 

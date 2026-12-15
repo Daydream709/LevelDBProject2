@@ -53,7 +53,14 @@ struct CompactionReadWindow {
  uint64_t offset=0;
  const uint8_t* read(int fd,uint64_t data_end,const SegmentBlock& block,uint64_t* requests,uint64_t* bytes);
 };
+inline double extreme_value(double a,double b,bool minimum){
+ if(std::isnan(a)||std::isnan(b))return std::numeric_limits<double>::quiet_NaN();
+ if(a==0&&b==0)return std::signbit(b)==minimum?b:a;
+ return minimum?std::min(a,b):std::max(a,b);
+}
 struct Segment {
+ static constexpr size_t base_row=40,summary_row=72;
+ size_t block_entry_bytes=base_row;
  static constexpr size_t block_points=256;
  int fd=-1;uint64_t file_id=0;int64_t window_id=0,time_window_ticks=0,min_timestamp=0,max_timestamp=0;Version min_version=0,max_version=0;uint64_t file_bytes=0;
  uint64_t series_offset=0,series_count=0,block_offset=0,block_count=0;IndexPageCache* page_cache=nullptr;
@@ -65,7 +72,7 @@ struct Segment {
  size_t read_block(const SegmentEntry&,uint64_t,std::array<Item,block_points>&,
                    uint64_t* requests=nullptr,uint64_t* bytes=nullptr,
                    CompactionReadWindow* window=nullptr,bool query_read=false) const;
- uint64_t lower_bound(const SegmentEntry&,int64_t,std::array<Item,block_points>&,size_t&,SegmentBlockCache* cache=nullptr,std::shared_ptr<DecodedBlock>* cached=nullptr,uint64_t* requests=nullptr,uint64_t* bytes=nullptr) const;
+ uint64_t lower_bound(const SegmentEntry&,int64_t,std::array<Item,block_points>&,size_t&,SegmentBlockCache* cache=nullptr,std::shared_ptr<DecodedBlock>* cached=nullptr,uint64_t* requests=nullptr,uint64_t* bytes=nullptr,bool defer_whole_block=false) const;
  template<class F>void for_each(const SegmentEntry& e,std::array<Item,block_points>& scratch,uint64_t* requests,uint64_t* bytes,F&& consume) const {
   for(uint64_t block=0;block<e.block_count;++block){size_t n=read_block(e,block,scratch,requests,bytes);for(size_t i=0;i<n;++i)consume(scratch[i]);}
  }

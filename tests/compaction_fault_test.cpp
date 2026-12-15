@@ -28,7 +28,7 @@ static size_t segment_count(const fs::path& directory) {
   size_t count = 0;
   for (const auto& entry : fs::directory_iterator(directory)) {
     const auto name = entry.path().filename().string();
-    if (name.rfind("SEG5-", 0) != 0) continue;
+    if (name.rfind("SEG6-", 0) != 0) continue;
     const auto id = name.substr(5);
     if (!id.empty() && id.find_first_not_of("0123456789") == std::string::npos) ++count;
   }
@@ -38,7 +38,7 @@ static size_t segment_count(const fs::path& directory) {
 static size_t temporary_segment_count(const fs::path& directory) {
   size_t count = 0;
   for (const auto& entry : fs::directory_iterator(directory))
-    if (entry.path().filename().string().rfind("SEG5-", 0) == 0 && entry.path().extension() == ".tmp") ++count;
+    if (entry.path().filename().string().rfind("SEG6-", 0) == 0 && entry.path().extension() == ".tmp") ++count;
   return count;
 }
 

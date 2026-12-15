@@ -7,8 +7,8 @@ namespace tsdb {
 using namespace internal;
 using State=DB::State;
 namespace {
-constexpr uint32_t segment_magic=0x35475354;
-constexpr uint64_t segment_header_bytes=120,series_row_bytes=56,block_row_bytes=40;
+constexpr uint32_t segment_magic=0x36475354;
+constexpr uint64_t segment_header_bytes=120,series_row_bytes=56,block_row_bytes=Segment::summary_row;
 constexpr size_t writer_series_limit=16384;
 
 void saturating_add(uint64_t& target,uint64_t value){target=value>std::numeric_limits<uint64_t>::max()-target?std::numeric_limits<uint64_t>::max():target+value;}
@@ -88,6 +88,14 @@ class SegmentWriter {
   put32(dest,uint32_t(pending_count_));put32(dest+4,sum);
   std::memcpy(dest+8,encoded.data(),encoded.size());buffered_block_bytes_+=payload;
   workspace_.reserve_more(state_.memory,block_row_bytes);body_bytes_+=payload;blocks_.push_back({position,pending_[0].t,pending_[pending_count_-1].t,uint32_t(pending_count_),sum,payload});
+  auto& stats=blocks_.back();
+  stats.minimum=stats.maximum=stats.first_value=pending_[0].v;
+  stats.max_version=pending_[0].version;
+  for(size_t i=1;i<pending_count_;++i){
+   stats.minimum=extreme_value(stats.minimum,pending_[i].v,true);
+   stats.maximum=extreme_value(stats.maximum,pending_[i].v,false);
+   stats.max_version=std::max(stats.max_version,pending_[i].version);
+  }
   auto& series=series_.back();series.count+=pending_count_;series.high=pending_[pending_count_-1].t;++series.block_count;point_count_+=pending_count_;pending_count_=0;
  }
  public:
@@ -122,10 +130,26 @@ class SegmentWriter {
   for(const auto& entry:series_){std::vector<uint8_t> row;row.reserve(series_row_bytes);u64(row,entry.id);put_i64(row,entry.low);put_i64(row,entry.high);u64(row,entry.count);u64(row,entry.first_block);u32(row,entry.block_count);u32(row,0);u32(row,crc(row.data(),row.size()));u32(row,0);if(row.size()!=series_row_bytes)fail("invalid segment series index encoding");append_index(row,SegmentSeriesIndex,1);}
   flush_index(SegmentSeriesIndex,1);
   off_t block_offset=::lseek(fd_,0,SEEK_CUR);if(block_offset<0)sysfail("locate segment block index");
-  for(const auto& entry:blocks_){std::vector<uint8_t> row;row.reserve(block_row_bytes);u64(row,entry.offset);put_i64(row,entry.first);put_i64(row,entry.last);u32(row,entry.count);u32(row,entry.checksum);u32(row,entry.payload);u32(row,crc(row.data(),row.size()));append_index(row,SegmentBlockIndex,2);}
+  // One index stride per file keeps row lookup constant time. Sparse L0
+  // segments would otherwise spend 32 extra bytes on even a single point.
+  const size_t row_bytes=point_count_/blocks_.size()>=64?Segment::summary_row:Segment::base_row;
+  for(const auto& entry:blocks_){
+   std::vector<uint8_t> row;
+   row.reserve(row_bytes);
+   u64(row,entry.offset);put_i64(row,entry.first);put_i64(row,entry.last);
+   u32(row,entry.count);u32(row,entry.checksum);u32(row,entry.payload);
+   if(row_bytes==Segment::summary_row){
+    u64(row,gorilla_bits(entry.first_value));
+    u64(row,gorilla_bits(entry.minimum));
+    u64(row,gorilla_bits(entry.maximum));
+    u64(row,entry.max_version);
+   }
+   u32(row,crc(row.data(),row.size()));
+   append_index(row,SegmentBlockIndex,2);
+  }
   flush_index(SegmentBlockIndex,2);
   off_t end=::lseek(fd_,0,SEEK_CUR);if(end<0)sysfail("locate segment end");
-  std::vector<uint8_t> header;header.reserve(segment_header_bytes);u32(header,segment_magic);u32(header,1);u64(header,id_);put_i64(header,window_);u64(header,min_version_);u64(header,max_version_);u64(header,series_.size());u64(header,point_count_);u64(header,uint64_t(series_offset));u64(header,uint64_t(block_offset));u64(header,blocks_.size());u64(header,uint64_t(end));put_i64(header,state_.time_window_ticks);put_i64(header,min_timestamp_);put_i64(header,max_timestamp_);u32(header,0);u32(header,crc(header.data(),header.size()));if(header.size()!=segment_header_bytes)fail("invalid segment header encoding");
+  std::vector<uint8_t> header;header.reserve(segment_header_bytes);u32(header,segment_magic);u32(header,1);u64(header,id_);put_i64(header,window_);u64(header,min_version_);u64(header,max_version_);u64(header,series_.size());u64(header,point_count_);u64(header,uint64_t(series_offset));u64(header,uint64_t(block_offset));u64(header,blocks_.size());u64(header,uint64_t(end));put_i64(header,state_.time_window_ticks);put_i64(header,min_timestamp_);put_i64(header,max_timestamp_);u32(header,uint32_t(row_bytes));u32(header,crc(header.data(),header.size()));if(header.size()!=segment_header_bytes)fail("invalid segment header encoding");
   checkpoint_pwrite(state_,fd_,header.data(),header.size(),0,SegmentHeader); }
   fault(compaction_?"compaction_before_segment_sync":"checkpoint_before_segment_sync");profile_call(state_,compaction_,FileSync,[&]{if(fsync_once(fd_)<0)sysfail("sync segment");});
   fault(compaction_?"compaction_after_segment_sync":"checkpoint_after_segment_sync");if(::close(fd_)<0){fd_=-1;sysfail("close segment");}fd_=-1;

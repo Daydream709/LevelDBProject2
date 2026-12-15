@@ -14,7 +14,7 @@ int main(){
  auto dir=fs::temp_directory_path()/("tsdb-index-corruption-"+std::to_string(getpid()));fs::remove_all(dir);
  Options o;o.background_maintenance=false;o.segment_index_cache_bytes=0;o.segment_block_cache_bytes=0;
  {auto db=DB::open(dir.string(),o);db->write_batch({{1,1,1},{2,1,2}});db->checkpoint();}
- fs::path segment;for(auto& f:fs::directory_iterator(dir))if(f.path().filename().string().rfind("SEG5-",0)==0)segment=f.path();assert(!segment.empty());
+ fs::path segment;for(auto& f:fs::directory_iterator(dir))if(f.path().filename().string().rfind("SEG6-",0)==0)segment=f.path();assert(!segment.empty());
  int fd=::open(segment.c_str(),O_RDWR|O_CLOEXEC);assert(fd>=0);uint8_t header[120];assert(::pread(fd,header,sizeof header,0)==sizeof header);
  const uint64_t offsets[]={internal::get64(header+56),internal::get64(header+64)};
  for(auto offset:offsets){

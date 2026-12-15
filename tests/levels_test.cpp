@@ -12,7 +12,7 @@ namespace fs = std::filesystem;
 static size_t segment_count(const fs::path& dir) {
   size_t count = 0;
   for (const auto& entry : fs::directory_iterator(dir))
-    if (entry.path().filename().string().rfind("SEG5-", 0) == 0) ++count;
+    if (entry.path().filename().string().rfind("SEG6-", 0) == 0) ++count;
   return count;
 }
 

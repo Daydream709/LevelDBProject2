@@ -113,7 +113,7 @@ int main() {
   db.reset();
   {
     constexpr std::streamoff value_offset = 120 + 8 + 16;
-    std::fstream file(dir / "SEG5-1", std::ios::in | std::ios::out | std::ios::binary);
+    std::fstream file(dir / "SEG6-1", std::ios::in | std::ios::out | std::ios::binary);
     assert(file);
     file.seekg(value_offset);
     char byte;

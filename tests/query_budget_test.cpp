@@ -31,7 +31,7 @@ int main(){
  // Corrupt segment data before opening a cursor; failed construction must
  // return every partially reserved query byte.
  db->checkpoint();
- std::filesystem::path segment;for(const auto& e:std::filesystem::directory_iterator(dir))if(e.path().filename().string().rfind("SEG5-",0)==0)segment=e.path();
+ std::filesystem::path segment;for(const auto& e:std::filesystem::directory_iterator(dir))if(e.path().filename().string().rfind("SEG6-",0)==0)segment=e.path();
  assert(!segment.empty());std::fstream file(segment,std::ios::in|std::ios::out|std::ios::binary);assert(file);file.seekg(136);char ch;file.read(&ch,1);assert(file);ch^=1;file.seekp(136);file.write(&ch,1);file.flush();assert(file);
  auto corrupt_query_memory_before=db->metrics().memory_used_bytes;fails([&]{db->scan({1},0,2);},"checksum");assert(db->metrics().active_queries==0&&db->metrics().memory_used_bytes==corrupt_query_memory_before);
  db.reset();std::filesystem::remove_all(dir);
