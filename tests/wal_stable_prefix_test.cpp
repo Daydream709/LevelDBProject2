@@ -57,12 +57,12 @@ void check_prefix(const fs::path& dir,bool pipeline,bool appended) {
   for(int i=0;i<6;++i)batch.push_back({2,i,double(20+i)});
   assert(db->write_batch(batch,sync)==2);
   const auto committed_end=fs::file_size(dir/"WAL");
-  assert(committed_end-cut==24+6*24+4);
+  assert(committed_end-cut==20+6*24);
   const auto stable=bytes(dir/"WAL").substr(cut);
   Pause pending(appended?"SHARD_PUBLISH":"GROUP");
   std::thread writer([&]{assert(db->put({3,0,30},sync)==3);});
   pending.wait();
-  const size_t pending_frame=24+24+4;
+  const size_t pending_frame=20+24;
   assert(fs::file_size(dir/"WAL")==committed_end+(appended?pending_frame:0));
 
   frozen.release();
@@ -71,14 +71,14 @@ void check_prefix(const fs::path& dir,bool pipeline,bool appended) {
   // six-point frame. A fully appended pending frame leaves all six points eligible.
   const auto prefix_length=stable.size()-(appended?0:pending_frame);
   auto tmp=bytes(dir/"WAL.tmp");
-  assert(tmp.size()==36+prefix_length);
-  assert(tmp.substr(36)==stable.substr(0,prefix_length));
+  assert(tmp.size()==28+prefix_length);
+  assert(tmp.substr(28)==stable.substr(0,prefix_length));
   pending.release();
   writer.join();
   const auto expected_suffix=bytes(dir/"WAL").substr(cut);
   copied.release();
   checkpoint.join();
-  assert(bytes(dir/"WAL").substr(36)==expected_suffix);
+  assert(bytes(dir/"WAL").substr(28)==expected_suffix);
  }
  db.reset();
  db=DB::open(dir.string(),opts);

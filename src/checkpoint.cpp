@@ -7,14 +7,11 @@ namespace tsdb {
 using namespace internal;
 using State=DB::State;
 namespace {
-constexpr uint32_t segment_magic=0x36475354;
-constexpr uint64_t segment_header_bytes=120,series_row_bytes=56,block_row_bytes=Segment::summary_row;
 constexpr size_t writer_series_limit=16384;
 
 void saturating_add(uint64_t& target,uint64_t value){target=value>std::numeric_limits<uint64_t>::max()-target?std::numeric_limits<uint64_t>::max():target+value;}
 size_t compaction_bytes_at_level(size_t base,uint32_t level){size_t value=base;for(uint32_t i=0;i<level;++i){if(value>std::numeric_limits<size_t>::max()/2)return std::numeric_limits<size_t>::max();value*=2;}return value;}
 void put_i64(std::vector<uint8_t>& bytes,int64_t value){uint64_t bits;std::memcpy(&bits,&value,8);u64(bytes,bits);}
-uint32_t checksum(const uint8_t* bytes,size_t length){return crc(bytes,length);}
 
 // Thread-local capture makes checkpoint stages exclusive without mixing concurrent compaction.
 struct CheckpointCapture { CheckpointEvent event; uint64_t* child_ns=nullptr; };
@@ -38,7 +35,17 @@ class SegmentWriter {
  std::array<uint64_t,3> write_calls_{},write_bytes_{};
  size_t buffered_block_bytes_=0;
  State& state_;int fd_=-1;uint64_t id_=0;int64_t window_=0;std::string tmp_,final_;uint32_t level_=0;bool compaction_=false,renamed_=false,completed_=false;
- std::vector<SeriesBuild> series_;std::vector<SegmentBlock> blocks_;std::array<Item,Segment::block_points> pending_{};std::array<uint8_t,8+16+Segment::block_points*24> block_buffer_{};size_t pending_count_=0;uint64_t body_bytes_=0,point_count_=0,compaction_writeback_offset_=0;Version min_version_=std::numeric_limits<Version>::max(),max_version_=0;int64_t min_timestamp_=std::numeric_limits<int64_t>::max(),max_timestamp_=std::numeric_limits<int64_t>::min();size_t target_bytes_=0;MemoryCharge workspace_;
+ std::vector<SeriesBuild> series_;std::vector<SegmentBlock> blocks_;std::array<Item,Segment::block_points> pending_{};std::array<uint8_t,Segment::max_block_bytes> block_buffer_{};size_t pending_count_=0;uint64_t body_bytes_=0,point_count_=0,compaction_writeback_offset_=0;Version min_version_=std::numeric_limits<Version>::max(),max_version_=0;int64_t min_timestamp_=std::numeric_limits<int64_t>::max(),max_timestamp_=std::numeric_limits<int64_t>::min();size_t target_bytes_=0;MemoryCharge workspace_;
+ // The encoded index strides differ from the padded in-memory entries.
+ template<class Entry> void reserve_index_slot(std::vector<Entry>& entries){
+  if(entries.size()<entries.capacity())return;
+  const size_t previous=entries.capacity();
+  if(previous==entries.max_size())fail("segment index capacity exhausted");
+  const size_t next=previous>entries.max_size()/2?entries.max_size():std::max<size_t>(1,previous*2);
+  workspace_.reserve_more(state_.memory,next*sizeof(Entry));
+  entries.reserve(next);
+  workspace_.release(previous*sizeof(Entry));
+ }
  void open_file(){
   std::lock_guard<std::mutex> lock(state_.mu);
   for(;;){
@@ -78,16 +85,17 @@ class SegmentWriter {
   if(!pending_count_)return;
   if(blocks_.size()==std::numeric_limits<uint32_t>::max())fail("segment block count exhausted");
   auto encoded=profile_call(state_,compaction_,GorillaEncode,[&]{return encode_gorilla_block(pending_.data(),pending_count_);});
-  uint32_t sum=checksum(encoded.data(),encoded.size());
-  if(encoded.size()>block_buffer_.size()-8)fail("encoded block exceeds output buffer");
-  uint32_t payload=uint32_t(8+encoded.size());
+  if(encoded.size()>block_buffer_.size()-Segment::count_bytes)fail("encoded block exceeds output buffer");
+  uint32_t payload=uint32_t(Segment::count_bytes+encoded.size());
   // Offsets include earlier blocks still buffered in this writer.
   uint64_t position=segment_header_bytes+body_bytes_;
   if(payload>block_buffer_.size()-buffered_block_bytes_)write_buffered_blocks();
   uint8_t* dest=block_buffer_.data()+buffered_block_bytes_;
-  put32(dest,uint32_t(pending_count_));put32(dest+4,sum);
-  std::memcpy(dest+8,encoded.data(),encoded.size());buffered_block_bytes_+=payload;
-  workspace_.reserve_more(state_.memory,block_row_bytes);body_bytes_+=payload;blocks_.push_back({position,pending_[0].t,pending_[pending_count_-1].t,uint32_t(pending_count_),sum,payload});
+  put32(dest,uint32_t(pending_count_));
+  std::memcpy(dest+Segment::count_bytes,encoded.data(),encoded.size());buffered_block_bytes_+=payload;
+  reserve_index_slot(blocks_);
+  body_bytes_+=payload;
+  blocks_.push_back({position,pending_[0].t,pending_[pending_count_-1].t,uint32_t(pending_count_),payload});
   auto& stats=blocks_.back();
   stats.minimum=stats.maximum=stats.first_value=pending_[0].v;
   stats.max_version=pending_[0].version;
@@ -105,14 +113,18 @@ class SegmentWriter {
  }
  ~SegmentWriter(){if(state_.write_profiling){std::lock_guard<std::mutex> lock(state_.write_profile_mu);auto& calls=compaction_?state_.maintenance_profile.compaction_segment_write_calls:state_.maintenance_profile.flush_segment_write_calls;auto& bytes=compaction_?state_.maintenance_profile.compaction_segment_write_bytes:state_.maintenance_profile.flush_segment_write_bytes;for(size_t i=0;i<3;++i){calls[i]+=write_calls_[i];bytes[i]+=write_bytes_[i];}}if(fd_>=0)::close(fd_);if(!tmp_.empty())::unlink(tmp_.c_str());if(renamed_&&!completed_&&!final_.empty())::unlink(final_.c_str());}
  uint64_t file_id()const{return id_;}
- uint64_t estimated_bytes()const{return body_bytes_+pending_count_*24+series_.size()*series_row_bytes+blocks_.size()*block_row_bytes+segment_header_bytes;}
+ uint64_t estimated_bytes()const{
+  const size_t pending_bytes=pending_count_?Segment::min_block_bytes+pending_count_*24+Segment::summary_row:0;
+  return segment_header_bytes+body_bytes_+pending_bytes+series_.size()*series_entry_bytes+blocks_.size()*Segment::summary_row;
+ }
  bool should_roll()const{return estimated_bytes()>=target_bytes_||series_.size()>=(compaction_?state_.max_series:writer_series_limit);}
  void append(uint64_t series_id,const Item& item){
   if(item.version==0)fail("invalid segment item version");
   if(window_id(item.t,state_.time_window_ticks)!=window_)fail("segment writer received a point outside its time window");
   if(series_.empty()||series_.back().id!=series_id){
    flush_block();if(!series_.empty()&&series_.back().id>=series_id)fail("segment writer series order violation");
-   workspace_.reserve_more(state_.memory,series_row_bytes);series_.push_back({series_id,0,uint64_t(blocks_.size()),item.t,item.t,0});
+   reserve_index_slot(series_);
+   series_.push_back({series_id,0,uint64_t(blocks_.size()),item.t,item.t,0});
   }else if(series_.back().high>=item.t)fail("segment writer timestamp order violation");
   pending_[pending_count_++]=item;min_version_=std::min(min_version_,item.version);max_version_=std::max(max_version_,item.version);min_timestamp_=std::min(min_timestamp_,item.t);max_timestamp_=std::max(max_timestamp_,item.t);
   if(pending_count_==Segment::block_points)flush_block();
@@ -127,7 +139,13 @@ class SegmentWriter {
   auto flush_index=[&](CheckpointFileType type,size_t category){if(!index_batch_used)return;checkpoint_write(state_,fd_,index_batch.get(),index_batch_used,type);if(state_.write_profiling){++write_calls_[category];write_bytes_[category]+=index_batch_used;}index_batch_used=0;};
   auto append_index=[&](const std::vector<uint8_t>& row,CheckpointFileType type,size_t category){if(row.size()>index_batch_capacity)fail("index row exceeds batch capacity");if(row.size()>index_batch_capacity-index_batch_used)flush_index(type,category);std::memcpy(index_batch.get()+index_batch_used,row.data(),row.size());index_batch_used+=row.size();};
   off_t series_offset=::lseek(fd_,0,SEEK_CUR);if(series_offset<0)sysfail("locate segment series index");
-  for(const auto& entry:series_){std::vector<uint8_t> row;row.reserve(series_row_bytes);u64(row,entry.id);put_i64(row,entry.low);put_i64(row,entry.high);u64(row,entry.count);u64(row,entry.first_block);u32(row,entry.block_count);u32(row,0);u32(row,crc(row.data(),row.size()));u32(row,0);if(row.size()!=series_row_bytes)fail("invalid segment series index encoding");append_index(row,SegmentSeriesIndex,1);}
+  for(const auto& entry:series_){
+   std::vector<uint8_t> row;row.reserve(series_entry_bytes);
+   u64(row,entry.id);put_i64(row,entry.low);put_i64(row,entry.high);
+   u64(row,entry.count);u64(row,entry.first_block);u32(row,entry.block_count);
+   if(row.size()!=series_entry_bytes)fail("invalid segment series index encoding");
+   append_index(row,SegmentSeriesIndex,1);
+  }
   flush_index(SegmentSeriesIndex,1);
   off_t block_offset=::lseek(fd_,0,SEEK_CUR);if(block_offset<0)sysfail("locate segment block index");
   // One index stride per file keeps row lookup constant time. Sparse L0
@@ -137,19 +155,24 @@ class SegmentWriter {
    std::vector<uint8_t> row;
    row.reserve(row_bytes);
    u64(row,entry.offset);put_i64(row,entry.first);put_i64(row,entry.last);
-   u32(row,entry.count);u32(row,entry.checksum);u32(row,entry.payload);
+   u32(row,entry.count);u32(row,entry.payload);
    if(row_bytes==Segment::summary_row){
     u64(row,gorilla_bits(entry.first_value));
     u64(row,gorilla_bits(entry.minimum));
     u64(row,gorilla_bits(entry.maximum));
     u64(row,entry.max_version);
    }
-   u32(row,crc(row.data(),row.size()));
+   if(row.size()!=row_bytes)fail("invalid segment block index encoding");
    append_index(row,SegmentBlockIndex,2);
   }
   flush_index(SegmentBlockIndex,2);
   off_t end=::lseek(fd_,0,SEEK_CUR);if(end<0)sysfail("locate segment end");
-  std::vector<uint8_t> header;header.reserve(segment_header_bytes);u32(header,segment_magic);u32(header,1);u64(header,id_);put_i64(header,window_);u64(header,min_version_);u64(header,max_version_);u64(header,series_.size());u64(header,point_count_);u64(header,uint64_t(series_offset));u64(header,uint64_t(block_offset));u64(header,blocks_.size());u64(header,uint64_t(end));put_i64(header,state_.time_window_ticks);put_i64(header,min_timestamp_);put_i64(header,max_timestamp_);u32(header,uint32_t(row_bytes));u32(header,crc(header.data(),header.size()));if(header.size()!=segment_header_bytes)fail("invalid segment header encoding");
+  std::vector<uint8_t> header;header.reserve(segment_header_bytes);
+  u32(header,segment_magic);u32(header,1);u64(header,id_);put_i64(header,window_);
+  u64(header,min_version_);u64(header,max_version_);u64(header,series_.size());u64(header,point_count_);
+  u64(header,uint64_t(series_offset));u64(header,uint64_t(block_offset));u64(header,blocks_.size());u64(header,uint64_t(end));
+  put_i64(header,state_.time_window_ticks);put_i64(header,min_timestamp_);put_i64(header,max_timestamp_);u32(header,uint32_t(row_bytes));
+  if(header.size()!=segment_header_bytes)fail("invalid segment header encoding");
   checkpoint_pwrite(state_,fd_,header.data(),header.size(),0,SegmentHeader); }
   fault(compaction_?"compaction_before_segment_sync":"checkpoint_before_segment_sync");profile_call(state_,compaction_,FileSync,[&]{if(fsync_once(fd_)<0)sysfail("sync segment");});
   fault(compaction_?"compaction_after_segment_sync":"checkpoint_after_segment_sync");if(::close(fd_)<0){fd_=-1;sysfail("close segment");}fd_=-1;
@@ -166,7 +189,10 @@ struct FlushGreater {
 };
 
 void publish_manifest(State& s,const std::string& phase,Version version,bool has_cutoff,int64_t cutoff,uint64_t next_id,const std::vector<SegmentRef>& refs,size_t high_count,bool& rename_attempted){
- size_t estimate=4096;if(refs.size()>(std::numeric_limits<size_t>::max()-estimate)/64)fail("manifest memory estimate overflow");estimate+=refs.size()*64;
+ constexpr size_t bytes_per_segment=manifest_segment_bytes+sizeof(const SegmentRef*);
+ size_t estimate=4096+manifest_header_bytes;
+ if(refs.size()>(std::numeric_limits<size_t>::max()-estimate)/bytes_per_segment)fail("manifest memory estimate overflow");
+ estimate+=refs.size()*bytes_per_segment;
  MemoryCharge memory;memory.acquire(s.memory,estimate);auto data=encode_manifest(version,has_cutoff,cutoff,s.time_window_ticks,next_id,refs,high_count);
  auto tmp=s.directory+"/MANIFEST.tmp",path=s.directory+"/MANIFEST";int fd=::open(tmp.c_str(),O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC,0644);if(fd<0)sysfail("create manifest");
  try{checkpoint_write(s,fd,data.data(),data.size(),ManifestFile);fault((phase+"_before_manifest_sync").c_str());if(fsync_once(fd)<0)sysfail("sync manifest");fault((phase+"_after_manifest_sync").c_str());if(::close(fd)<0){fd=-1;sysfail("close manifest");}fd=-1;fault((phase+"_before_manifest_rename").c_str());rename_attempted=true;if(::rename(tmp.c_str(),path.c_str())<0)sysfail("publish manifest");fault((phase+"_after_manifest_rename").c_str());sync_directory(s.directory);fault((phase+"_after_manifest_dirsync").c_str());}
@@ -197,10 +223,9 @@ class WalRotation {
   fault("wal_rotate_before_create");
   fd_=::open(temporary_.c_str(),O_CREAT|O_TRUNC|O_RDWR|O_APPEND|O_CLOEXEC,0644);
   if(fd_<0)sysfail("create rotated WAL");
-  std::vector<uint8_t> marker;
-  u32(marker,magic);u32(marker,8);u64(marker,version_);u32(marker,3);
-  u32(marker,crc(marker.data(),marker.size()));u64(marker,version_);
-  u32(marker,crc(marker.data(),marker.size()));
+  std::array<uint8_t,wal_marker_bytes> marker;
+  encode_wal_header(marker.data(),8,version_,3);
+  put64(marker.data()+wal_header_bytes,version_);
   checkpoint_write(state_,fd_,marker.data(),marker.size(),RotatedWal);
  }
  void copy_to(off_t end){

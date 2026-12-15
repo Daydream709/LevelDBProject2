@@ -28,12 +28,15 @@ int main(){
  while(ready.load()!=8)std::this_thread::yield();
  while(attempted.load()!=8)std::this_thread::yield();
  release=true;for(auto& t:threads)t.join();assert(success==2);
- // Corrupt segment data before opening a cursor; failed construction must
+ // Set an invalid column encoding before opening a cursor. Failed construction must
  // return every partially reserved query byte.
  db->checkpoint();
- std::filesystem::path segment;for(const auto& e:std::filesystem::directory_iterator(dir))if(e.path().filename().string().rfind("SEG6-",0)==0)segment=e.path();
- assert(!segment.empty());std::fstream file(segment,std::ios::in|std::ios::out|std::ios::binary);assert(file);file.seekg(136);char ch;file.read(&ch,1);assert(file);ch^=1;file.seekp(136);file.write(&ch,1);file.flush();assert(file);
- auto corrupt_query_memory_before=db->metrics().memory_used_bytes;fails([&]{db->scan({1},0,2);},"checksum");assert(db->metrics().active_queries==0&&db->metrics().memory_used_bytes==corrupt_query_memory_before);
+ std::filesystem::path segment;for(const auto& e:std::filesystem::directory_iterator(dir))if(e.path().filename().string().rfind("SEG7-",0)==0)segment=e.path();
+ assert(!segment.empty());std::fstream file(segment,std::ios::in|std::ios::out|std::ios::binary);assert(file);
+ file.seekp(116+4);file.put(2);file.flush();assert(file);
+ auto memory_before=db->metrics().memory_used_bytes;
+ fails([&]{db->scan({1},0,2);},"invalid column encoding");
+ assert(db->metrics().active_queries==0&&db->metrics().memory_used_bytes==memory_before);
  db.reset();std::filesystem::remove_all(dir);
  auto dir2=std::filesystem::temp_directory_path()/("tsdb-query-heads-"+std::to_string(getpid()));std::filesystem::remove_all(dir2);
  Options limited;limited.max_active_query_heads=1;auto multi=DB::open(dir2.string(),limited);

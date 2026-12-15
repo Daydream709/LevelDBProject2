@@ -163,16 +163,19 @@ void ensure_directory(const std::filesystem::path& directory) {
    sync_directory(i->parent_path());
  }
 }
-constexpr char root_signature[] = "TSDBROOT3";
-constexpr size_t root_identity_bytes = sizeof(root_signature) - 1 + 4 + 8 + 4;
+constexpr char root_signature[] = "TSDBROOT4";
+constexpr size_t root_identity_bytes = sizeof(root_signature) - 1 + 4 + 8;
 bool root_exists(const std::string& dir, int64_t time_window_ticks) {
  auto root=dir+"/IDENTITY";
  int fd=::open(root.c_str(),O_RDONLY|O_CLOEXEC);
  if(fd<0) {if(errno==ENOENT)return false;sysfail("open identity");}
  struct stat st;if(fstat(fd,&st)<0){int e=errno;::close(fd);errno=e;sysfail("stat identity");}
  uint8_t bytes[root_identity_bytes];size_t n=read_at(fd,bytes,sizeof bytes,0);::close(fd);
- if(n>=sizeof(root_signature)-1&&(std::memcmp(bytes,"TSDBROOT1",sizeof(root_signature)-1)==0||std::memcmp(bytes,"TSDBROOT2",sizeof(root_signature)-1)==0))fail("legacy database format; open it with the previous version and export the data before creating a new database");
- if(st.st_size!=off_t(root_identity_bytes)||n!=root_identity_bytes||std::memcmp(bytes,root_signature,sizeof(root_signature)-1)!=0||get32(bytes+9)!=1||get32(bytes+21)!=crc(bytes,21))fail("invalid database identity");
+ if(n>=9&&std::memcmp(bytes,"TSDBROOT",8)==0&&bytes[8]>='1'&&bytes[8]<='3')
+   fail("legacy database format; open it with the previous version and export the data before creating a new database");
+ if(st.st_size!=off_t(root_identity_bytes)||n!=root_identity_bytes||
+    std::memcmp(bytes,root_signature,sizeof(root_signature)-1)!=0||get32(bytes+9)!=1)
+   fail("invalid database identity");
  uint64_t width_bits=get64(bytes+13);int64_t stored_width;std::memcpy(&stored_width,&width_bits,sizeof stored_width);
  if(stored_width!=time_window_ticks)fail("database time-window width does not match its persisted identity");
  return true;
@@ -181,7 +184,11 @@ void install_root(const std::string& dir, int64_t time_window_ticks) {
  auto temp=dir+"/IDENTITY.tmp", root=dir+"/IDENTITY";
  int fd=::open(temp.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0644);
  if(fd<0) sysfail("create identity");
- std::vector<uint8_t> bytes(root_signature,root_signature+sizeof(root_signature)-1);u32(bytes,1);uint64_t width_bits;std::memcpy(&width_bits,&time_window_ticks,sizeof width_bits);u64(bytes,width_bits);u32(bytes,crc(bytes.data(),bytes.size()));
+ std::vector<uint8_t> bytes(root_signature,root_signature+sizeof(root_signature)-1);
+ u32(bytes,1);
+ uint64_t width_bits;
+ std::memcpy(&width_bits,&time_window_ticks,sizeof width_bits);
+ u64(bytes,width_bits);
  try {write_all(fd,bytes.data(),bytes.size());if(fsync_once(fd)<0)sysfail("sync identity");}
  catch(...) {::close(fd);throw;}
  if(::close(fd)<0) sysfail("close identity");

@@ -69,36 +69,10 @@ SegmentDirectory::SegmentDirectory(const std::vector<SegmentRef>& ordered,const 
 }
 
 namespace {
-// IEEE CRC-32, identical to the persisted format. Only query reads use this.
-inline uint32_t query_crc(const uint8_t* p, size_t n) {
- static const auto tables=[] {
-  std::array<std::array<uint32_t,256>,8> t{};
-  for(uint32_t i=0;i<256;++i){uint32_t c=i;for(int b=0;b<8;++b)c=(c>>1)^(0xedb88320u&(0u-(c&1)));t[0][i]=c;}
-  for(size_t k=1;k<8;++k)for(size_t i=0;i<256;++i){uint32_t c=t[k-1][i];t[k][i]=t[0][c&255]^(c>>8);}
-  return t;
- }();
- uint32_t c=~0u;
- while(n>=8){
-  uint32_t a=get32(p)^c, b=get32(p+4);
-  c=tables[7][a&255]^tables[6][(a>>8)&255]^tables[5][(a>>16)&255]^tables[4][a>>24]
-   ^tables[3][b&255]^tables[2][(b>>8)&255]^tables[1][(b>>16)&255]^tables[0][b>>24];
-  p+=8;n-=8;
- }
- while(n--)c=tables[0][(c^*p++)&255]^(c>>8);
- return ~c;
-}
-
-constexpr uint32_t segment_magic=0x36475354; // TSG6
-constexpr uint32_t manifest_magic=0x34464e4d; // MNF4
-constexpr uint64_t segment_header_bytes=120;
-constexpr uint64_t series_entry_bytes=56;
-constexpr uint64_t manifest_header_bytes=60;
-constexpr uint64_t manifest_segment_bytes=64;
-constexpr uint64_t manifest_high_bytes=24;
+constexpr uint32_t manifest_magic=0x35464e4d; // MNF5
 
 int64_t signed64(const uint8_t* p) { auto bits=get64(p);int64_t value;std::memcpy(&value,&bits,8);return value; }
 void put_i64(std::vector<uint8_t>& bytes,int64_t value) { uint64_t bits;std::memcpy(&bits,&value,8);u64(bytes,bits); }
-uint64_t to_u64(int64_t value) { uint64_t bits;std::memcpy(&bits,&value,8);return bits; }
 }
 
 int64_t window_id(int64_t timestamp,int64_t width) {
@@ -111,7 +85,6 @@ int64_t window_id(int64_t timestamp,int64_t width) {
 std::pair<uint64_t,SegmentEntry> Segment::read_series_index(uint64_t row,IndexPageCursor* cursor) const {
  if(row>=series_count)fail("segment series index out of bounds");
  uint8_t data[series_entry_bytes];if(page_cache)page_cache->read(fd,file_id,0,series_offset,series_count*series_entry_bytes,row*series_entry_bytes,data,sizeof data,cursor);else if(read_at(fd,data,sizeof data,off_t(series_offset+row*series_entry_bytes))!=sizeof data)fail("truncated segment series index");
- if(get32(data+48)!=crc(data,48))fail("segment series index checksum error");
  uint64_t id=get64(data),count=get64(data+24),first=get64(data+32);uint32_t blocks=get32(data+40);int64_t low=signed64(data+8),high=signed64(data+16);
  if(!count||low>high||first>block_count||blocks!=count/block_points+(count%block_points?1:0)||blocks>block_count-first||tsdb::internal::window_id(low,time_window_ticks)!=window_id||tsdb::internal::window_id(high,time_window_ticks)!=window_id)fail("invalid segment series index entry");
  return {id,SegmentEntry{count,first,blocks,low,high}};
@@ -123,8 +96,9 @@ SegmentBlock Segment::read_block_index(uint64_t row) const {
  const size_t size=block_entry_bytes;
  if(page_cache)page_cache->read(fd,file_id,1,block_offset,block_count*size,row*size,data,size);
  else if(read_at(fd,data,size,off_t(block_offset+row*size))!=size)fail("truncated segment block index");
- if(get32(data+size-4)!=crc(data,size-4))fail("segment block index checksum error");
- SegmentBlock block;block.offset=get64(data);block.first=signed64(data+8);block.last=signed64(data+16);block.count=get32(data+24);block.checksum=get32(data+28);block.payload=get32(data+32);
+ SegmentBlock block;
+ block.offset=get64(data);block.first=signed64(data+8);block.last=signed64(data+16);
+ block.count=get32(data+24);block.payload=get32(data+28);
  if(size==summary_row){
   auto value=[&](size_t offset){
    uint64_t bits=get64(data+offset);
@@ -132,14 +106,18 @@ SegmentBlock Segment::read_block_index(uint64_t row) const {
    std::memcpy(&v,&bits,sizeof(v));
    return v;
   };
-  block.first_value=value(36);
-  block.minimum=value(44);
-  block.maximum=value(52);
-  block.max_version=get64(data+60);
+  block.first_value=value(32);
+  block.minimum=value(40);
+  block.maximum=value(48);
+  block.max_version=get64(data+56);
   if(block.max_version<min_version||block.max_version>max_version||block.minimum>block.maximum)
    fail("invalid segment block summary");
  }
- if(!block.count||block.count>block_points||block.first>block.last||block.payload<24||block.payload>24+block.count*24||block.offset<segment_header_bytes||block.offset>series_offset||block.payload>series_offset-block.offset||tsdb::internal::window_id(block.first,time_window_ticks)!=window_id||tsdb::internal::window_id(block.last,time_window_ticks)!=window_id)fail("invalid segment block index entry");
+ if(!block.count||block.count>block_points||block.first>block.last||
+    block.payload<min_block_bytes||block.payload>min_block_bytes+block.count*24||
+    block.offset<segment_header_bytes||block.offset>series_offset||block.payload>series_offset-block.offset||
+    tsdb::internal::window_id(block.first,time_window_ticks)!=window_id||
+    tsdb::internal::window_id(block.last,time_window_ticks)!=window_id)fail("invalid segment block index entry");
  return block;
 }
 
@@ -177,13 +155,13 @@ const uint8_t* CompactionReadWindow::read(int fd,uint64_t data_end,const Segment
 }
 
 size_t Segment::read_block(const SegmentEntry& entry,uint64_t local_block,std::array<Item,block_points>& out,
-                           uint64_t* requests,uint64_t* bytes,CompactionReadWindow* window,bool query_read) const {
+                           uint64_t* requests,uint64_t* bytes,CompactionReadWindow* window,[[maybe_unused]] bool query_read) const {
  if(local_block>=entry.block_count)fail("segment block index out of bounds");
  const auto block=read_block_index(entry.first_block+local_block);
  if(!block.count||block.count>block_points)fail("invalid segment block size");
- std::array<uint8_t,24+block_points*24> scratch;
+ std::array<uint8_t,max_block_bytes> scratch;
  const size_t length=block.payload;
- if(length<24||length>scratch.size())fail("invalid segment block length");
+ if(length<min_block_bytes||length>scratch.size())fail("invalid segment block length");
  const uint8_t* raw;
  if(window&&length<=window->data.size()){
   raw=window->read(fd,series_offset,block,requests,bytes);
@@ -194,21 +172,17 @@ size_t Segment::read_block(const SegmentEntry& entry,uint64_t local_block,std::a
   if(got!=length)fail("truncated segment column block");
   raw=scratch.data();
  }
- if(get32(raw)!=block.count||get32(raw+4)!=block.checksum||
-    (query_read?query_crc(raw+8,length-8):crc(raw+8,length-8))!=block.checksum)fail("segment block checksum error");
+ if(get32(raw)!=block.count)fail("segment block count mismatch");
 #ifdef TSDB_FAST_QUERY_READS
- if (query_read) decode_gorilla_block<true>(raw+8,length-8,block.count,out.data());
+ if (query_read) decode_gorilla_block<true>(raw+count_bytes,length-count_bytes,block.count,out.data());
  else
 #endif
-  decode_gorilla_block(raw+8,length-8,block.count,out.data());
+  decode_gorilla_block(raw+count_bytes,length-count_bytes,block.count,out.data());
  int64_t previous=0;
  for(size_t i=0;i<block.count;++i){
   auto& item=out[i];
-  // The checksummed block endpoints are validated against the window when
-  // the segment index is loaded. With monotonic timestamps, validating every
-  // record's window here would repeat an expensive signed 128-bit division
-  // for all 256 points on every query. Version and ordering checks remain per
-  // record; the endpoint + ordering checks imply the interior window bounds.
+  // Matching the indexed endpoints and enforcing strict ordering bounds all
+  // intermediate timestamps to the same window.
   if(item.version<min_version||item.version>max_version||item.version==0)fail("invalid segment record version");
   if(i&&item.t<=previous)fail("unordered segment time column");previous=item.t;
  }
@@ -244,7 +218,7 @@ std::shared_ptr<Segment> load_segment(const std::string& path,uint64_t expected_
  auto seg=std::make_shared<Segment>();seg->fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC);if(seg->fd<0)sysfail("open segment");
  struct stat st;if(fstat(seg->fd,&st)<0)sysfail("stat segment");if(st.st_size<off_t(segment_header_bytes))fail("truncated segment header");
  uint8_t h[segment_header_bytes];if(read_at(seg->fd,h,sizeof h,0)!=sizeof h)fail("truncated segment header");
- if(get32(h)!=segment_magic||get32(h+4)!=1||get32(h+116)!=crc(h,116))fail("legacy or invalid segment format");
+ if(get32(h)!=segment_magic||get32(h+4)!=1)fail("legacy or invalid segment format");
  seg->file_id=get64(h+8);seg->window_id=signed64(h+16);seg->min_version=get64(h+24);seg->max_version=get64(h+32);
  uint64_t series_count=get64(h+40),point_count=get64(h+48),series_offset=get64(h+56),block_offset=get64(h+64),block_count=get64(h+72),file_size=get64(h+80);
  seg->time_window_ticks=signed64(h+88);seg->min_timestamp=signed64(h+96);seg->max_timestamp=signed64(h+104);seg->file_bytes=file_size;
@@ -271,24 +245,27 @@ std::shared_ptr<Segment> load_segment(const std::string& path,uint64_t expected_
   if(series_points!=entry.count||first_time!=entry.low||previous!=entry.high)fail("segment series time bounds mismatch");
  }
  if(total_points!=point_count||expected_block!=block_count||actual_min!=seg->min_timestamp||actual_max!=seg->max_timestamp||data_position!=series_offset)fail("segment index totals mismatch");
- // The header stores the window ID. Check timestamps against it when data is
- // read; the configured width lives in the manifest and is not duplicated.
  return seg;
 }
 
-std::string segment_path(const std::string& dir,uint64_t id){return dir+"/SEG6-"+std::to_string(id);}
+std::string segment_path(const std::string& dir,uint64_t id){return dir+"/SEG7-"+std::to_string(id);}
 
 Manifest load_manifest(const std::string& dir,int64_t expected_window_ticks,size_t max_series,const std::shared_ptr<IndexBudget>& budget) {
  Manifest result;result.time_window_ticks=expected_window_ticks;auto path=dir+"/MANIFEST";int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC);if(fd<0){if(errno==ENOENT)return result;sysfail("open manifest");}
  struct stat st;if(fstat(fd,&st)<0){int e=errno;::close(fd);errno=e;sysfail("stat manifest");}
- if(st.st_size<off_t(manifest_header_bytes+4)||uint64_t(st.st_size)>uint64_t(std::numeric_limits<size_t>::max())){::close(fd);fail("invalid manifest size");}
+ if(st.st_size<off_t(manifest_header_bytes)||uint64_t(st.st_size)>uint64_t(std::numeric_limits<size_t>::max())){::close(fd);fail("invalid manifest size");}
  std::vector<uint8_t> data(size_t(st.st_size));size_t n=read_at(fd,data.data(),data.size(),0);::close(fd);if(n!=data.size())fail("truncated manifest");auto* b=data.data();
- if(get32(b)!=manifest_magic||get32(b+4)!=2||get32(b+n-4)!=crc(b,n-4))fail("legacy or invalid manifest format/checksum; open the previous version and export the data");
+ if(get32(b)!=manifest_magic||get32(b+4)!=1)fail("legacy or invalid manifest format; open the previous version and export the data");
  result.version=get64(b+8);uint32_t present=get32(b+16);if(present>1)fail("invalid manifest cutoff flag");result.has_cutoff=present;result.cutoff=signed64(b+20);result.time_window_ticks=signed64(b+28);result.next_file_id=get64(b+36);uint64_t segment_count=get64(b+44),high_count=get64(b+52);
  if(result.time_window_ticks<=0||result.time_window_ticks!=expected_window_ticks||!result.next_file_id||segment_count>std::numeric_limits<size_t>::max()||high_count>max_series||high_count>std::numeric_limits<size_t>::max())fail("database time-window or manifest limits do not match");
- if(segment_count>(std::numeric_limits<uint64_t>::max()-manifest_header_bytes-4)/manifest_segment_bytes||manifest_header_bytes+segment_count*manifest_segment_bytes+4!=n)fail("manifest entry bounds invalid");
+ if((n-manifest_header_bytes)%manifest_segment_bytes!=0||
+    (n-manifest_header_bytes)/manifest_segment_bytes!=segment_count)fail("manifest entry bounds invalid");
  result.segments.reserve(size_t(segment_count));uint64_t offset=manifest_header_bytes;std::unordered_set<uint64_t> seen;
- for(uint64_t i=0;i<segment_count;++i){uint8_t row[manifest_segment_bytes];std::memcpy(row,b+offset,sizeof row);if(get32(row+60)!=crc(row,60))fail("manifest segment entry checksum error");uint64_t id=get64(row),bytes=get64(row+16),min_version=get64(row+24),max_version=get64(row+32);int64_t window=signed64(row+8),min_timestamp=signed64(row+40),max_timestamp=signed64(row+48);uint32_t level=get32(row+56);
+ for(uint64_t i=0;i<segment_count;++i){
+  const auto* row=b+offset;
+  uint64_t id=get64(row),bytes=get64(row+16),min_version=get64(row+24),max_version=get64(row+32);
+  int64_t window=signed64(row+8),min_timestamp=signed64(row+40),max_timestamp=signed64(row+48);
+  uint32_t level=get32(row+56);
   if(!id||!seen.insert(id).second||!min_version||min_version>max_version||max_version>result.version||!bytes||min_timestamp>max_timestamp)fail("invalid manifest segment entry");auto segment=load_segment(segment_path(dir,id),id,max_series,budget);if(segment->file_bytes!=bytes||segment->window_id!=window||segment->time_window_ticks!=result.time_window_ticks||segment->min_version!=min_version||segment->max_version!=max_version||segment->min_timestamp!=min_timestamp||segment->max_timestamp!=max_timestamp)fail("manifest segment metadata mismatch");result.next_file_id=std::max(result.next_file_id,id==std::numeric_limits<uint64_t>::max()?id:id+1);result.segments.push_back({std::move(segment),level});offset+=manifest_segment_bytes;
  }
  auto watermarks=dir+"/WATERMARK-"+std::to_string(result.version);int water_fd=::open(watermarks.c_str(),O_RDONLY|O_CLOEXEC);if(water_fd<0)sysfail("open watermark index");
@@ -297,9 +274,17 @@ Manifest load_manifest(const std::string& dir,int64_t expected_window_ticks,size
 }
 
 std::vector<uint8_t> encode_manifest(Version version,bool has_cutoff,int64_t cutoff,int64_t time_window_ticks,uint64_t next_file_id,const std::vector<SegmentRef>& refs,size_t high_count) {
- std::vector<uint8_t> bytes;u32(bytes,manifest_magic);u32(bytes,2);u64(bytes,version);u32(bytes,has_cutoff?1:0);put_i64(bytes,cutoff);put_i64(bytes,time_window_ticks);u64(bytes,next_file_id);u64(bytes,refs.size());u64(bytes,high_count);
+ std::vector<uint8_t> bytes;
+ bytes.reserve(manifest_header_bytes+refs.size()*manifest_segment_bytes);
+ u32(bytes,manifest_magic);u32(bytes,1);u64(bytes,version);u32(bytes,has_cutoff?1:0);
+ put_i64(bytes,cutoff);put_i64(bytes,time_window_ticks);u64(bytes,next_file_id);u64(bytes,refs.size());u64(bytes,high_count);
  std::vector<const SegmentRef*> ordered;ordered.reserve(refs.size());for(const auto& ref:refs)ordered.push_back(&ref);std::sort(ordered.begin(),ordered.end(),[](const auto* a,const auto* b){if(a->segment->window_id!=b->segment->window_id)return a->segment->window_id<b->segment->window_id;return a->segment->file_id<b->segment->file_id;});
- for(const auto* ref:ordered){auto& segment=*ref->segment;u64(bytes,segment.file_id);put_i64(bytes,segment.window_id);u64(bytes,segment.file_bytes);u64(bytes,segment.min_version);u64(bytes,segment.max_version);put_i64(bytes,segment.min_timestamp);put_i64(bytes,segment.max_timestamp);u32(bytes,ref->level);u32(bytes,crc(bytes.data()+bytes.size()-60,60));}
- u32(bytes,crc(bytes.data(),bytes.size()));return bytes;
+ for(const auto* ref:ordered){
+  const auto& segment=*ref->segment;
+  u64(bytes,segment.file_id);put_i64(bytes,segment.window_id);u64(bytes,segment.file_bytes);
+  u64(bytes,segment.min_version);u64(bytes,segment.max_version);
+  put_i64(bytes,segment.min_timestamp);put_i64(bytes,segment.max_timestamp);u32(bytes,ref->level);
+ }
+ return bytes;
 }
 } // namespace tsdb::internal

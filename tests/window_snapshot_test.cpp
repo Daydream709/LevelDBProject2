@@ -46,8 +46,10 @@ int main() {
   db->write_batch(batch);
   db->checkpoint();
   db.reset();
-  auto segment = path / "SEG6-1";
-  flip(segment, 132);
+  auto segment = path / "SEG7-1";
+  // An invalid reserved field forces an error if the query decodes this block.
+  constexpr std::streamoff reserved = 116 + 4 + 3;
+  flip(segment, reserved);
   db = DB::open(path.string(),options);
   for (auto op : {Operation::Count, Operation::Min, Operation::Max}) {
     auto cursor = db->aggregate({1},0,512,512,op);
@@ -64,7 +66,7 @@ int main() {
   } catch (const std::runtime_error&) { failed = true; }
   assert(failed && db->metrics().active_queries == 0);
   db.reset();
-  flip(segment, 132);
+  flip(segment, reserved);
   // A range starting at the second block can use its summary immediately.
   options.segment_block_cache_bytes = 1 << 20;
   db = DB::open(path.string(),options);
@@ -73,7 +75,8 @@ int main() {
   assert(aligned->next(row) && row.count == 256 && row.value == 246);
   assert(!aligned->next(row) && db->metrics().segment_block_cache_misses == 0);
   db.reset();
-  flip(segment, fs::file_size(segment)-12);
+  // The last summary's maximum version must fall within the segment range.
+  flip(segment, fs::file_size(segment)-8);
   failed = false;
   try { db = DB::open(path.string(),options); }
   catch (const std::runtime_error&) { failed = true; }

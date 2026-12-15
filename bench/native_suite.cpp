@@ -49,7 +49,7 @@ static uint64_t directory_bytes(const fs::path& p) {
 }
 static bool is_segment_name(const std::string& name) {
 #if defined(TSDB_ENTERPRISE_BACKEND)
-  return name.rfind("SEG4-",0)==0 || name.rfind("SEG6-",0)==0;
+  return name.rfind("SEG4-",0)==0 || name.rfind("SEG7-",0)==0;
 #else
   return name.rfind("SEG-",0)==0;
 #endif

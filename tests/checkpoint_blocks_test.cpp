@@ -103,8 +103,8 @@ int main() {
   cursor->close();
   db.reset();
 
-  // Corrupting a block payload is detected when the query first reads it.
-  dir = root / "corrupt";
+  // An unsupported timestamp encoding is rejected on the first payload read.
+  dir = root / "invalid-encoding";
   db = DB::open(dir.string());
   std::vector<Point> batch;
   for (int i = 0; i < 600; ++i) batch.push_back({1, i, double(i)});
@@ -112,16 +112,11 @@ int main() {
   db->checkpoint();
   db.reset();
   {
-    constexpr std::streamoff value_offset = 120 + 8 + 16;
-    std::fstream file(dir / "SEG6-1", std::ios::in | std::ios::out | std::ios::binary);
+    constexpr std::streamoff encoding_offset = 116 + 4;
+    std::fstream file(dir / "SEG7-1", std::ios::in | std::ios::out | std::ios::binary);
     assert(file);
-    file.seekg(value_offset);
-    char byte;
-    file.read(&byte, 1);
-    assert(file);
-    byte ^= 1;
-    file.seekp(value_offset);
-    file.write(&byte, 1);
+    file.seekp(encoding_offset);
+    file.put(2);
     assert(file);
   }
   db = DB::open(dir.string());
@@ -138,5 +133,5 @@ int main() {
   db.reset();
   assert(fails([&] { auto wrong = DB::open(dir.string()); }));
   fs::remove_all(root);
-  std::cout << "columnar segment blocks, flush counters, corruption detection, and window option persistence passed\n";
+  std::cout << "columnar segment blocks, flush counters, encoding bounds, and window option persistence passed\n";
 }

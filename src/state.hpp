@@ -35,9 +35,16 @@
 
 namespace tsdb {
 namespace internal {
-constexpr uint32_t magic_v1 = 0x31424454; // TDB1, legacy
-constexpr uint32_t magic = 0x32424454; // TDB2: separately checksummed header
+constexpr uint32_t wal_magic = 0x33424454; // TDB3
+constexpr size_t wal_header_bytes = 20;
+constexpr size_t wal_marker_bytes = wal_header_bytes + 8;
 constexpr size_t max_batch = 65536;
+inline void encode_wal_header(uint8_t* header, uint32_t length, Version version, uint32_t type) {
+ put32(header,wal_magic);
+ put32(header+4,length);
+ put64(header+8,version);
+ put32(header+16,type);
+}
 using internal::fail;
 using internal::u32;
 using internal::u64;
@@ -45,7 +52,6 @@ using internal::put32;
 using internal::put64;
 using internal::get32;
 using internal::get64;
-using internal::crc;
 using namespace internal;
 struct CompactionReadWindow {
  std::array<uint8_t,64*1024> data;
@@ -58,10 +64,16 @@ inline double extreme_value(double a,double b,bool minimum){
  if(a==0&&b==0)return std::signbit(b)==minimum?b:a;
  return minimum?std::min(a,b):std::max(a,b);
 }
+constexpr uint32_t segment_magic=0x37475354; // TSG7
+constexpr size_t segment_header_bytes=116,series_entry_bytes=44;
+constexpr size_t manifest_header_bytes=60,manifest_segment_bytes=60;
 struct Segment {
- static constexpr size_t base_row=40,summary_row=72;
+ static constexpr size_t base_row=32,summary_row=64;
  size_t block_entry_bytes=base_row;
  static constexpr size_t block_points=256;
+ static constexpr size_t count_bytes=4;
+ static constexpr size_t min_block_bytes=count_bytes+16; // Point count and Gorilla column header.
+ static constexpr size_t max_block_bytes=min_block_bytes+block_points*24;
  int fd=-1;uint64_t file_id=0;int64_t window_id=0,time_window_ticks=0,min_timestamp=0,max_timestamp=0;Version min_version=0,max_version=0;uint64_t file_bytes=0;
  uint64_t series_offset=0,series_count=0,block_offset=0,block_count=0;IndexPageCache* page_cache=nullptr;
  ~Segment(){if(fd>=0)::close(fd);}
@@ -183,10 +195,9 @@ struct DB::State {
   std::array<std::vector<InstallItem>,series_shards> install_shards;
   MemoryCharge wal_memory,install_memory;
   std::array<MemoryCharge,series_shards> storage_memory;
-  std::array<std::array<uint8_t,24>,1> wal_headers;
-  std::array<std::array<uint8_t,4>,1> wal_footers;
-  std::array<struct iovec,3> wal_vectors;
-  size_t wal_vector_count=0,wal_bytes=0;
+  std::array<uint8_t,wal_header_bytes> wal_header;
+  std::array<struct iovec,2> wal_vectors;
+  size_t wal_bytes=0;
   Version first_version=0,last_version=0;
   size_t reserved_points=0,reserved_series=0;
   off_t wal_end=0;uint64_t wal_generation=0;

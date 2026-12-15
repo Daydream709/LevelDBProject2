@@ -1206,7 +1206,7 @@ class Runner:
 
 BUILD_TARGETS = [
     "tsdb_native_suite_bench", "tsdb_soak_bench", "tsdb_maintenance_backlog_bench",
-    "tsdb_test", "tsdb_crc_test", "tsdb_model_test", "tsdb_checkpoint_test", "tsdb_levels_test", "tsdb_expiration_test",
+    "tsdb_test", "tsdb_model_test", "tsdb_checkpoint_test", "tsdb_levels_test", "tsdb_expiration_test",
     "tsdb_expiration_level_test", "tsdb_expiration_noop_test", "tsdb_expiration_suffix_test",
     "tsdb_expiration_suffix_matrix_test", "tsdb_checkpoint_blocks_test", "tsdb_time_window_backend_test",
     "tsdb_query_cache_test", "tsdb_write_profile_test", "tsdb_many_series_test", "tsdb_query_mode_test", "tsdb_query_budget_test", "tsdb_flat_index_test",

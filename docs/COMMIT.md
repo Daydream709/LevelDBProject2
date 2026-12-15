@@ -52,10 +52,9 @@ disk lookups, evictions, and watermark backpressure events. Checkpoint snapshot
 memory is charged separately. Allocator RSS and OS page cache can differ from
 these estimates.
 
-The shared byte budget separately charges every pinned segment index. A separate loaded-index
-entry limit is described in CHECKPOINT.md. Each loaded segment is checked
-against the series limit before its index is allocated, but several segments
-may each contain the same series. Test cardinality semantics with
+The shared byte budget charges index pages until the last reader releases
+each page. Each loaded segment is checked against the series limit before
+its index is read. Several segments may contain the same series. Test cardinality semantics with
 `./scripts/series-budget-test.sh` and byte admission with
 `./scripts/memory-budget-test.sh`.
 
@@ -67,11 +66,14 @@ against published state plus tentative high-watermarks and expiration from
 earlier accepted group members. A rejected batch contributes no tentative
 changes or log record. Empty batches and repeated cutoffs return the version at
 their position in the order without a WAL record. Each accepted transaction
-gets a distinct contiguous version and individual checksummed WAL frame.
+gets a distinct contiguous version and an individual TDB3 WAL frame. Its
+20-byte header contains the format identifier, payload length, version and
+record type. A write carries 24 bytes per point and an expiration carries
+one 8-byte cutoff.
 `Version` is an unsigned 64-bit value. If the current version is already
 `UINT64_MAX`, a new write or new expiration fails with `commit version
 exhausted` before WAL append; an empty batch still returns the current version.
-The `scripts/test.sh` regression opens a checksum-valid checkpoint and WAL at
+The `scripts/test.sh` regression opens a checkpoint and WAL at
 `UINT64_MAX`, checks both rejected operations and verifies that the prior point
 survives another reopen without increasing the WAL.
 
@@ -89,21 +91,25 @@ installation captures the old version and filters every new item, even if some
 shards have already been appended. Per-series order and global version order
 remain assigned by the FIFO coordinator; validation is still serial.
 
-A checkpoint waits for any pending commit before freezing a new view. A
-checkpoint already doing file work takes the WAL mutex while holding the state
-mutex at rotation, then copies the exact post-freeze WAL suffix before replacing
-the WAL descriptor. WAL append/sync and rotation cannot operate on the descriptor
-at the same time. This barrier lets the checkpoint retain a commit that arrived
-after its snapshot while keeping queries available during ordinary WAL sync.
+A checkpoint waits for any pending commit before freezing a new view. Rotation
+starts a replacement WAL with a 28-byte base marker containing the checkpoint
+version. It can copy a stable post-freeze prefix before the final commit
+barrier. Under the state and WAL locks it finishes copying the suffix, syncs
+and replaces the WAL, and syncs the directory. This preserves commits that
+arrived after the checkpoint snapshot.
 
 Validation errors occur before the WAL write. On a WAL append, sync or
 installation error, the engine rejects further writes until reopened. Any
-accepted transaction in the failed group can have an uncertain recovery outcome;
-the group as a whole is not one atomic transaction. Recovery accepts complete,
-checksummed frames in version order and rejects or truncates a damaged tail under
-the documented WAL rules. A successful synchronous response follows both sync
-and publication. Retrying an uncertain transaction may encounter a timestamp
-conflict if it was recovered.
+accepted transaction in the failed group can have an uncertain recovery outcome.
+Atomicity applies to each transaction within the group. Recovery reads each
+complete frame in version order, checks its type and length, and replays only
+versions newer than the checkpoint. It truncates a short final header or
+payload only after the complete prefix covers the checkpoint. An invalid
+complete header or a version gap fails recovery. These rules cover process
+termination and partial appends. TDB3 cannot reliably detect storage corruption
+or full-length torn writes after power loss. A successful synchronous response
+follows both sync and publication. Retrying an uncertain transaction may
+encounter a timestamp conflict if it was recovered.
 
 `metrics()` exposes successful WAL sync calls, transactions in synced groups,
 maximum synced group size and cumulative `fdatasync` microseconds. Async groups do

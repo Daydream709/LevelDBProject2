@@ -14,8 +14,6 @@
 using namespace tsdb;
 template<class F> void fails(F f){bool b=false;try{f();}catch(...){b=true;}assert(b);}
 template<class F> void fails_with(F f,const char* message){try{f();}catch(const std::exception& e){assert(std::string(e.what())==message);return;}assert(false);}
-static uint32_t test_crc32(const uint8_t* p,size_t n){uint32_t c=~0u;while(n--){c^=*p++;for(int i=0;i<8;++i)c=(c>>1)^(0xedb88320u&(0u-(c&1)));}return ~c;}
-static void set_le32(std::vector<uint8_t>& b,size_t off,uint32_t x){for(int i=0;i<4;++i)b[off+i]=uint8_t(x>>(8*i));}
 static void set_le64(std::vector<uint8_t>& b,size_t off,uint64_t x){for(int i=0;i<8;++i)b[off+i]=uint8_t(x>>(8*i));}
 static std::vector<uint8_t> read_bytes(const std::filesystem::path& path){std::ifstream f(path,std::ios::binary);assert(f);std::vector<uint8_t> b;char c;while(f.get(c))b.push_back(uint8_t(c));return b;}
 static void write_bytes(const std::filesystem::path& path,const std::vector<uint8_t>& b){std::ofstream f(path,std::ios::binary|std::ios::trunc);assert(f);f.write(reinterpret_cast<const char*>(b.data()),std::streamsize(b.size()));f.flush();assert(f);}
@@ -64,11 +62,11 @@ int main(){
  dir=std::filesystem::temp_directory_path()/("project2-version-overflow-"+std::to_string(getpid()));std::filesystem::remove_all(dir);
  db=DB::open(dir.string());assert(db->put({42,1,42})==1);db->checkpoint();db.reset();
  const uint64_t version_max=std::numeric_limits<uint64_t>::max();
- auto segment=read_bytes(dir/"SEG6-1");assert(segment.size()>=120);set_le64(segment,32,version_max);set_le32(segment,116,test_crc32(segment.data(),116));write_bytes(dir/"SEG6-1",segment);
- auto watermark=read_bytes(dir/"WATERMARK-1");assert(watermark.size()>=32);set_le64(watermark,8,version_max);set_le32(watermark,24,test_crc32(watermark.data(),24));write_bytes(dir/("WATERMARK-"+std::to_string(version_max)),watermark);std::filesystem::remove(dir/"WATERMARK-1");
- auto manifest=read_bytes(dir/"MANIFEST");assert(manifest.size()>=128);set_le64(manifest,8,version_max);size_t segment_row=60;set_le64(manifest,segment_row+32,version_max);set_le32(manifest,segment_row+60,test_crc32(manifest.data()+segment_row,60));set_le32(manifest,manifest.size()-4,test_crc32(manifest.data(),manifest.size()-4));write_bytes(dir/"MANIFEST",manifest);
- auto wal=read_bytes(dir/"WAL");assert(wal.size()==36);set_le64(wal,8,version_max);set_le64(wal,24,version_max);set_le32(wal,20,test_crc32(wal.data(),20));set_le32(wal,32,test_crc32(wal.data(),32));write_bytes(dir/"WAL",wal);
- db=DB::open(dir.string());assert(db->write_batch({})==version_max);fails_with([&]{db->put({42,2,43});},"commit version exhausted");fails_with([&]{db->expire_before(2);},"commit version exhausted");assert(std::filesystem::file_size(dir/"WAL")==36);
+ auto segment=read_bytes(dir/"SEG7-1");assert(segment.size()>=116);set_le64(segment,32,version_max);write_bytes(dir/"SEG7-1",segment);
+ auto watermark=read_bytes(dir/"WATERMARK-1");assert(watermark.size()==24+16);set_le64(watermark,8,version_max);write_bytes(dir/("WATERMARK-"+std::to_string(version_max)),watermark);std::filesystem::remove(dir/"WATERMARK-1");
+ auto manifest=read_bytes(dir/"MANIFEST");assert(manifest.size()==60+60);set_le64(manifest,8,version_max);size_t segment_row=60;set_le64(manifest,segment_row+32,version_max);write_bytes(dir/"MANIFEST",manifest);
+ auto wal=read_bytes(dir/"WAL");assert(wal.size()==28);set_le64(wal,8,version_max);set_le64(wal,20,version_max);write_bytes(dir/"WAL",wal);
+ db=DB::open(dir.string());assert(db->write_batch({})==version_max);fails_with([&]{db->put({42,2,43});},"commit version exhausted");fails_with([&]{db->expire_before(2);},"commit version exhausted");assert(std::filesystem::file_size(dir/"WAL")==28);
  s=db->scan({42},0,3);count=0;while(s->next(p)){assert(p.series_id==42&&p.timestamp==1&&p.value==42);++count;}assert(count==1);s->close();db.reset();
  db=DB::open(dir.string());s=db->scan({42},0,3);assert(s->next(p)&&p.timestamp==1&&!s->next(p));s->close();db.reset();std::filesystem::remove_all(dir);
 }

@@ -204,9 +204,9 @@ struct WatermarkRow {
   int64_t timestamp;
 };
 
-constexpr size_t watermark_row_bytes = 24;
-constexpr size_t watermark_header_bytes = 32;
-constexpr uint32_t watermark_magic = 0x314d5754; // TWM1
+constexpr size_t watermark_row_bytes = 16;
+constexpr size_t watermark_header_bytes = 24;
+constexpr uint32_t watermark_magic = 0x324d5754; // TWM2
 
 struct WatermarkIndexInfo { uint64_t version; uint64_t count; };
 
@@ -216,7 +216,6 @@ inline std::array<uint8_t, watermark_row_bytes> encode_watermark_row(WatermarkRo
   std::memcpy(&bits, &row.timestamp, sizeof(bits));
   put64(data.data(), row.series_id);
   put64(data.data() + 8, bits);
-  put32(data.data() + 16, crc(data.data(), 16));
   return data;
 }
 
@@ -229,8 +228,6 @@ inline WatermarkRow read_watermark_row(int fd, off_t start, uint64_t index) {
   const auto offset = off_t(uint64_t(start) + index * watermark_row_bytes);
   if (read_at(fd, data.data(), data.size(), offset) != data.size())
     throw std::runtime_error("truncated watermark index");
-  if (get32(data.data() + 16) != crc(data.data(), 16) || get32(data.data() + 20) != 0)
-    throw std::runtime_error("watermark index record checksum error");
   auto bits = get64(data.data() + 8);
   int64_t timestamp;
   std::memcpy(&timestamp, &bits, sizeof(timestamp));
@@ -252,14 +249,12 @@ inline bool find_watermark(int fd, off_t start, uint64_t count, uint64_t id, int
   return true;
 }
 
-// Validate the complete index on open. Per-row checksums then protect later
-// lookups without retaining the rows in memory.
+// The on-disk binary search requires strictly increasing series IDs.
 inline WatermarkIndexInfo validate_watermark_index(int fd, uint64_t expected_version) {
   std::array<uint8_t, watermark_header_bytes> header{};
   if (read_at(fd, header.data(), header.size(), 0) != header.size())
     throw std::runtime_error("truncated watermark index header");
-  if (get32(header.data()) != watermark_magic || get32(header.data()+4) != 1 ||
-      get32(header.data()+24) != crc(header.data(), 24) || get32(header.data()+28) != 0)
+  if (get32(header.data()) != watermark_magic || get32(header.data()+4) != 1)
     throw std::runtime_error("invalid watermark index header");
   WatermarkIndexInfo info{get64(header.data()+8), get64(header.data()+16)};
   if (info.version != expected_version) throw std::runtime_error("watermark index version mismatch");
@@ -313,7 +308,6 @@ WatermarkIndexInfo write_watermark_index(int fd, int old_fd, uint64_t old_count,
   std::array<uint8_t, watermark_header_bytes> header{};
   put32(header.data(), watermark_magic); put32(header.data()+4, 1);
   put64(header.data()+8, version); put64(header.data()+16, count);
-  put32(header.data()+24, crc(header.data(), 24));
   pwrite_all(fd, header.data(), header.size(), 0);
   return {version, count};
 }

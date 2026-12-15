@@ -49,7 +49,6 @@ foreach(test_name IN ITEMS
   query_exception_lifetime_test
   query_isolated_paths_test
   test
-  crc_test
   gorilla_test
   format_identity_test
   compressed_database_test

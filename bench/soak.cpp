@@ -34,7 +34,7 @@ static void advise_segment_cache_away(const fs::path& dir){
  for(const auto& entry:fs::directory_iterator(dir)){
   if(!entry.is_regular_file())continue;auto name=entry.path().filename().string();
 #if defined(TSDB_ENTERPRISE_BACKEND)
-  if(name.rfind("SEG6-",0)!=0)continue;
+  if(name.rfind("SEG7-",0)!=0)continue;
 #else
   if(name.rfind("SEG-",0)!=0)continue;
 #endif

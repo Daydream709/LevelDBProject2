@@ -295,7 +295,7 @@ add_disk(source,id,position,primed_count?&primed:nullptr,primed_count,std::move(
   try{return next_plain(out);}catch(...){close();throw;}
  }
  // COUNT consumes decoded runs directly; it does not materialize intermediate Points.
- // Full blocks still pass the normal checksum, decode and cache ownership paths.
+ // Full blocks still use the normal decode and cache ownership paths.
  bool next_count(AggregateResult& out){
   static_assert(Counting&&AggregateOrder,"count requires bucket order");
   if(closed)return false;

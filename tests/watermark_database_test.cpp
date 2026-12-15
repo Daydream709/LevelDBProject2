@@ -42,12 +42,13 @@ int main() {
  for(uint64_t i=0;i<7;++i){auto cursor=db->scan({100+i},0,20);Point p;assert(cursor->next(p)&&p.series_id==100+i&&p.timestamp==10);assert(!cursor->next(p));}
  rejected=false;try{db->put({100,10,0});}catch(const std::runtime_error&){rejected=true;}assert(rejected);
  db.reset();db=DB::open(dir.string(),o);assert(db->metrics().historical_series==7);db.reset();fs::remove_all(dir);
- // A checksum error encountered by a cold lookup must not make an existing
+ // A short read encountered by a cold lookup must not make an existing
  // series look new, and must not append a transaction to the WAL.
  o.high_watermark_cache_bytes=2*internal::WatermarkCache::entry_charge;
  db=DB::open(dir.string(),o);assert(db->put({99,10,1})==1);db->checkpoint();db.reset();
  db=DB::open(dir.string(),o);const auto before=fs::file_size(dir/"WAL");
- {std::fstream index(dir/"WATERMARK-1",std::ios::in|std::ios::out|std::ios::binary);assert(index);index.seekg(48);char byte;index.read(&byte,1);byte^=1;index.seekp(48);index.write(&byte,1);index.flush();}
+ assert(fs::file_size(dir/"WATERMARK-1")==24+16);
+ fs::resize_file(dir/"WATERMARK-1",24+15);
  rejected=false;try{db->put({99,11,2});}catch(const std::runtime_error&){rejected=true;}assert(rejected);assert(fs::file_size(dir/"WAL")==before);
  db.reset();fs::remove_all(dir);
  // Independent writes must be split into groups that fit the cache; grouping

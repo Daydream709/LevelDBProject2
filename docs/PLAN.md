@@ -4,6 +4,8 @@
 > status and later validation are maintained in
 > [results/ACCEPTANCE.md](../results/ACCEPTANCE.md); statements below about
 > missing features describe the earlier baseline unless explicitly updated.
+> The current engine uses TDB3 WAL frames and TSG7 segments without CRCs.
+> See [CHECKPOINT.md](CHECKPOINT.md) for the current file layout and recovery rules.
 
 The repository initially contained a design document and no engine. The external
 `/home/ubuntu/leveldb_project2/project2_prototypes` contains Python prototypes,
@@ -32,7 +34,7 @@ final engine. WAL and obsolete files can accumulate during a delayed or failed c
 the active generation grows until a checkpoint, writers are serialized, and no sharding, byte-bounded
 compaction, or comprehensive global RSS budget exists, and only a limited batch size is accepted.
 
-## Current verification limits
+## Historical verification limits
 
 WAL v2 has a protected header and complete-frame checksum; legacy v1 is read-only compatible for recovery, followed by v2 appends. Fault injection exists only in a dedicated test executable. Seventy-six SIGKILL cases cover 60 batch WAL phase cases, 10 acknowledged writes and six expiration cases, not the wider required failure matrix or power loss. A simulated sync failure verifies poison/recovery semantics. A fixed-seed independent model covers writes, expiration, scans and COUNT, and a short 4-writer/16-reader test checks batch atomicity. GCC ThreadSanitizer cannot link because `libtsan_preinit.o` is missing; the available Clang ThreadSanitizer subsequently passed the model and budget tests. ASan/UBSan were exercised with LeakSanitizer disabled because ptrace is unavailable in this sandbox. These are limited tests, not performance or scale acceptance.
 

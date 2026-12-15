@@ -66,7 +66,8 @@ int main(){
  int64_t v; assert(find_watermark(y,watermark_header_bytes,5,3,v)&&v==15);
  assert(find_watermark(y,watermark_header_bytes,5,7,v)&&v==20);
  assert(!find_watermark(y,watermark_header_bytes,5,5,v));
- uint8_t c=1;pwrite_all(y,&c,1,watermark_header_bytes+16);bool bad=false;
+ // Duplicate the first series ID in the next row to exercise the ordering check.
+ uint8_t c=1;pwrite_all(y,&c,1,watermark_header_bytes+watermark_row_bytes);bool bad=false;
  try{validate_watermark_index(y,2);}catch(const std::runtime_error&){bad=true;}assert(bad);
  char directory[]="/tmp/watermark-publish-XXXXXX";assert(mkdtemp(directory));
  std::string path=std::string(directory)+"/WATERMARK-1";

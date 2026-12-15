@@ -26,16 +26,17 @@ target = Path(sys.argv[2]).resolve()
 target.mkdir()
 names = {entry.name for entry in source.iterdir()}
 if not {"IDENTITY", "MANIFEST", "WAL"}.issubset(names) or not any(
-        name.startswith("SEG6-") for name in names):
+        name.startswith("SEG7-") for name in names):
     raise SystemExit("source is missing database files")
 for entry in source.iterdir():
     if entry.name == "LOCK":
         continue
     if entry.is_symlink() or not entry.is_file():
         raise SystemExit("unexpected non-file database entry: " + entry.name)
-    if entry.name.startswith("SEG6-") and entry.name[5:].isdigit():
+    if entry.name.startswith("SEG7-") and entry.name[5:].isdigit():
         os.link(entry, target / entry.name)
-    elif entry.name in {"IDENTITY", "MANIFEST", "WAL"}:
+    elif entry.name in {"IDENTITY", "MANIFEST", "WAL"} or (
+            entry.name.startswith("WATERMARK-") and entry.name[10:].isdigit()):
         shutil.copyfile(entry, target / entry.name)
     else:
         raise SystemExit("unexpected database file: " + entry.name)
