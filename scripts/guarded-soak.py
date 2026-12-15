@@ -59,7 +59,7 @@ def validate_base(source, base_timestamps):
 def clone_db(source, target):
     target.mkdir()
     names = {p.name for p in source.iterdir()}
-    if not {'IDENTITY', 'MANIFEST', 'WAL'} <= names or not any(n.startswith('SEG5-') for n in names):
+    if not {'IDENTITY', 'MANIFEST', 'WAL'} <= names or not any(n.startswith('SEG6-') for n in names):
         raise RuntimeError('source missing DB files')
     for entry in source.iterdir():
         name = entry.name
@@ -67,7 +67,7 @@ def clone_db(source, target):
             continue
         if entry.is_symlink() or not entry.is_file():
             raise RuntimeError('source contains unexpected non-file entry: ' + name)
-        if name.startswith('SEG5-') and name[5:].isdigit():
+        if name.startswith('SEG6-') and name[5:].isdigit():
             os.link(entry, target / name)
         elif name in ('IDENTITY', 'MANIFEST', 'WAL'):
             shutil.copyfile(entry, target / name)

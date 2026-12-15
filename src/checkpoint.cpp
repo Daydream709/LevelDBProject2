@@ -299,14 +299,40 @@ bool compact_once(State& s){
   cutoff=s.checkpoint_cutoff;
   expiration_cleanup=s.directory_view->expiration;
   auto files=candidate->files;
-  std::sort(files.begin(),files.end(),[](const auto& a,const auto& b){if(a.level!=b.level)return a.level<b.level;return a.segment->file_id<b.segment->file_id;});
+  std::sort(files.begin(),files.end(),[expiration_cleanup](const auto& a,const auto& b){
+   if(a.level!=b.level)return a.level<b.level;
+   if(!expiration_cleanup&&a.segment->file_bytes!=b.segment->file_bytes)
+    return a.segment->file_bytes<b.segment->file_bytes;
+   return a.segment->file_id<b.segment->file_id;
+  });
   std::vector<SegmentRef> candidates;
   if(expiration_cleanup){auto expired=std::find_if(files.begin(),files.end(),[&](const auto& ref){return ref.segment->min_timestamp<cutoff&&ref.segment->max_timestamp>=cutoff;});if(expired==files.end())return false;source_level=expired->level;candidates.push_back(*expired);for(const auto& ref:files)if(ref.level==source_level&&ref.segment->file_id!=expired->segment->file_id)candidates.push_back(ref);}
   else {
-   std::map<uint32_t,std::vector<SegmentRef>> levels;for(const auto& ref:files)levels[ref.level].push_back(ref);
-   size_t largest=0;for(const auto& [level,level_files]:levels)if(level_files.size()>largest){largest=level_files.size();source_level=level;}
-   if(largest>=2)candidates=levels[source_level];
-   else {candidates.assign(files.begin(),files.begin()+std::min<size_t>(2,files.size()));source_level=candidates.back().level;}
+   // Compare the input bytes per file eliminated by a same-level merge.
+   // Within a level, the smallest prefix maximizes fan-in under the byte cap.
+   size_t best_bytes=0;
+   for(size_t first=0;first<files.size();){
+    const auto level=files[first].level;
+    const auto limit=compaction_bytes_at_level(s.compaction_max_input_bytes,level);
+    size_t bytes=0,count=0;
+    while(first+count<files.size()&&files[first+count].level==level&&count<8){
+     const auto size=files[first+count].segment->file_bytes;
+     if(size>limit-bytes)break;
+     bytes+=size;
+     ++count;
+    }
+    if(count>=2&&(candidates.empty()||
+       __int128(bytes)*(candidates.size()-1)<__int128(best_bytes)*(count-1))){
+     best_bytes=bytes;
+     source_level=level;
+     candidates.assign(files.begin()+first,files.begin()+first+count);
+    }
+    while(first<files.size()&&files[first].level==level)++first;
+   }
+   if(candidates.empty()){
+    candidates.assign(files.begin(),files.begin()+2);
+    source_level=candidates.back().level;
+   }
   }
   input_limit=compaction_bytes_at_level(s.compaction_max_input_bytes,source_level);output_target=input_limit;
   for(const auto& ref:candidates){if(inputs.size()>=8)break;if(ref.segment->file_bytes>input_limit-input_bytes){if(inputs.empty()&&expiration_cleanup){inputs.push_back(ref);input_bytes=size_t(std::min<uint64_t>(ref.segment->file_bytes,std::numeric_limits<size_t>::max()));source_level=ref.level;output_level=ref.level+1;input_limit=compaction_bytes_at_level(s.compaction_max_input_bytes,ref.level);output_target=input_limit;}break;}inputs.push_back(ref);input_bytes+=size_t(ref.segment->file_bytes);}

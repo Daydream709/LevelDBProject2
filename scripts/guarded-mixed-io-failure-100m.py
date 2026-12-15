@@ -49,7 +49,7 @@ def write_artifact_hashes(output, base):
         if path == manifest_path:
             continue
         base_segment = base / path.name
-        if rel.startswith('database/SEG5-') and base_segment.is_file() and os.path.samefile(path, base_segment):
+        if rel.startswith('database/SEG6-') and base_segment.is_file() and os.path.samefile(path, base_segment):
             shared_segments.append({'path': rel, 'source': str(base_segment), 'bytes': path.stat().st_size})
             continue
         digest = hashlib.sha256()

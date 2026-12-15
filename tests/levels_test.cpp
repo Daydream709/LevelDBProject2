@@ -101,6 +101,43 @@ int main() {
   cascaded->close();
   db.reset();
 
+  // Four large L1 files and two tiny L0 files reach the trigger together.
+  // Reducing the fan-out by one only requires rewriting the two small files.
+  dir = root / "selective";
+  Options selective = options;
+  selective.time_window_ticks = 100000;
+  selective.compaction_trigger_files = 6;
+  db = DB::open(dir.string(), selective);
+  int64_t next = 0;
+  for (int round = 0; round < 4; ++round) {
+    for (int file = 0; file < 6-round; ++file) {
+      std::vector<Point> points;
+      for (int i = 0; i < 512; ++i, ++next)
+        points.push_back({1,next,double(next)});
+      db->write_batch(points);
+      db->checkpoint();
+    }
+    db->compact();
+    assert(segment_count(dir) == size_t(round+1));
+  }
+  const auto before = db->metrics();
+  for (int i = 0; i < 2; ++i, ++next) {
+    db->put({1,next,double(next)});
+    db->checkpoint();
+  }
+  db->compact();
+  assert(segment_count(dir) == 5);
+  assert(db->metrics().compaction_bytes_read - before.compaction_bytes_read < 1024);
+  db.reset();
+  db = DB::open(dir.string(), selective);
+  auto merged = db->scan({1},0,next);
+  for (int64_t t = 0; t < next; ++t) {
+    Point p{};
+    assert(merged->next(p) && p.timestamp == t && p.value == double(t));
+  }
+  assert(!merged->next(extra));
+  db.reset();
+
   // Compaction may combine flush files split only by the flush-side series
   // cap. Its output must be able to contain the full configured series set,
   // or otherwise the LSM can never reduce its file count at high cardinality.

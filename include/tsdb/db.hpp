@@ -15,7 +15,9 @@ struct WriteOptions { bool sync = false; };
 struct Options {
   size_t max_memory_bytes = 448 * 1024 * 1024;
   size_t max_buffer_points = 524288;
-  size_t flush_points = 131072;
+  // Leave room for a second generation while the first one is being flushed.
+  static constexpr size_t default_flush_points = 262144;
+  size_t flush_points = default_flush_points;
   size_t max_frozen_generations = 3;
   size_t max_pending_flush_bytes = 128 * 1024 * 1024;
   int64_t time_window_ticks = 1000000;
