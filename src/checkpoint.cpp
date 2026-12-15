@@ -53,12 +53,11 @@ class SegmentWriter {
   }
   std::array<uint8_t,segment_header_bytes> empty{};try{checkpoint_write(state_,fd_,empty.data(),empty.size(),SegmentHeader);}catch(...){int error=errno;::close(fd_);fd_=-1;::unlink(tmp_.c_str());errno=error;throw;}
  }
- void reclaim_compaction_file_cache(){
-  if(!compaction_)return;
+ void reclaim_compaction_file_cache(uint64_t position){
   constexpr uint64_t writeback_chunk=32*1024*1024;
-  off_t position=::lseek(fd_,0,SEEK_CUR);if(position<0)sysfail("locate compaction segment write position");
+  if(position-compaction_writeback_offset_<writeback_chunk)return;
   long page_size=::sysconf(_SC_PAGESIZE);if(page_size<=0)fail("cannot determine system page size");
-  uint64_t end=uint64_t(position);end-=end%uint64_t(page_size);
+  uint64_t end=position;end-=end%uint64_t(page_size);
   if(end<=compaction_writeback_offset_||end-compaction_writeback_offset_<writeback_chunk)return;
   profile_call(state_,compaction_,FileSync,[&]{if(::fdatasync(fd_)<0)sysfail("write back compaction segment data");});
   int advice=::posix_fadvise(fd_,off_t(compaction_writeback_offset_),off_t(end-compaction_writeback_offset_),POSIX_FADV_DONTNEED);
@@ -72,6 +71,8 @@ class SegmentWriter {
    if(state_.write_profiling){++write_calls_[0];write_bytes_[0]+=buffered_block_bytes_;}
   });
   buffered_block_bytes_=0;
+  // Every block through body_bytes_ has now reached the descriptor.
+  if(compaction_)reclaim_compaction_file_cache(segment_header_bytes+body_bytes_);
  }
  void flush_block(){
   if(!pending_count_)return;
@@ -80,16 +81,13 @@ class SegmentWriter {
   uint32_t sum=checksum(encoded.data(),encoded.size());
   if(encoded.size()>block_buffer_.size()-8)fail("encoded block exceeds output buffer");
   uint32_t payload=uint32_t(8+encoded.size());
-  // Include pending flush data when assigning offsets in the on-disk block index.
+  // Offsets include earlier blocks still buffered in this writer.
   uint64_t position=segment_header_bytes+body_bytes_;
-  if(compaction_){off_t offset=::lseek(fd_,0,SEEK_CUR);if(offset<0)sysfail("locate segment block");position=uint64_t(offset);}
   if(payload>block_buffer_.size()-buffered_block_bytes_)write_buffered_blocks();
   uint8_t* dest=block_buffer_.data()+buffered_block_bytes_;
   put32(dest,uint32_t(pending_count_));put32(dest+4,sum);
   std::memcpy(dest+8,encoded.data(),encoded.size());buffered_block_bytes_+=payload;
-  if(compaction_)write_buffered_blocks();
   workspace_.reserve_more(state_.memory,block_row_bytes);body_bytes_+=payload;blocks_.push_back({position,pending_[0].t,pending_[pending_count_-1].t,uint32_t(pending_count_),sum,payload});
-  if(compaction_)reclaim_compaction_file_cache();
   auto& series=series_.back();series.count+=pending_count_;series.high=pending_[pending_count_-1].t;++series.block_count;point_count_+=pending_count_;pending_count_=0;
  }
  public:

@@ -17,6 +17,7 @@ template<class F> static bool fails(F&& function) {
 static void check_compaction_reads(const fs::path& dir, bool small_budget) {
   Options options;
   options.background_maintenance = false;
+  options.write_profiling = true;
   options.compaction_trigger_files = 2;
   if (small_budget) {
     options.max_memory_bytes = 12 * 1024 * 1024;
@@ -39,6 +40,8 @@ static void check_compaction_reads(const fs::path& dir, bool small_budget) {
   db->compact();
   const auto metrics = db->metrics();
   assert(metrics.completed_compactions == 1);
+  const auto writes = metrics.maintenance_profile.compaction_segment_write_calls[0];
+  assert(writes > 1 && writes < (2 * count + 255) / 256);
   // Each input spans multiple windows and ends with a partial block.
   constexpr size_t window = 64 * 1024;
   assert(metrics.checkpoint_segment_read_bytes > 2 * window);
