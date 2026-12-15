@@ -111,6 +111,7 @@ class SegmentBlockCache {
   try{shard.lru.push_front(key);try{shard.entries.emplace(key,Entry{candidate,shard.lru.begin()});}catch(...){shard.lru.pop_front();throw;}shard.cached_bytes+=candidate->charged_bytes;}catch(...){return candidate;}
   return candidate;
  }
+ size_t capacity_blocks()const{return shards[0].maximum_bytes/(sizeof(DecodedBlock)+128)*active_shards;}
  SegmentBlockCacheStats stats()const{
   SegmentBlockCacheStats result{};for(const auto& shard:shards){std::lock_guard<std::mutex> lock(shard.mu);result.bytes+=shard.cached_bytes;result.hits+=shard.hits;result.misses+=shard.misses;result.evictions+=shard.evictions;}return result;
  }

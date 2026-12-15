@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstring>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -63,6 +64,55 @@ class BitReader {
   const uint8_t* data_;
   size_t bytes_;
   size_t position_ = 0;
+};
+
+// MSB-first reader for the query value column. Only refill at word boundaries.
+class ValueBitReader {
+ public:
+  ValueBitReader(const uint8_t* data, size_t bytes) : cursor_(data), left_(bytes) {}
+  bool get(unsigned width, uint64_t& value) {
+    if (width > 64) return false;
+    if (width <= available_) {
+      value = take(width);
+      return true;
+    }
+    const unsigned needed = width - available_;
+    if (left_ < (needed + 7) / 8) return false;
+    const uint64_t prefix = take(available_);
+    refill();
+    value = take(needed);
+    if (needed < 64) value |= prefix << needed;
+    return true;
+  }
+  bool finished() const { return left_ == 0 && available_ < 8 && word_ == 0; }
+ private:
+  uint64_t take(unsigned width) {
+    if (width == 0) return 0;
+    const uint64_t result = word_ >> (64 - width);
+    word_ = width == 64 ? 0 : word_ << width;
+    available_ -= width;
+    return result;
+  }
+  void refill() {
+    const size_t count = std::min<size_t>(8, left_);
+    word_ = 0;
+    if (count == 8) {
+      std::memcpy(&word_, cursor_, 8);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+      word_ = __builtin_bswap64(word_);
+#endif
+    } else {
+      for (size_t i = 0; i < count; ++i)
+        word_ |= uint64_t(cursor_[i]) << (56 - 8 * i);
+    }
+    cursor_ += count;
+    left_ -= count;
+    available_ = unsigned(count * 8);
+  }
+  const uint8_t* cursor_;
+  size_t left_;
+  uint64_t word_ = 0;
+  unsigned available_ = 0;
 };
 
 } // namespace tsdb::internal

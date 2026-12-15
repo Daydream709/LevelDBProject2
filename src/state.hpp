@@ -62,7 +62,9 @@ struct Segment {
  SegmentBlock read_block_index(uint64_t row) const;
  bool find_disk_index(uint64_t id,SegmentEntry& entry) const;
  bool find_disk_index_from(uint64_t id,SegmentEntry& entry,uint64_t& next,IndexPageCursor& cursor) const;
- size_t read_block(const SegmentEntry&,uint64_t,std::array<Item,block_points>&,uint64_t* requests=nullptr,uint64_t* bytes=nullptr,CompactionReadWindow* window=nullptr) const;
+ size_t read_block(const SegmentEntry&,uint64_t,std::array<Item,block_points>&,
+                   uint64_t* requests=nullptr,uint64_t* bytes=nullptr,
+                   CompactionReadWindow* window=nullptr,bool query_read=false) const;
  uint64_t lower_bound(const SegmentEntry&,int64_t,std::array<Item,block_points>&,size_t&,SegmentBlockCache* cache=nullptr,std::shared_ptr<DecodedBlock>* cached=nullptr,uint64_t* requests=nullptr,uint64_t* bytes=nullptr) const;
  template<class F>void for_each(const SegmentEntry& e,std::array<Item,block_points>& scratch,uint64_t* requests,uint64_t* bytes,F&& consume) const {
   for(uint64_t block=0;block<e.block_count;++block){size_t n=read_block(e,block,scratch,requests,bytes);for(size_t i=0;i<n;++i)consume(scratch[i]);}
