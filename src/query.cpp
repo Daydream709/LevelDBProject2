@@ -253,8 +253,17 @@ class ScanImpl final:public ScanCursor {
    // Keep the validated merge key. Bind a full block when this stream wins.
    const Item* data=primed_block?primed_block->items.data():primed->data();
    item=data[point%Segment::block_points];
-  }else if(primed_block){stream.cached=std::move(primed_block);item=bind_block(stream,point,stream.cached->count);}
-  else if(primed&&primed_count){lease->reserve_memory(primed_count*sizeof(Item));stream.buffer.assign(primed->begin(),primed->begin()+primed_count);item=bind_block(stream,point,primed_count);}
+  }else if(primed_block&&(AggregateOrder||primed_count>8||sorted.size()<=s->segment_block_cache.capacity_blocks())){
+   stream.cached=std::move(primed_block);
+   item=bind_block(stream,point,stream.cached->count);
+  }else if(primed&&primed_count){
+   // Wide scans of sparse series can outlive the cache. Pinning a full
+   // 256-item allocation for each short stream multiplies across readers.
+   const auto& items=primed_block?primed_block->items:*primed;
+   lease->reserve_memory(primed_count*sizeof(Item));
+   stream.buffer.assign(items.begin(),items.begin()+primed_count);
+   item=bind_block(stream,point,primed_count);
+  }
   else item=read_disk(stream,point);
   if(item.version<=view&&item.t<end){if(initializing)lease->reserve_head(128+sizeof(DiskStream));disk_streams.push_back(std::move(stream));push({item,id,point,index,&disk_streams.back()});}
  }
