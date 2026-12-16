@@ -23,6 +23,9 @@ class InstallWorkerPool {
 
   void start() {
     if (started_) return;
+    // A failed start has joined all partial workers. A later, pre-WAL
+    // bulk request can retry on the same database.
+    stopping_=false;
     try {
       for (size_t i=0;i<workers_.size();++i) {
 #ifdef TSDB_FAULT_INJECTION

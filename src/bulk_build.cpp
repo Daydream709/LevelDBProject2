@@ -231,6 +231,26 @@ struct Tail {
  explicit Tail(Pool& pool) : items(&pool) {}
 };
 
+struct Job {
+ Header header;
+ std::array<Item, Segment::block_points> items;
+ std::vector<uint8_t> bytes;
+
+ void run() {
+  const size_t count = header.meta.count;
+  bytes = encode_gorilla_block(items.data(), count);
+  const uint64_t split = header.meta.offset;
+  header = summarize(header.window, header.id, items.data(), count, bytes.size());
+  header.meta.offset = split;
+ }
+};
+
+struct Bucket {
+ uint64_t id = 0;
+ uint32_t count = 0;
+ uint32_t cursor = 0;
+};
+
 class Builder {
  DB::State& state_;
  Version version_;
@@ -241,6 +261,35 @@ class Builder {
  std::pmr::vector<Block> blocks_;
  std::unique_ptr<Runs> runs_;
  BulkBuildStats stats_;
+ std::vector<Job> jobs_;
+ size_t queued_ = 0;
+ size_t input_points_ = 0;
+ std::vector<Bucket> table_;
+ std::vector<uint32_t> slots_, order_, rows_;
+
+ void prepare() {
+  {
+   // Includes input ownership, the encoder's maximum vector capacity,
+   // allocator overhead and the temporary column overshoot.
+   constexpr size_t job_bytes = sizeof(Job) + Segment::max_block_bytes + 64;
+   size_t jobs = std::min<size_t>(384, available_ / 8 / job_bytes);
+   if (jobs >= 32) {
+    available_ -= jobs * job_bytes;
+    jobs_.resize(jobs);
+   }
+  }
+  input_points_ = 65536;
+  size_t capacity = 1;
+  while (capacity < input_points_) capacity *= 2;
+  constexpr size_t per_row = sizeof(Bucket) * 2 + 3 * sizeof(uint32_t);
+  while (capacity * per_row > available_ / 4) capacity /= 2;
+  input_points_ = std::min(input_points_, capacity);
+  available_ -= capacity * per_row;
+  table_.resize(capacity * 2);
+  slots_.resize(capacity);
+  order_.resize(capacity);
+  rows_.resize(capacity);
+ }
 
  void sort_blocks() {
   std::sort(blocks_.begin(), blocks_.end(), [](const Block& a, const Block& b) {
@@ -258,16 +307,57 @@ class Builder {
   std::pmr::vector<Block>(&blocks_pool_).swap(blocks_);
   fault("bulk_after_spill_run");
  }
+ void save(const Header& h, const std::vector<uint8_t>& bytes) {
+  try {
+   blocks_.emplace_back(h, bytes, blocks_pool_);
+  } catch (const Full&) {
+   spill();
+   blocks_.emplace_back(h, bytes, blocks_pool_);
+  }
+ }
+ void drain_jobs() {
+  if (!queued_) return;
+  if (queued_ < 32) {
+   for (size_t i = 0; i < queued_; ++i) jobs_[i].run();
+  } else {
+   auto& pool = state_.install_pool;
+   if (!pool.started()) pool.start();
+   std::atomic<size_t> next{0};
+   auto encode = [&](size_t index, size_t threads) {
+    // The FIFO bulk barrier excludes ordinary installation. The submitting
+    // thread participates alongside the selected reusable workers.
+    if (index + 1 < threads && index + 1 >= 3) return;
+    for (;;) {
+     size_t begin = next.fetch_add(16, std::memory_order_relaxed);
+     if (begin >= queued_) return;
+     size_t end = std::min(queued_, begin + 16);
+     for (size_t i = begin; i < end; ++i) jobs_[i].run();
+    }
+   };
+   pool.run(&encode, [](void* context, size_t i, size_t n) {
+    (*static_cast<decltype(encode)*>(context))(i, n);
+   });
+  }
+  for (size_t i = 0; i < queued_; ++i) {
+   save(jobs_[i].header, jobs_[i].bytes);
+   std::vector<uint8_t>().swap(jobs_[i].bytes);
+  }
+  queued_ = 0;
+ }
  void encode(uint64_t id, Tail& tail, bool split) {
   if (!tail.items.empty()) {
-   auto bytes = encode_gorilla_block(tail.items.data(), tail.items.size());
-   auto h = summarize(tail.window, id, tail.items.data(), tail.items.size(), bytes.size());
-   h.meta.offset = split ? 1 : 0;
-   try {
-    blocks_.emplace_back(h, bytes, blocks_pool_);
-   } catch (const Full&) {
-    spill();
-    blocks_.emplace_back(h, bytes, blocks_pool_);
+   if (jobs_.empty()) {
+    auto bytes = encode_gorilla_block(tail.items.data(), tail.items.size());
+    auto h = summarize(tail.window, id, tail.items.data(), tail.items.size(), bytes.size());
+    h.meta.offset = split ? 1 : 0;
+    save(h, bytes);
+   } else {
+    auto& job = jobs_[queued_++];
+    job.header = {tail.window, id, {}};
+    job.header.meta.offset = split ? 1 : 0;
+    job.header.meta.count = uint32_t(tail.items.size());
+    std::copy(tail.items.begin(), tail.items.end(), job.items.begin());
+    if (queued_ == jobs_.size()) drain_jobs();
    }
    tail.items.clear();
   }
@@ -294,20 +384,128 @@ class Builder {
   }
   return operation();
  }
- void append(const Point& p) {
-  auto [it, inserted] = grow([&] { return tails_.try_emplace(p.series_id, tails_pool_); });
+
+ int64_t window_end(int64_t window) const {
+  __int128 end = (__int128(window) + 1) * state_.time_window_ticks - 1;
+  return int64_t(std::min<__int128>(end, std::numeric_limits<int64_t>::max()));
+ }
+ template<class Row>
+ void group(uint64_t id, size_t count, Row row) {
+  auto [it, inserted] = grow([&] { return tails_.try_emplace(id, tails_pool_); });
   auto& tail = it->second;
-  const int64_t window = window_id(p.timestamp, state_.time_window_ticks);
+  const auto& first = row(0);
   if (inserted) {
-   sink_.first(p.series_id, p.timestamp);
-  } else {
-   if (p.timestamp <= tail.last) fail("timestamp order or expiration violation");
-   if (tail.window != window) encode(p.series_id, tail, false);
+   sink_.first(id, first.timestamp);
+   tail.window = window_id(first.timestamp, state_.time_window_ticks);
   }
-  tail.window = window;
-  tail.last = p.timestamp;
-  grow([&] { tail.items.push_back({p.timestamp, p.value, version_}); });
-  if (++tail.filled == Segment::block_points) encode(p.series_id, tail, false);
+  int64_t end = window_end(tail.window);
+  for (size_t i = 0; i < count; ++i) {
+   const auto& p = row(i);
+   if ((i || !inserted) && p.timestamp <= tail.last)
+    fail("timestamp order or expiration violation");
+   if (p.timestamp > end) {
+    encode(id, tail, false);
+    tail.window = window_id(p.timestamp, state_.time_window_ticks);
+    end = window_end(tail.window);
+   }
+   if (tail.items.size() == tail.items.capacity()) {
+    size_t n = std::min(Segment::block_points, std::max(tail.items.size() * 2,
+                                                        tail.items.size() + count - i));
+    grow([&] { tail.items.reserve(n); });
+   }
+   tail.items.push_back({p.timestamp, p.value, version_});
+   tail.last = p.timestamp;
+   if (++tail.filled == Segment::block_points) encode(id, tail, false);
+  }
+ }
+
+ size_t slot(uint64_t id) const {
+  uint64_t hash = (id ^ (id >> 33)) * 0xff51afd7ed558ccdULL;
+  size_t index = size_t(hash ^ (hash >> 33)) & (table_.size() - 1);
+  while (table_[index].count && table_[index].id != id)
+   index = (index + 1) & (table_.size() - 1);
+  return index;
+ }
+ void bucket(const Point* input, size_t count) {
+  size_t distinct = 0;
+  for (size_t i = 0; i < count; ++i) {
+   const uint64_t id = input[i].series_id;
+   const uint32_t index = uint32_t(slot(id));
+   slots_[i] = index;
+   auto& entry = table_[index];
+   if (!entry.count) {
+    order_[distinct++] = index;
+    entry.id = id;
+   }
+   ++entry.count;
+  }
+  uint32_t offset = 0;
+  for (size_t i = 0; i < distinct; ++i) {
+   auto& entry = table_[order_[i]];
+   entry.cursor = offset;
+   offset += entry.count;
+  }
+  for (uint32_t i = 0; i < count; ++i)
+   rows_[table_[slots_[i]].cursor++] = i;
+  for (size_t i = 0; i < distinct; ++i) {
+   auto& entry = table_[order_[i]];
+   auto* indices = rows_.data() + entry.cursor - entry.count;
+   group(entry.id, entry.count, [&](size_t row) -> const Point& { return input[indices[row]]; });
+   entry.count = 0;
+  }
+ }
+ bool transpose(const Point* input, size_t count) {
+  size_t stride = 1;
+  while (stride < count && input[stride].series_id != input[0].series_id) ++stride;
+  if (stride > count / 2) return false;
+  for (size_t i = stride; i < count; ++i)
+   if (input[i].series_id != input[i - stride].series_id) return false;
+
+  // A repeated ID within the first period would cause the corresponding
+  // columns to reorder points from that series. Fall back before consuming it.
+  size_t distinct = 0;
+  while (distinct < stride) {
+   const uint64_t id = input[distinct].series_id;
+   const uint32_t index = uint32_t(slot(id));
+   if (table_[index].count) break;
+   table_[index] = {id, 1, 0};
+   order_[distinct++] = index;
+  }
+  for (size_t i = 0; i < distinct; ++i) table_[order_[i]].count = 0;
+  if (distinct != stride) return false;
+  if (stride == 1) {
+   group(input[0].series_id, count, [&](size_t i) -> const Point& { return input[i]; });
+   return true;
+  }
+  // Transpose small tiles so row reads and each series append stay local.
+  constexpr size_t width = 16, height = 32;
+  std::array<Point, width * height> tile;
+  for (size_t base = 0; base < count; base += stride * height) {
+   const size_t remaining = count - base;
+   const size_t full = std::min(height, remaining / stride);
+   const size_t partial = full < height ? remaining % stride : 0;
+   const size_t columns = full ? stride : partial;
+   for (size_t begin = 0; begin < columns; begin += width) {
+    const size_t end = std::min(columns, begin + width);
+    for (size_t row = 0; row < full; ++row)
+     for (size_t c = begin; c < end; ++c)
+      tile[(c - begin) * height + row] = input[base + row * stride + c];
+    for (size_t c = begin; c < end; ++c) {
+     auto* series = tile.data() + (c - begin) * height;
+     if (c < partial) series[full] = input[base + full * stride + c];
+     group(series[0].series_id, full + size_t(c < partial),
+           [&](size_t i) -> const Point& { return series[i]; });
+    }
+   }
+  }
+  return true;
+ }
+ void process(const Point* input, size_t count) {
+  for (size_t begin = 0; begin < count; begin += input_points_) {
+   const size_t n = std::min(input_points_, count - begin);
+   const Point* chunk = input + begin;
+   if (!transpose(chunk, n)) bucket(chunk, n);
+  }
  }
  void finish() {
   for (auto& [id, tail] : tails_) {
@@ -316,6 +514,7 @@ class Builder {
    std::pmr::vector<Item>(&tails_pool_).swap(tail.items);
   }
   tails_.clear();
+  drain_jobs();
   Output output(sink_);
   if (!runs_) {
    sort_blocks();
@@ -342,13 +541,14 @@ class Builder {
        tails_(&tails_pool_), blocks_(&blocks_pool_) {}
 
  BulkBuildStats consume(PointSource& source) {
+  prepare();
   for (;;) {
    auto chunk = source.next_chunk();
    if (!chunk.size) break;
    if (!chunk.data || chunk.size > std::numeric_limits<size_t>::max() / sizeof(Point) ||
        chunk.size > std::numeric_limits<uint64_t>::max() - stats_.points)
     fail("invalid bulk input span");
-   for (size_t i = 0; i < chunk.size; ++i) append(chunk.data[i]);
+   process(chunk.data, chunk.size);
    stats_.points += chunk.size;
   }
   finish();
