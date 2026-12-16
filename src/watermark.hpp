@@ -58,6 +58,14 @@ class WatermarkCache {
   WatermarkCache& operator=(const WatermarkCache&) = delete;
 
   size_t size() const { return entries_.size(); }
+  void invalidate_clean(uint64_t id) {
+    auto it=entries_.find(id);
+    if(it==entries_.end())return;
+    if(it->second.dirty||it->second.reserved)fail("unsealed watermark");
+    lru_.erase(it->second.position);
+    entries_.erase(it);
+    charge_.release(entry_charge);
+  }
   size_t capacity() const { return limit_; }
   size_t dirty_count() const { return dirty_; }
   size_t charged_bytes() const { return charge_.bytes; }

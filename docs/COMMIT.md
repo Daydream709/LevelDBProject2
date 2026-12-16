@@ -2,7 +2,31 @@
 
 # Commit ordering and group sync
 
-All Put, WriteBatch and ExpireBefore calls enter one FIFO coordinator. A caller
+## Large atomic batches
+
+A WriteBatch above 65,536 points uses the direct segment path. It takes
+exclusive write access, validates timestamps and capacity, and checkpoints
+previous ordinary commits. Other puts, batches and expirations wait during
+this path. Readers continue to use versioned directory snapshots. Large
+batches always synchronize, including when sync=false.
+
+Each chunk sorts at most 65,536 offsets into the borrowed input vector.
+One preparation task can overlap the previous chunk's segment encoding.
+The input stays alive for the entire call and counts against admission.
+Each new segment and the replacement watermark index are synced before
+appending and syncing a WAL type 4 prepare marker (payload = version).
+Atomic replacement of MANIFEST commits the full set of files. Recovery
+truncates an uncommitted terminal marker, and accepts committed markers
+covered by the manifest. Older readers cannot replay this record type.
+After an uncertain publication error, reopen before retrying.
+
+This path trades extra files, syncs and writer serialization for bounded
+chunk workspace. It does not increase the ordinary queue or memory limits.
+The small-write single_sync_pipeline setting is independent of this path.
+
+## Ordinary writes
+
+Put, ordinary WriteBatch and ExpireBefore calls enter one FIFO coordinator. A caller
 becomes leader when it reaches the head; it uses bounded arrival windows and selects
 a ready FIFO prefix with the same sync setting, up to 64 requests and 65,536 points per group. `Options::group_commit=false` limits each group to one
 request for comparison. At most 64 additional requests and 262,144 points may

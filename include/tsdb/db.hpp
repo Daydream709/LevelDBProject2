@@ -1,4 +1,5 @@
 #pragma once
+#include <shared_mutex>
 #include <cstdint>
 #include <memory>
 #include <thread>
@@ -214,6 +215,8 @@ class DB {
   bool test_write_shutdown_requested() const;
 #endif
  private:
+  std::shared_mutex write_gate_;
+  Version write_large(const std::vector<Point>&);
   explicit DB(std::shared_ptr<State> state);
   std::shared_ptr<State> state_;
   std::thread worker_;

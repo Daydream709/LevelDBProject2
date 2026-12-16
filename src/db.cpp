@@ -5,10 +5,17 @@ using namespace internal;
 DB::DB(std::shared_ptr<State> s):state_(std::move(s)){}
 DB::~DB(){if(state_->single_sync_pipeline)state_->shutdown_writes();if(worker_.joinable()||compaction_worker_.joinable()){{std::lock_guard<std::mutex> lock(state_->mu);state_->background_stop=true;}state_->background_cv.notify_one();state_->compaction_cv.notify_one();if(worker_.joinable())worker_.join();if(compaction_worker_.joinable())compaction_worker_.join();}state_->install_pool.shutdown();}
 Version DB::put(Point p) { return put(p,WriteOptions{}); }
-Version DB::put(Point p,WriteOptions options) { return state_->submit(1,&p,1,0,options.sync); }
+Version DB::put(Point p,WriteOptions options) { std::shared_lock<std::shared_mutex> lock(write_gate_);
+ return state_->submit(1,&p,1,0,options.sync); }
 Version DB::write_batch(const std::vector<Point>& points) {return write_batch(points,WriteOptions{});}
-Version DB::write_batch(const std::vector<Point>& points,WriteOptions options) {return state_->submit(1,points.data(),points.size(),0,options.sync);}
-Version DB::expire_before(int64_t cutoff) {return state_->submit(2,nullptr,0,cutoff,true);}
+Version DB::write_batch(const std::vector<Point>& points,WriteOptions options) {if(points.size()>max_batch){
+  std::unique_lock<std::shared_mutex> lock(write_gate_);
+  return write_large(points);
+ }
+ std::shared_lock<std::shared_mutex> lock(write_gate_);
+ return state_->submit(1,points.data(),points.size(),0,options.sync);}
+Version DB::expire_before(int64_t cutoff) {std::shared_lock<std::shared_mutex> lock(write_gate_);
+ return state_->submit(2,nullptr,0,cutoff,true);}
 
 #ifdef TSDB_FAULT_INJECTION
 void DB::test_notify_maintenance(){state_->maintenance_cv.notify_all();}

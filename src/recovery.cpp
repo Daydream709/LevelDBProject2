@@ -85,7 +85,8 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
      // boundary below.
      if(!first||len!=8||!ver||ver>checkpoint_version)fail("WAL base marker requires matching checkpoint");
    }else{
-     if(type!=1&&type!=2)fail("unsupported WAL type");
+     if(type==4&&len!=8)fail("invalid bulk marker");
+     if(type!=1&&type!=2&&type!=4)fail("unsupported WAL type");
      if(type==1&&(!len||len%24||len/24>max_batch))fail("invalid WAL batch");
      if(type==2&&len!=8)fail("invalid WAL expiration");
      if(wal_last==std::numeric_limits<Version>::max()||ver!=wal_last+1)fail("WAL version discontinuity");
@@ -99,6 +100,13 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
    if(wal_read(payload.data(),len,pos+wal_header_bytes)!=len){torn=true;break;}
    if(type==3){
      if(get64(payload.data())!=ver)fail("WAL base marker requires matching checkpoint");
+   }else if(type==4){
+     if(get64(payload.data())!=ver)fail("invalid bulk version");
+     if(ver>checkpoint_version){
+       uint8_t extra;
+       if(wal_read(&extra,1,pos+off_t(frame_bytes)))fail("uncommitted bulk marker before WAL end");
+       torn=true;break;
+     }
    }else if(ver>checkpoint_version){
       try{s->apply(uint8_t(type),ver,payload.data(),len);}
       catch(const ReplayCheckpointNeeded&){

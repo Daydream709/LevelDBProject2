@@ -2,6 +2,9 @@
 #include "gorilla.hpp"
 #include "watermark.hpp"
 #include <new>
+#include <numeric>
+#include <future>
+#include <map>
 
 namespace tsdb {
 using namespace internal;
@@ -484,6 +487,148 @@ bool compact_once(State& s){
  catch(...){std::string cleanup_error;if(!manifest_attempted)cleanup_error=discard_unpublished_outputs(s.directory,outputs);std::lock_guard<std::mutex> lock(s.mu);if(manifest_attempted)s.failed=true;s.maintenance_cv.notify_all();if(s.background_error.empty()||s.background_error.rfind("compaction failed:",0)==0){s.background_error="compaction failed: unknown exception";if(!cleanup_error.empty())s.background_error+="; "+cleanup_error;}throw;}
 }
 } // namespace
+
+
+// The caller holds the exclusive write gate. Readers retain their old
+// directory until the single manifest publication has completed.
+Version DB::write_large(const std::vector<Point>& input) {
+ auto& s=*state_;
+ MemoryCharge workspace;
+ if(input.size()>s.memory->maximum/sizeof(Point)) fail("batch exceeds memory limit");
+ workspace.acquire(s.memory,input.size()*sizeof(Point)+2*max_batch*sizeof(uint32_t));
+ struct Bounds {int64_t first,last;};
+ std::map<uint64_t,Bounds> bounds;
+ for(const auto& p:input){
+  auto it=bounds.lower_bound(p.series_id);
+  if(it==bounds.end()||it->first!=p.series_id){
+   if(bounds.size()>=s.max_series) fail("series limit exceeded");
+   workspace.reserve_more(s.memory,128);
+   bounds.emplace_hint(it,p.series_id,Bounds{p.timestamp,p.timestamp});
+  }else{
+   if(p.timestamp<=it->second.last) fail("timestamp order or expiration violation");
+   it->second.last=p.timestamp;
+  }
+ }
+ Version next;
+ std::vector<WatermarkCache::SnapshotEntry> updates;
+ updates.reserve(bounds.size());
+ {
+  std::lock_guard<std::mutex> lock(s.mu);
+  if(s.failed||s.write_shutdown) fail("engine unavailable");
+  if(s.version==std::numeric_limits<Version>::max()) fail("commit version exhausted");
+  next=s.version+1;
+  size_t total=s.historical_series;
+  for(const auto& [id,b]:bounds){
+   int64_t old;
+   bool exists=s.lookup_high(id,old);
+   if((s.has_cutoff&&b.first<s.cutoff)||(exists&&b.first<=old))
+    fail("timestamp order or expiration violation");
+   if(!exists&&++total>s.max_series) fail("series limit exceeded");
+   updates.push_back({id,b.last,next});
+  }
+ }
+ // Seal earlier ordinary commits before adding a disk-only transaction.
+ checkpoint();
+ std::lock_guard<std::mutex> flush(s.flush_mu);
+ std::vector<SegmentRef> outputs;
+ const auto path=s.directory+"/WATERMARK-"+std::to_string(next);
+ bool prepared=false,attempted=false,watermark=false;
+ int fd=-1;
+ try {
+  // Sort offsets into caller-owned storage, overlapping preparation of
+  // the next chunk with encoding and synchronizing the current chunk.
+  const auto ticks=s.time_window_ticks;
+  auto order=[&](size_t base){
+   std::vector<uint32_t> idx(std::min(max_batch,input.size()-base));
+   std::iota(idx.begin(),idx.end(),0u);
+   std::sort(idx.begin(),idx.end(),[&](auto a,auto b){
+    const auto& x=input[base+a];const auto& y=input[base+b];
+    return std::make_tuple(window_id(x.timestamp,ticks),x.series_id,a)<
+           std::make_tuple(window_id(y.timestamp,ticks),y.series_id,b);
+   });
+   return idx;
+  };
+  auto idx=order(0);
+  for(size_t base=0;base<input.size();base+=max_batch){
+   std::future<std::vector<uint32_t>> pending;
+   if(input.size()-base>max_batch) pending=std::async(std::launch::async,order,base+max_batch);
+   std::unique_ptr<SegmentWriter> writer;
+   int64_t current=0;
+   auto finish=[&]{
+    if(!writer)return;
+    workspace.reserve_more(s.memory,256);
+    outputs.emplace_back();
+    outputs.back()=writer->finish();
+    writer.reset();
+   };
+   for(auto i:idx){
+    const auto& p=input[base+i];
+    auto w=window_id(p.timestamp,ticks);
+    if(!writer||w!=current||writer->should_roll()){
+     finish();
+     current=w;
+     writer=std::make_unique<SegmentWriter>(s,w,0,false,s.segment_target_bytes);
+    }
+    writer->append(p.series_id,{p.timestamp,p.value,next});
+   }
+   finish();
+   if(pending.valid())idx=pending.get();
+  }
+  std::lock_guard<std::mutex> publish(s.checkpoint_mu);
+  std::shared_ptr<const SegmentDirectory> previous;
+  uint64_t next_id;
+  {
+   std::lock_guard<std::mutex> lock(s.mu);
+   if(s.failed||s.version+1!=next||s.checkpoint_version!=s.version)
+    fail("large write checkpoint changed");
+   previous=s.directory_view;
+   next_id=s.next_file_id;
+  }
+  auto refs=previous->flatten();
+  refs.insert(refs.end(),outputs.begin(),outputs.end());
+  std::sort(refs.begin(),refs.end(),[](const auto& a,const auto& b){
+   return std::tie(a.segment->window_id,a.segment->file_id)<std::tie(b.segment->window_id,b.segment->file_id);
+  });
+  auto view=std::make_shared<SegmentDirectory>(refs,previous.get(),s.memory,
+      s.compaction_trigger_files,s.has_cutoff,s.cutoff);
+  auto info=publish_watermark_index(s.directory,path,s.watermark_fd,s.checkpoint_high_count,next,updates);
+  watermark=true;
+  fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC);
+  if(fd<0)sysfail("open large write watermark");
+  // Type 4 bridges the version sequence. The manifest is the commit
+  // decision, so a prepared tail alone must never make points visible.
+  std::array<uint8_t,wal_marker_bytes> marker{};
+  encode_wal_header(marker.data(),8,next,4);
+  put64(marker.data()+wal_header_bytes,next);
+  prepared=true;
+  write_all(s.fd,marker.data(),marker.size());
+  if(fdatasync_once(s.fd)<0)sysfail("sync large write marker");
+  fault("bulk_after_prepare");
+  publish_manifest(s,"bulk",next,s.has_cutoff,s.cutoff,next_id,refs,info.count,attempted);
+  {
+   std::lock_guard<std::mutex> lock(s.mu);
+   for(const auto& update:updates)s.high->invalidate_clean(update.id);
+   if(s.watermark_fd>=0)::close(s.watermark_fd);
+   s.watermark_fd=fd;fd=-1;
+   s.historical_series=s.checkpoint_high_count=info.count;
+   s.directory_view=std::move(view);
+   s.checkpoint_version=s.version=next;
+  }
+  if(next>1)::unlink((s.directory+"/WATERMARK-"+std::to_string(next-1)).c_str());
+  schedule_compaction(s);
+  return next;
+ }catch(...){
+  if(fd>=0)::close(fd);
+  if(prepared){std::lock_guard<std::mutex> lock(s.mu);s.failed=true;}
+  if(!attempted){
+   if(watermark)::unlink(path.c_str());
+   if(!outputs.empty()&&!outputs.back().segment)outputs.pop_back();
+   discard_unpublished_outputs(s.directory,outputs);
+  }
+  throw;
+ }
+}
+
 
 void DB::checkpoint(){
  auto keep=state_;auto& s=*keep;auto lock_start=s.write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
