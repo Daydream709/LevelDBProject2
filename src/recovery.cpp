@@ -174,7 +174,15 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
  db->worker_=std::thread([owner]{auto state=owner->state_;for(;;){std::unique_lock<std::mutex> lock(state->mu);state->background_cv.wait(lock,[&]{return state->background_requested||state->background_stop;});if(state->background_stop)break;state->background_requested=false;lock.unlock();try{owner->checkpoint();std::lock_guard<std::mutex> guard(state->mu);if(state->background_error.rfind("checkpoint failed:",0)==0)state->background_error.clear();state->maintenance_cv.notify_all();}catch(const std::exception& e){std::lock_guard<std::mutex> guard(state->mu);state->background_error=std::string("checkpoint failed: ")+e.what();state->maintenance_cv.notify_all();}catch(...){std::lock_guard<std::mutex> guard(state->mu);state->background_error="checkpoint failed: unknown exception";state->maintenance_cv.notify_all();}}});
  db->compaction_worker_=std::thread([owner]{auto state=owner->state_;for(;;){std::unique_lock<std::mutex> lock(state->mu);state->compaction_cv.wait(lock,[&]{return state->compaction_requested||state->background_stop;});if(state->background_stop)break;state->compaction_requested=false;lock.unlock();try{owner->compact();std::lock_guard<std::mutex> guard(state->mu);if(state->background_error.rfind("compaction failed:",0)==0)state->background_error.clear();state->maintenance_cv.notify_all();}catch(const std::exception& e){std::lock_guard<std::mutex> guard(state->mu);state->background_error=std::string("compaction failed: ")+e.what();state->maintenance_cv.notify_all();}catch(...){std::lock_guard<std::mutex> guard(state->mu);state->background_error="compaction failed: unknown exception";state->maintenance_cv.notify_all();}}});
  bool flush_due=false,compaction_due=false;{
-  std::lock_guard<std::mutex> lock(db->state_->mu);auto& state=*db->state_;flush_due=state.background_maintenance&&(state.series->points.load(std::memory_order_relaxed)>=state.flush_points||(state.has_cutoff&&(!state.checkpoint_has_cutoff||state.cutoff>state.checkpoint_cutoff)));compaction_due=state.background_maintenance&&state.directory_view->candidate;if(flush_due)state.background_requested=true;if(compaction_due)state.compaction_requested=true;
+  auto& state=*db->state_;
+  std::lock_guard<std::mutex> lock(state.mu);
+  flush_due=state.background_maintenance&&(
+    !state.pending_ingests.empty()||
+    state.series->points.load(std::memory_order_relaxed)>=state.flush_points||
+    (state.has_cutoff&&(!state.checkpoint_has_cutoff||state.cutoff>state.checkpoint_cutoff)));
+  compaction_due=state.background_maintenance&&state.directory_view->candidate;
+  if(flush_due)state.background_requested=true;
+  if(compaction_due)state.compaction_requested=true;
  }
  if(flush_due)db->state_->background_cv.notify_one();
  if(compaction_due)db->state_->compaction_cv.notify_one();

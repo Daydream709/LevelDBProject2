@@ -226,6 +226,35 @@ static void io_failures(const fs::path& root, Options options) {
   assert(db->put({7, 65537, 65537}) == 2);
 }
 
+static void retry_and_progress(const fs::path& root, Options options) {
+  options.max_series = 1;
+  options.segment_target_bytes = 4096;
+  options.compaction_max_input_bytes = 4096;
+  options.compaction_trigger_files = 2;
+  options.compaction_backpressure_files = 3;
+  auto db = DB::open(root.string(), options);
+  auto points = sequence(0, 65537);
+  assert(setenv("TSDB_TEST_INSTALL_POOL_FAIL_AFTER", "2", 1) == 0);
+  fails([&] { db->write_batch(points); }, "initialization failure");
+  unsetenv("TSDB_TEST_INSTALL_POOL_FAIL_AFTER");
+  assert(db->write_batch(points, {true}) == 1);
+  db->checkpoint();
+  assert(db->metrics().segment_files >= 3);
+  db->compact();
+  assert(db->metrics().segment_files == 1);
+  check_sequence(*db->scan({7}, 0, 65537), 0, 65537);
+  assert(db->write_batch(sequence(65537, 65537), {true}) == 2);
+  db.reset();
+  options.background_maintenance = true;
+  db = DB::open(root.string(), options);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (db->metrics().bulk.pending_transactions || db->metrics().segment_files > 1) {
+    assert(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  check_sequence(*db->scan({7}, 0, 131074), 0, 131074);
+}
+
 int main() {
   alarm(120);
   const auto root = fs::temp_directory_path() / ("tsdb-bulk-api-" + std::to_string(getpid()));
@@ -233,6 +262,7 @@ int main() {
   Options options;
   options.background_maintenance = false;
   boundaries(root / "boundaries", options);
+  retry_and_progress(root / "retry", options);
   fifo(root / "fifo", options);
   options.single_sync_pipeline = true;
   fifo(root / "pipeline", options);

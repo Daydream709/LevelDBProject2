@@ -113,8 +113,8 @@ class SegmentWriter {
   const size_t capacity=bulk?state.bulk_output_buffer_bytes:Segment::max_block_bytes;
   workspace_.acquire(state_.memory,65536+capacity);
   block_buffer_.resize(capacity);
-  open_file();
   if(bulk_)fault("bulk_before_write");
+  open_file();
  }
  ~SegmentWriter(){if(state_.write_profiling){std::lock_guard<std::mutex> lock(state_.write_profile_mu);auto& calls=compaction_?state_.maintenance_profile.compaction_segment_write_calls:state_.maintenance_profile.flush_segment_write_calls;auto& bytes=compaction_?state_.maintenance_profile.compaction_segment_write_bytes:state_.maintenance_profile.flush_segment_write_bytes;for(size_t i=0;i<3;++i){calls[i]+=write_calls_[i];bytes[i]+=write_bytes_[i];}}if(fd_>=0)::close(fd_);if(!tmp_.empty())::unlink(tmp_.c_str());if(renamed_&&!completed_&&!final_.empty())::unlink(final_.c_str());}
  uint64_t file_id()const{return id_;}
@@ -122,7 +122,11 @@ class SegmentWriter {
   const size_t pending_bytes=pending_count_?Segment::min_block_bytes+pending_count_*24+Segment::summary_row:0;
   return segment_header_bytes+body_bytes_+pending_bytes+series_.size()*series_entry_bytes+blocks_.size()*Segment::summary_row;
  }
- bool should_roll()const{return estimated_bytes()>=target_bytes_||series_.size()>=(compaction_?state_.max_series:writer_series_limit);}
+ bool should_roll()const{
+  // Compaction sees at most max_series distinct IDs. Reaching that count
+  // must not split every subsequent point of the last series.
+  return estimated_bytes()>=target_bytes_||(!compaction_&&series_.size()>=writer_series_limit);
+ }
  void append(uint64_t series_id,const Item& item){
   if(item.version==0)fail("invalid segment item version");
   if(window_id(item.t,state_.time_window_ticks)!=window_)fail("segment writer received a point outside its time window");
@@ -421,15 +425,25 @@ bool compact_once(State& s){
     source_level=candidates.back().level;
    }
   }
-  input_limit=compaction_bytes_at_level(s.compaction_max_input_bytes,source_level);output_target=input_limit;
-  for(const auto& ref:candidates){if(inputs.size()>=8)break;if(ref.segment->file_bytes>input_limit-input_bytes){if(inputs.empty()&&expiration_cleanup){inputs.push_back(ref);input_bytes=size_t(std::min<uint64_t>(ref.segment->file_bytes,std::numeric_limits<size_t>::max()));source_level=ref.level;output_level=ref.level+1;input_limit=compaction_bytes_at_level(s.compaction_max_input_bytes,ref.level);output_target=input_limit;}break;}inputs.push_back(ref);input_bytes+=size_t(ref.segment->file_bytes);}
-  if(inputs.empty()||(inputs.size()<2&&!expiration_cleanup))return false;
+  input_limit=compaction_bytes_at_level(s.compaction_max_input_bytes,source_level);
+  // A full segment may exceed the target by a block. Always allow one
+  // expired file or the minimum pair needed to relieve file pressure.
+  const size_t minimum=expiration_cleanup?1:2;
+  for(const auto& ref:candidates){
+   if(inputs.size()>=8)break;
+   const auto bytes=ref.segment->file_bytes;
+   if(inputs.size()>=minimum&&(input_bytes>=input_limit||bytes>input_limit-input_bytes))break;
+   if(bytes>SIZE_MAX-input_bytes)fail("compaction size overflow");
+   inputs.push_back(ref);
+   input_bytes+=size_t(bytes);
+  }
+  if(inputs.empty())return false;
   source_level=inputs.front().level;
   for(const auto& ref:inputs)source_level=std::max(source_level,ref.level);
   if(source_level==std::numeric_limits<uint32_t>::max())fail("compaction level exhausted");
   output_level=source_level+1;
   input_limit=compaction_bytes_at_level(s.compaction_max_input_bytes,source_level);
-  output_target=input_limit;
+  output_target=std::max(input_limit,input_bytes);
  }
  MemoryCharge workspace;size_t workspace_bytes=65536+inputs.size()*(sizeof(Item)*Segment::block_points+1024);
  CompactionRunning running(s);auto operation_start=std::chrono::steady_clock::now();
@@ -452,7 +466,17 @@ bool compact_once(State& s){
    }
   }
   struct IndexCursor{size_t source=0,index=0;std::pair<uint64_t,SegmentEntry> value;};auto index_greater=[](const IndexCursor& a,const IndexCursor& b){return a.value.first>b.value.first;};std::vector<IndexCursor> index_heap;index_heap.reserve(inputs.size());for(size_t i=0;i<inputs.size();++i)if(inputs[i].segment->series_count)index_heap.push_back({i,0,inputs[i].segment->read_series_index(0)});std::make_heap(index_heap.begin(),index_heap.end(),index_greater);
-  std::unique_ptr<SegmentWriter> writer;auto append_output=[&](uint64_t id,const Item& item){if(!writer)writer=std::make_unique<SegmentWriter>(s,selected_window,output_level,true,output_target);writer->append(id,item);if(writer->should_roll()){outputs.push_back(writer->finish());writer.reset();}};
+  std::unique_ptr<SegmentWriter> writer;
+  auto append_output=[&](uint64_t id,const Item& item){
+   if(!writer)writer=std::make_unique<SegmentWriter>(s,selected_window,output_level,true,output_target);
+   writer->append(id,item);
+   // A partially filled block is estimated at its raw size. Leave room
+   // for the last output even if that estimate exceeds the byte target.
+   if(outputs.size()+2<inputs.size()&&writer->should_roll()){
+    outputs.push_back(writer->finish());
+    writer.reset();
+   }
+  };
   while(!index_heap.empty()){
    std::pop_heap(index_heap.begin(),index_heap.end(),index_greater);auto first=index_heap.back();index_heap.pop_back();uint64_t id=first.value.first;std::vector<IndexCursor> same; same.push_back(first);
    auto advance_index=[&](IndexCursor cursor){size_t next=cursor.index+1;if(next<inputs[cursor.source].segment->series_count){index_heap.push_back({cursor.source,next,inputs[cursor.source].segment->read_series_index(next)});std::push_heap(index_heap.begin(),index_heap.end(),index_greater);}};

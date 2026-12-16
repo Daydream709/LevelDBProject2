@@ -313,9 +313,9 @@ Version DB::State::commit_bulk(PointSource& source,bool sync,uint64_t wait_us) {
  }
  lock.lock();
  tx.publish();
- fault("bulk_after_publish");
  unregister_pending_group(group);
  commit_cv.notify_all();
+ fault("bulk_after_publish");
  if(sync){
   ++wal_syncs;
   ++wal_synced_transactions;
