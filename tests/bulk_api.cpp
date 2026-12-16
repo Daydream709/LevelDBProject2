@@ -226,6 +226,48 @@ static void io_failures(const fs::path& root, Options options) {
   assert(db->put({7, 65537, 65537}) == 2);
 }
 
+static void spill_and_recover(const fs::path& root, Options options) {
+  // Force partial tails to spill across a full 256-point block, then force
+  // the sorted runs through more than one merge pass.
+  options.bulk_workspace_bytes = 16 * 1024 * 1024;
+  options.bulk_merge_fan_in = 2;
+  options.high_watermark_cache_bytes = 32768;
+  std::vector<uint64_t> ids(1500);
+  std::iota(ids.begin(), ids.end(), uint64_t{0});
+  std::vector<Point> points;
+  for (int64_t t = 0; t < 333; ++t)
+    for (auto id : ids) points.push_back({id, t, double(points.size())});
+  auto db = DB::open(root.string(), options);
+  Chunks source(points);
+  assert(db->write_batch(source, {true}) == 1);
+  const auto stats = db->metrics().bulk;
+  assert(stats.spill_runs > options.bulk_merge_fan_in);
+  assert(stats.spill_bytes_written && stats.spill_bytes_read == stats.spill_bytes_written);
+  db.reset();
+
+  // A complete WAL reference must survive a failed open so it can be
+  // recovered as a whole once its descriptor and segment are available.
+  const auto wal_size = fs::file_size(root / "WAL");
+  for (auto name : {"INGEST-1", "SEG7-1"}) {
+    fs::rename(root / name, root / "held");
+    fails([&] { DB::open(root.string(), options); }, "open ");
+    assert(fs::file_size(root / "WAL") == wal_size);
+    fs::rename(root / "held", root / name);
+  }
+  db = DB::open(root.string(), options);
+  auto cursor = db->scan(ids, 0, 333);
+  Point point;
+  for (const auto& expected : points) {
+    assert(cursor->next(point));
+    assert(point.series_id == expected.series_id && point.timestamp == expected.timestamp &&
+           point.value == expected.value);
+  }
+  assert(!cursor->next(point));
+  fails([&] { db->put(points.back()); }, "timestamp");
+  db->checkpoint();
+  assert(!fs::exists(root / "INGEST-1"));
+}
+
 static void retry_and_progress(const fs::path& root, Options options) {
   options.max_series = 1;
   options.segment_target_bytes = 4096;
@@ -262,6 +304,7 @@ int main() {
   Options options;
   options.background_maintenance = false;
   boundaries(root / "boundaries", options);
+  spill_and_recover(root / "spill", options);
   retry_and_progress(root / "retry", options);
   fifo(root / "fifo", options);
   options.single_sync_pipeline = true;

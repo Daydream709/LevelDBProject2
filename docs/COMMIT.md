@@ -2,7 +2,15 @@
 
 # Commit ordering and group sync
 
-All Put, WriteBatch and ExpireBefore calls enter one FIFO coordinator. A caller
+All Put, WriteBatch and ExpireBefore calls enter one FIFO coordinator.
+An explicit `PointSource` or a batch larger than 65,536 points occupies a single
+FIFO slot and acts as a barrier, including in pipeline mode. The caller reads
+the stream at the head of the queue, builds immutable segments under a separate
+workspace budget, then appends one type 4 frame. A synchronous call waits for
+WAL sync before publishing its version, watermarks and pending segment directory.
+An empty stream returns the current version. See [CHECKPOINT.md](CHECKPOINT.md).
+
+For ordinary requests, a caller
 becomes leader when it reaches the head; it uses bounded arrival windows and selects
 a ready FIFO prefix with the same sync setting, up to 64 requests and 65,536 points per group. `Options::group_commit=false` limits each group to one
 request for comparison. At most 64 additional requests and 262,144 points may
@@ -42,9 +50,12 @@ format and changing it does not delete data.
 This is a cardinality limit. Historical watermarks live in a sorted disk index;
 one in-memory LRU table holds dirty updates and recently used watermarks.
 `Options::high_watermark_cache_bytes` defaults to 16 MiB of estimated admission
-charges and is part of the shared memory budget. When all entries are dirty,
+charges and is part of the shared memory budget. A bulk transaction whose
+watermarks exceed the available cache writes its sorted delta to the external
+descriptor. The next checkpoint folds that delta into the watermark index.
+For ordinary batches, when all entries are dirty,
 new writes request a checkpoint and wait; with background maintenance disabled
-they return a recoverable error. A batch whose distinct series cannot fit is
+they return a recoverable error. An ordinary batch whose distinct series cannot fit is
 rejected before WAL append. Recovery checkpoints complete WAL prefixes when
 the table or buffer fills, preserving the unprocessed WAL suffix.
 `metrics()` reports cache entries, estimated bytes, dirty entries, hits, misses,

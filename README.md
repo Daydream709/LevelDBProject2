@@ -1,6 +1,6 @@
 # Project2 单机时序数据库
 
-这是一个 C++17 单机时序数据库。当前实现采用固定时间窗口和窗口内不可变 segment：写入先进入全局 WAL 和活动代，冻结代由独立后台 flush worker 刷成按 `(series_id, timestamp)` 排序的列式块；一个单独的后台 compaction worker 负责有界整理和过期清理。两类维护可以并行，只有 manifest 发布阶段串行。代码只保留这一套新后端。
+这是一个 C++17 单机时序数据库，按固定时间窗口组织不可变 segment。普通写入先进入全局 WAL 和活动代，由后台 flush 将冻结代刷成按 `(series_id, timestamp)` 排序的列式块。大事务直接生成同格式的压缩段，通过 WAL 引用一次发布。后台 compaction 负责有界整理和过期清理。
 
 ## 构建和测试
 
@@ -10,19 +10,20 @@ cmake --build build -j2
 cmake -E chdir build ctest --output-on-failure
 ```
 
-普通库不包含故障注入钩子；CTest 需要故障注入的测试会链接独立的 `tsdb_fault` 构建。当前数据库格式不兼容旧格式。打开旧数据库会报错，需用旧版导出后再导入；不会将旧目录误识别为空库。
+需要故障注入的 CTest 用例链接独立的 `tsdb_fault` 构建。当前引擎可打开 `TSDBROOT4` 和 `TSDBROOT5`。第一次准备写入大事务引用时会将库升级到 `TSDBROOT5`，升级后旧版引擎拒绝打开。更早格式需用对应旧版导出后重新导入。
 
 ## 存储和写入语义
 
 - `put`、`write_batch` 默认异步，追加 WAL、安装并发布后返回。同步持久化测试需显式传入 `WriteOptions{true}`，写入会等待 WAL 同步成功。`expire_before` 始终同步。同步和异步请求分别组提交。后续同步和 checkpoint 也可能使此前异步写入持久化。
-- `TSDBROOT4` 数据库使用无 CRC 的磁盘格式。进程强制退出后，恢复按版本回放完整的 `TDB3` 事务，确认日志覆盖 checkpoint 后才截断不完整的末帧。故障模型涵盖进程退出、短写和 I/O 失败，排除介质损坏和断电导致的撕裂写。
+- `write_batch` 的向量和 `PointSpan` 重载在 65,536 点以内走普通路径，超过该值自动走大事务路径。`write_batch(PointSource&, WriteOptions)` 支持一次性流式输入，每次 `next_chunk()` 提供的内存须有效到下次调用，空块表示结束，抛出异常会中止整笔事务。一个非空流只分配一个版本。后续写入和过期操作按 FIFO 等待，查询可继续读取已提交版本。
+- 大事务先同步段文件和目录，再追加 `TDB3` 引用帧。进程强制退出后，恢复按版本回放完整事务，确认日志覆盖 checkpoint 后才截断不完整的末帧。故障模型涵盖进程退出、短写和 I/O 失败，排除介质损坏和断电导致的撕裂写。
 - 同一序列时间戳必须严格递增；batch 在验证和发布时保持原子。跨窗口 batch 仍作为一个事务提交，查询只会看见完整事务。
 - `Options::time_window_ticks` 默认 `1,000,000`，单位是调用方使用的整数时间戳单位。负时间使用向下取整，窗口为 `[start,end)`。创建库时宽度写入 `IDENTITY`；所有重开配置都必须匹配。
 - Segment 使用独立递增文件 ID，可由一个事务版本生成多个文件。TSG7 文件每块最多 256 点，分离时间戳、原始 double 位模式和版本列。时间窗口目录支持按需扫描，密集段的块索引可直接回答完整块的 COUNT、MIN 和 MAX。flush 默认目标 16 MiB。
 - MANIFEST 以原子替换发布 checkpoint 版本、cutoff、时间窗口、文件范围和高水位索引计数；对应版本的 `WATERMARK-*` 文件保存各序列历史最高时间戳。WAL 只有在覆盖目标版本的所有窗口数据发布后才旋转。`checkpoint()` 等待该全局持久化屏障，但不等待后台 compaction。
 - 查询固定版本、cutoff 和文件视图，按窗口、序列和块裁剪后合并内存代与不可变文件。游标可跨 manifest 替换继续读取旧文件视图。
 
-主要维护参数在 [include/tsdb/db.hpp](include/tsdb/db.hpp) 的 `Options` 中：冻结代数量、待 flush 字节、segment 目标大小、每窗口触发文件数、写入背压文件数及 compaction 输入预算。L0 compaction 最多读取 8 个文件、总输入不超过默认 64 MiB；为了让无压缩数据在更高层仍可继续合并，输入和输出上限随 LSM level 每层翻倍。这一分层大小策略与 L0 的 64 MiB 默认值共同定义实际预算。
+`Options` 可配置冻结代数量、待 flush 字节、segment 目标大小、每窗口触发文件数、写入背压文件数及 compaction 输入预算。L0 compaction 最多读取 8 个文件，默认目标 64 MiB，逐层翻倍。为保证整理进度，最小一对输入或单个过期清理文件可以超过该目标。详见 [include/tsdb/db.hpp](include/tsdb/db.hpp)。
 
 `metrics()` 暴露 flush／compaction 次数、耗时和字节数、积压段、冻结代、窗口数、写入背压、查询资源、内存预算和后台错误。指标的精确定义见 [docs/CHECKPOINT.md](docs/CHECKPOINT.md)。内存预算是数据库准入估算；操作系统 RSS 和文件缓存仍由外部基准采样。
 

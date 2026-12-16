@@ -947,3 +947,35 @@ A 为 `ae9d059` 每批 4,096 点，B 为每批 250 万点的直接写段布局�
 - 老师原始 standard 为 21/21，耗时 119.285 秒，S6 合法 6/6、非法 3/3，295,580 次探测中零点 295,550 次、完整批次 30 次。S8 在磁盘增长 1,309,561 字节时强杀，恢复为零点。S9 为路径 A，峰值 VmHWM 75.84 MiB。S13 执行 50 次故障注入。S9 另做提交后和重开后各一次全量核对，S6 核实了三次时间戳错误。见 `results/bulk-teacher/tuned.json` 和 `results/bulk-dev/verify-tuned.log`。
 - 两套 Release CTest 分别为 78/78（61.67 秒）和 78/78（61.59 秒），各包含 108 次确定性大事务强杀。日志见 `results/bulk-dev/ctest-{release,fast}-tuned.log`。
 - 同步 1 亿点末笔提交后强杀，WAL 为 240,184 字节。重开耗时 2.921 秒，首行用时 3.128 秒，重放 1 个引用事务、250 万点，逐点核对全部 1 亿点。见 `results/bulk/rtuned/summary.json`。
+
+### 最终默认实现与旧版对照
+
+按 `build.json` 中插入轻量背压计时前的 SHA-256，逐文件核对 `include` 和 `src`。`old` 对应 `ae9d059`，`p3` 对应 `df1d93a`，`verified` 对应 `c585b03`，`tuned` 对应 `7d27ebb`。以工作区构建时，`revision` 字段记录构建当时的 HEAD，`sources` 记录实际快照。初版 `final`、`checked` 为当时的中间构建。
+
+下表重新对照旧版和最终默认实现。A 是 4 个 writer 分别提交普通批次，B 是一个流式提交者每批 250 万点，编码时调用三个复用线程。每组独立 ABBA，完整排空时间包含所有事务、末次 checkpoint 和 compaction。旧版无法提交同样大的单笔事务，表中差值包括事务边界和提交次数的变化。原始记录见 `results/bulk/tuned4096` 和 `results/bulk/tuned64k`。
+
+| 导入、旧版每批点数 | 事务数 A → B | ABBA 排空秒数 | 均值 A → B（秒） | 较大极差（秒） | 耗时降幅 | CPU 核秒 A → B | RSS 峰值 MiB A → B |
+|---|---:|---|---:|---:|---:|---:|---:|
+| 同步 1 亿，4,096 | 24,416 → 40 | 24.1272 / 7.3295 / 6.9368 / 24.1556 | 24.1414 → 7.1332 | 0.3927 | 70.45% | 39.13 → 10.30 | 112.2 → 112.8 |
+| 同步 1 亿，65,536 | 1,528 → 40 | 13.6841 / 7.4128 / 6.9525 / 13.6066 | 13.6454 → 7.1827 | 0.4603 | 47.36% | 25.54 → 10.40 | 251.4 → 112.8 |
+| 异步 2 亿，4,096 | 48,832 → 80 | 37.5131 / 15.3368 / 14.3828 / 35.6892 | 36.6011 → 14.8598 | 1.8240 | 59.40% | 73.03 → 20.92 | 129.7 → 113.4 |
+| 异步 2 亿，65,536 | 3,052 → 80 | 26.6006 / 16.2125 / 14.4091 / 26.5647 | 26.5826 → 15.3108 | 1.8034 | 42.40% | 46.50 → 20.80 | 250.3 → 113.1 |
+
+异步 2 亿点、旧版每批 4,096 点的对照中，累计事务 WAL 从 4,578.57 降至 18.32 MiB，排空后的段从 2,697.34 降至 1,523.48 MiB，写放大从 2.472 降至 0.337。准入背压均值从 64 次、3.988 秒降至零。单事务 P99 从 19.58 增至 228.24 毫秒。同步 1 亿点同一对照的 P99 从 16.18 增至 217.84 毫秒。
+
+另在两套构建中补跑 `tsdb_bulk_api`，以 16 MiB 工作区、2 路归并、32 KiB 水位缓存写入 1,500 条交错序列各 333 点。强制尾块拆分和多趟外排，分别暂移描述文件及段文件，确认两次重开均拒绝缺失引用且保留 WAL。文件放回后重开，逐点核对 499,500 点及历史水位，再检查接管后描述文件已回收。见 `results/bulk-dev/spill-{release,fast}.log`。
+
+最后用 `c585b03` 和 `7d27ebb` 分别按每批 250 万点加载 2 亿点。排空后的 173 个 TSG7 文件逐一比对 SHA-256，全部相同。最终版再跑一次 114 项查询，与 `qverified` 的成功状态、行数、点数和结果摘要逐项一致，102 项成功，12 项达到原有预算限制。上文八轮查询时间来自调整并行度前的布局对照。核验见 `results/bulk/layoutcheck` 及 `results/bulk-dev/tuned_cross.py`。
+
+每轮校验完成后均清理临时数据库，保留输入、构建清单、参数、指标、延迟样本和原始日志。以下命令可在本机已配置的 SSD 和 cgroup 运行器上以新标签复现主要对照。
+
+```bash
+python3 -B bench/bulk/run.py build old_repro ae9d059
+python3 -B bench/bulk/run.py build single_repro df1d93a
+python3 -B bench/bulk/run.py build tuned_repro 7d27ebb
+python3 -B bench/bulk/run.py formal same_repro s2500 single_repro tuned_repro
+python3 -B bench/bulk/run.py formal cross_repro a2500 old_repro:batch=4096 tuned_repro
+python3 -B bench/bulk/accept.py recover recovery_repro tuned_repro
+python3 -B bench/bulk/accept.py query query_repro old_repro tuned_repro
+python3 -B bench/bulk/accept.py query query_retest old_repro tuned_repro --order BAAB
+```
