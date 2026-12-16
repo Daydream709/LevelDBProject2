@@ -53,11 +53,12 @@ using internal::put64;
 using internal::get32;
 using internal::get64;
 using namespace internal;
+struct Segment;
 struct CompactionReadWindow {
  std::array<uint8_t,64*1024> data;
  size_t valid=0;
  uint64_t offset=0;
- const uint8_t* read(int fd,uint64_t data_end,const SegmentBlock& block,uint64_t* requests,uint64_t* bytes);
+ const uint8_t* read(const Segment&,uint64_t data_end,const SegmentBlock& block,uint64_t* requests,uint64_t* bytes);
 };
 inline double extreme_value(double a,double b,bool minimum){
  if(std::isnan(a)||std::isnan(b))return std::numeric_limits<double>::quiet_NaN();
@@ -74,9 +75,15 @@ struct Segment {
  static constexpr size_t count_bytes=4;
  static constexpr size_t min_block_bytes=count_bytes+16; // Point count and Gorilla column header.
  static constexpr size_t max_block_bytes=min_block_bytes+block_points*24;
- int fd=-1;uint64_t file_id=0;int64_t window_id=0,time_window_ticks=0,min_timestamp=0,max_timestamp=0;Version min_version=0,max_version=0;uint64_t file_bytes=0;
- uint64_t series_offset=0,series_count=0,block_offset=0,block_count=0;IndexPageCache* page_cache=nullptr;
- ~Segment(){if(fd>=0)::close(fd);}
+ uint64_t file_id=0;int64_t window_id=0,time_window_ticks=0,min_timestamp=0,max_timestamp=0;Version min_version=0,max_version=0;uint64_t file_bytes=0;
+ uint64_t series_offset=0,series_count=0,block_offset=0,block_count=0,point_count=0;IndexPageCache* page_cache=nullptr;
+ std::shared_ptr<SegmentFileCache> files;
+ std::string path;
+ MemoryCharge metadata;
+ mutable size_t cached_slot=0;
+ bool retired=false;
+ ~Segment();
+ void retire();
  std::pair<uint64_t,SegmentEntry> read_series_index(uint64_t row,IndexPageCursor* cursor=nullptr) const;
  SegmentBlock read_block_index(uint64_t row) const;
  bool find_disk_index(uint64_t id,SegmentEntry& entry) const;
@@ -89,6 +96,7 @@ struct Segment {
   for(uint64_t block=0;block<e.block_count;++block){size_t n=read_block(e,block,scratch,requests,bytes);for(size_t i=0;i<n;++i)consume(scratch[i]);}
  }
 };
+size_t read_at(const Segment&,uint8_t*,size_t,off_t);
 std::shared_ptr<Segment> load_segment(const std::string&,uint64_t,size_t,const std::shared_ptr<IndexBudget>&);
 std::string segment_path(const std::string&,uint64_t);
 struct SegmentRef {std::shared_ptr<Segment> segment;uint32_t level=0;};
@@ -123,6 +131,20 @@ struct SegmentDirectory {
 };
 
 struct BatchSeries {uint64_t id;int64_t first,last;size_t payload_count=0,payload_cursor=0;};
+constexpr size_t bulk_inline_limit = 512 * 1024;
+struct Ingest {
+ Version version = 0;
+ uint64_t points = 0;
+ std::shared_ptr<const SegmentDirectory> directory;
+ std::string descriptor;
+ size_t watermark_count = 0;
+ off_t watermark_offset = 0;
+ MemoryCharge charge;
+ bool lookup(uint64_t id, int64_t& timestamp) const;
+ void merge_watermarks(WatermarkCache::Snapshot& snapshot,
+                       const std::shared_ptr<MemoryBudget>& budget) const;
+};
+using IngestRef = std::shared_ptr<const Ingest>;
 struct ReplayCheckpointNeeded {};
 struct Manifest {
  Version version=0;bool has_cutoff=false;int64_t cutoff=0,time_window_ticks=0;uint64_t next_file_id=1;
@@ -138,6 +160,18 @@ inline uint32_t generation_backpressure_mask(bool freeze,bool checkpoint,size_t 
  uint32_t mask=0;if(freeze){if(checkpoint)mask|=CheckpointRunning;if(frozen>=frozen_limit)mask|=FrozenLimit;}if(pending>pending_limit)mask|=PendingFlushLimit;if(files)mask|=SegmentLimit;return mask;
 }
 struct DB::State {
+ size_t bulk_workspace_bytes=0, bulk_merge_fan_in=0, bulk_output_buffer_bytes=0;
+ bool bulk_identity=false;
+ BulkMetrics bulk;
+ std::vector<IngestRef> pending_ingests;
+ std::vector<WindowRef> query_windows(int64_t first,int64_t last) const;
+ size_t window_files(int64_t id) const {
+  size_t count=directory_view->count(id);
+  for(const auto& ingest:pending_ingests)count+=ingest->directory->count(id);
+  return count;
+ }
+ Version commit_bulk(PointSource&,bool sync,uint64_t wait_us);
+ void replay_bulk(Version version,const std::vector<uint8_t>& payload);
  std::mutex mu; std::mutex flush_mu,checkpoint_mu,compaction_mu,wal_mu,wal_sync_mu; std::condition_variable background_cv,compaction_cv,commit_cv,maintenance_cv;
  std::mutex query_mu;size_t active_queries=0,active_query_series=0,active_query_heads=0,max_active_queries=0,max_query_series=0,max_active_query_series=0,max_active_query_heads=0;
  bool background_requested=false,compaction_requested=false,background_stop=false,checkpoint_running=false,compaction_running=false,pipeline_freeze_pending=false,pipeline_checkpoint_barrier=false,write_shutdown=false;size_t commits_pending=0;uint64_t background_index_capacity_failures=0;
@@ -164,6 +198,8 @@ struct DB::State {
  off_t recovery_wal_cut=-1;
  bool lookup_high(uint64_t id,int64_t& value) {
   if(high->get(id,value)){++watermark_cache_hits;return true;}++watermark_cache_misses;
+  for(auto it=pending_ingests.rbegin();it!=pending_ingests.rend();++it)
+   if((*it)->watermark_count && (*it)->lookup(id,value))return true;
   if(!checkpoint_version)return false;
   ++watermark_disk_lookups;
   if(watermark_fd<0)fail("missing watermark index descriptor");
@@ -261,7 +297,7 @@ struct DB::State {
  uint64_t profile_next_request=0,profile_next_group=0;
  std::mutex queue_mu;std::condition_variable queue_cv;std::deque<Request*> queue;size_t queued_points=0;uint32_t group_commit_wait_us=0;size_t queue_active=0,active_submitters=0;bool single_sync_pipeline=false,pipeline_admission_ready=false,write_admission_closed=false,test_group_pause_used=false,test_submit_release_pause_used=false;std::shared_ptr<CommitCompletion> pipeline_followup_completion;
  void shutdown_writes();
- Version submit(uint8_t type,const Point* points,size_t point_count,int64_t cutoff,bool sync);
+ Version submit(uint8_t type,const Point* points,size_t point_count,int64_t cutoff,bool sync,PointSource* source=nullptr);
  void process_group(Request** requests,size_t count,std::shared_ptr<CommitCompletion> predecessor,WriteTraceGroup* trace) noexcept;
  void append_wal_group(int wal_fd,CommitGroup& group,bool direct,bool& attempted,uint64_t& elapsed);
  void sync_wal_group(int wal_fd,size_t group_size,bool& attempted,uint64_t& elapsed);

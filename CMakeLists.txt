@@ -27,6 +27,8 @@ if(TSDB_EXPERIMENTAL_QUERY_RUNS)
 endif()
 set(TSDB_CORE_SOURCES
   src/db.cpp
+  src/bulk.cpp
+  src/bulk_build.cpp
   src/io.cpp
   ${TSDB_QUERY_SOURCES}
   src/wal.cpp
@@ -110,6 +112,13 @@ foreach(fault_test IN ITEMS three_generations_test three_generations_crash_test 
 endforeach()
 
 target_include_directories(tsdb_pipeline_pressure_test PRIVATE src)
+foreach(bulk_test IN ITEMS bulk_fd bulk_fault bulk_api)
+  add_executable(tsdb_${bulk_test} tests/${bulk_test}.cpp)
+  target_compile_definitions(tsdb_${bulk_test} PRIVATE TSDB_FAULT_INJECTION)
+  target_compile_options(tsdb_${bulk_test} PRIVATE -UNDEBUG)
+  target_link_libraries(tsdb_${bulk_test} PRIVATE tsdb_fault)
+  add_test(NAME tsdb_${bulk_test} COMMAND tsdb_${bulk_test})
+endforeach()
 
 add_executable(tsdb_mixed_io_failure_test tests/mixed_io_failure_test.cpp)
 target_compile_definitions(tsdb_mixed_io_failure_test PRIVATE TSDB_FAULT_INJECTION)

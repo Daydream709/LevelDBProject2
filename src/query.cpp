@@ -512,7 +512,7 @@ class ScanImpl final:public ScanCursor {
    if(start>=end)return;
    const auto first=window_id(start,s->time_window_ticks);
    const auto last=window_id(int64_t(__int128(end)-1),s->time_window_ticks);
-   windows=s->directory_view->range(first,last);
+   windows=s->query_windows(first,last);
   }
   pinned_windows.acquire(s->memory,windows.capacity()*sizeof(WindowRef));
   open_partition(start,true);

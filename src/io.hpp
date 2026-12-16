@@ -24,6 +24,6 @@ void pause_submit_release_for_test();
 void pause_shard_publish_for_test();
 void sync_directory(const std::filesystem::path&);
 void ensure_directory(const std::filesystem::path&);
-bool root_exists(const std::string&, int64_t time_window_ticks);
-void install_root(const std::string&, int64_t time_window_ticks);
+bool root_exists(const std::string&, int64_t time_window_ticks, bool* bulk = nullptr);
+void install_root(const std::string&, int64_t time_window_ticks, bool bulk = false);
 } // namespace tsdb::internal

@@ -9,6 +9,18 @@
 
 namespace tsdb {
 struct Point { uint64_t series_id; int64_t timestamp; double value; };
+struct PointSpan {
+  const Point* data;
+  size_t size;
+  PointSpan(const Point* points, size_t count) : data(points), size(count) {}
+};
+class PointSource {
+ public:
+  virtual ~PointSource() = default;
+  // A chunk remains valid until the next call. An empty chunk ends the
+  // transaction. Throw to abort it. Do not submit writes from this callback.
+  virtual PointSpan next_chunk() = 0;
+};
 using Version = uint64_t;
 // sync=false returns after WAL append and publication, without a durability barrier.
 struct WriteOptions { bool sync = false; };
@@ -42,6 +54,15 @@ struct Options {
   bool background_maintenance = true;
   bool write_profiling = false;
   bool reuse_install_workers = true;
+  size_t bulk_workspace_bytes = 128 * 1024 * 1024;
+  size_t bulk_merge_fan_in = 8;
+  size_t bulk_output_buffer_bytes = 256 * 1024;
+};
+struct BulkMetrics {
+  uint64_t transactions = 0, points = 0, wal_bytes = 0, segment_bytes = 0;
+  uint64_t spill_bytes_read = 0, spill_bytes_written = 0, spill_runs = 0;
+  uint64_t build_us = 0, sync_us = 0, prepare_us = 0, backpressure_us = 0;
+  size_t pending_transactions = 0, pending_files = 0;
 };
 // Histogram buckets are upper bounds in microseconds: 0, 1, 2, 5, 10, 25,
 // 50, 100, 250, 500, 1000, and +infinity.
@@ -171,6 +192,7 @@ struct Metrics {
   WriteProfileMetrics write_profile;
   BackpressureProfile backpressure_profile;
   MaintenanceProfile maintenance_profile;
+  BulkMetrics bulk;
 };
 enum class Operation { Count, Sum, Min, Max, Avg };
 struct AggregateResult { uint64_t series_id; int64_t bucket_start, bucket_end; uint64_t count; double value; };
@@ -196,6 +218,9 @@ class DB {
   Version put(Point point, WriteOptions options);
   Version write_batch(const std::vector<Point>& points);
   Version write_batch(const std::vector<Point>& points, WriteOptions options);
+  // Borrows the input until this synchronous call returns, even for sync=false.
+  Version write_batch(PointSpan points, WriteOptions options = {});
+  Version write_batch(PointSource& source, WriteOptions options = {});
   Version expire_before(int64_t cutoff);
   // Wait for a global checkpoint; file I/O runs without holding the write mutex.
   void checkpoint();

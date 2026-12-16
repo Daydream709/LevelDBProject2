@@ -165,7 +165,7 @@ void ensure_directory(const std::filesystem::path& directory) {
 }
 constexpr char root_signature[] = "TSDBROOT4";
 constexpr size_t root_identity_bytes = sizeof(root_signature) - 1 + 4 + 8;
-bool root_exists(const std::string& dir, int64_t time_window_ticks) {
+bool root_exists(const std::string& dir, int64_t time_window_ticks, bool* bulk) {
  auto root=dir+"/IDENTITY";
  int fd=::open(root.c_str(),O_RDONLY|O_CLOEXEC);
  if(fd<0) {if(errno==ENOENT)return false;sysfail("open identity");}
@@ -174,17 +174,19 @@ bool root_exists(const std::string& dir, int64_t time_window_ticks) {
  if(n>=9&&std::memcmp(bytes,"TSDBROOT",8)==0&&bytes[8]>='1'&&bytes[8]<='3')
    fail("legacy database format; open it with the previous version and export the data before creating a new database");
  if(st.st_size!=off_t(root_identity_bytes)||n!=root_identity_bytes||
-    std::memcmp(bytes,root_signature,sizeof(root_signature)-1)!=0||get32(bytes+9)!=1)
+    std::memcmp(bytes,root_signature,8)!=0||(bytes[8]!='4'&&bytes[8]!='5')||get32(bytes+9)!=1)
    fail("invalid database identity");
+ if(bulk)*bulk=bytes[8]=='5';
  uint64_t width_bits=get64(bytes+13);int64_t stored_width;std::memcpy(&stored_width,&width_bits,sizeof stored_width);
  if(stored_width!=time_window_ticks)fail("database time-window width does not match its persisted identity");
  return true;
 }
-void install_root(const std::string& dir, int64_t time_window_ticks) {
+void install_root(const std::string& dir, int64_t time_window_ticks, bool bulk) {
  auto temp=dir+"/IDENTITY.tmp", root=dir+"/IDENTITY";
  int fd=::open(temp.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0644);
  if(fd<0) sysfail("create identity");
  std::vector<uint8_t> bytes(root_signature,root_signature+sizeof(root_signature)-1);
+ if(bulk)bytes[8]='5';
  u32(bytes,1);
  uint64_t width_bits;
  std::memcpy(&width_bits,&time_window_ticks,sizeof width_bits);

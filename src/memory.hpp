@@ -217,5 +217,11 @@ struct SegmentEntry {
  int64_t low=0,high=0;
 };
 class IndexPageCache;
-struct IndexBudget {IndexPageCache* page_cache=nullptr;};
+class SegmentFileCache;
+struct IndexBudget {
+ IndexPageCache* page_cache=nullptr;
+ std::shared_ptr<MemoryBudget> memory;
+ std::shared_ptr<SegmentFileCache> files;
+ IndexBudget();
+};
 } // namespace tsdb::internal

@@ -61,7 +61,10 @@ class IndexPageCache {
  public:
  void configure(std::shared_ptr<MemoryBudget> memory,size_t limit){memory_=std::move(memory);limit_=limit;}
  void reclaim(size_t needed){std::lock_guard<std::mutex> lock(mu_);evict_locked(needed>=bytes_?0:bytes_-needed);}
- std::shared_ptr<const IndexPage> get(int fd,uint64_t file,uint8_t section,uint64_t base,uint64_t length,uint64_t page){
+ // A segment acquires its descriptor only on a cache miss. Raw descriptors
+ // use the same read_at interface.
+ template<class File>
+ std::shared_ptr<const IndexPage> get(const File& fd,uint64_t file,uint8_t section,uint64_t base,uint64_t length,uint64_t page){
   if(page>std::numeric_limits<uint64_t>::max()/IndexPage::size)fail("index page offset overflow");
   uint64_t offset=page*IndexPage::size;
   if(offset>=length||base>uint64_t(std::numeric_limits<off_t>::max())-offset)fail("index page out of bounds");
@@ -103,7 +106,8 @@ class IndexPageCache {
   try{pages_.emplace(key,Entry{candidate,lru_.begin()});}catch(...){lru_.pop_front();throw;}
   bytes_+=page_charge;return candidate;
  }
- void read(int fd,uint64_t file,uint8_t section,uint64_t base,uint64_t length,
+ template<class File>
+ void read(const File& fd,uint64_t file,uint8_t section,uint64_t base,uint64_t length,
            uint64_t offset,uint8_t* output,size_t count,IndexPageCursor* cursor=nullptr){
   if(offset>length||count>length-offset)fail("segment index read out of bounds");
   // The caller can need a block-index page while iterating a series page.

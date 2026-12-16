@@ -64,6 +64,16 @@ class WatermarkCache {
   uint64_t evictions() const { return evictions_; }
   bool contains(uint64_t id) const { auto it=entries_.find(id);return it!=entries_.end()&&!it->second.reserved; }
 
+  // A committed, disk-backed delta supersedes even a dirty older value.
+  void supersede(uint64_t id) noexcept {
+    auto it = entries_.find(id);
+    if (it == entries_.end()) return;
+    if (it->second.dirty) --dirty_;
+    lru_.erase(it->second.position);
+    entries_.erase(it);
+    charge_.release(entry_charge);
+  }
+
   bool get(uint64_t id, int64_t& timestamp) {
     auto it = entries_.find(id);
     if (it == entries_.end() || it->second.reserved) return false;

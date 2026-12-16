@@ -1,9 +1,108 @@
 #include "state.hpp"
 #include "gorilla.hpp"
 #include <array>
+#include <sys/resource.h>
 #include "watermark.hpp"
 
 namespace tsdb::internal {
+// The cache owns descriptors, while directory snapshots own the files. A
+// lease spans one I/O operation, never a cursor or an entire compaction.
+class SegmentFileCache {
+ struct Slot {
+  const Segment* owner=nullptr;
+  int fd=-1;
+  size_t readers=0;
+  uint64_t last_use=0;
+ };
+ std::mutex mutex;
+ std::condition_variable available;
+ std::vector<Slot> slots;
+ uint64_t clock=0;
+
+public:
+ SegmentFileCache(){
+  rlimit limit{};
+  if(::getrlimit(RLIMIT_NOFILE,&limit)<0)sysfail("read open file limit");
+  // Leave room for WAL rotation, temporary runs, and the caller's files.
+  slots.resize(std::clamp<rlim_t>(limit.rlim_cur/4,1,256));
+ }
+
+ struct Lease {
+  SegmentFileCache& cache;
+  Slot& slot;
+  Lease(SegmentFileCache& cache,Slot& slot):cache(cache),slot(slot){++slot.readers;}
+  Lease(const Lease&)=delete;
+  ~Lease(){
+   std::lock_guard<std::mutex> lock(cache.mutex);
+   if(--slot.readers==0)cache.available.notify_one();
+  }
+  int fd() const {return slot.fd;}
+ };
+
+ Lease acquire(const Segment& file){
+  std::unique_lock<std::mutex> lock(mutex);
+  for(;;){
+   auto& current=slots[file.cached_slot];
+   if(current.owner==&file){
+    current.last_use=++clock;
+    return Lease(*this,current);
+   }
+   Slot* victim=nullptr;
+   for(auto& slot:slots){
+    if(!slot.owner){victim=&slot;break;}
+    if(!slot.readers&&(!victim||slot.last_use<victim->last_use))victim=&slot;
+   }
+   if(!victim){available.wait(lock);continue;}
+   if(victim->fd>=0)::close(victim->fd);
+   victim->owner=nullptr;
+   victim->fd=::open(file.path.c_str(),O_RDONLY|O_CLOEXEC);
+   if(victim->fd<0){available.notify_one();sysfail("open segment");}
+   victim->owner=&file;
+   victim->last_use=++clock;
+   file.cached_slot=size_t(victim-slots.data());
+   return Lease(*this,*victim);
+  }
+ }
+
+ void release(const Segment& file){
+  std::lock_guard<std::mutex> lock(mutex);
+  auto& slot=slots[file.cached_slot];
+  if(slot.owner==&file){
+   ::close(slot.fd);
+   slot={};
+   available.notify_one();
+  }
+ }
+
+ void retire(Segment& file){
+  // Rename under the same lock as open so even an evicted descriptor can
+  // be reopened by an old snapshot. A crash leaves an identifiable orphan.
+  std::lock_guard<std::mutex> lock(mutex);
+  if(file.retired)return;
+  auto next=file.path;
+  next.insert(next.find_last_of('/')+1,".retired-");
+  if(::rename(file.path.c_str(),next.c_str())<0)sysfail("retire obsolete segment");
+  file.path.swap(next);
+  file.retired=true;
+ }
+};
+
+IndexBudget::IndexBudget():files(std::make_shared<SegmentFileCache>()){}
+
+Segment::~Segment(){
+ if(files)files->release(*this);
+ // The MANIFEST no longer refers to this path. Recovery retries cleanup
+ // if the unlink fails or its directory change did not reach disk.
+ if(retired)::unlink(path.c_str());
+}
+
+void Segment::retire(){files->retire(*this);}
+
+size_t read_at(const Segment& file,uint8_t* data,size_t length,off_t offset){
+ auto lease=file.files->acquire(file);
+ return read_at(lease.fd(),data,length,offset);
+}
+
 std::vector<WindowRef> SegmentDirectory::range(int64_t first,int64_t last) const {
  auto begin=lower_bound(first);
  auto end=std::upper_bound(begin,windows.end(),last,
@@ -84,7 +183,7 @@ int64_t window_id(int64_t timestamp,int64_t width) {
 
 std::pair<uint64_t,SegmentEntry> Segment::read_series_index(uint64_t row,IndexPageCursor* cursor) const {
  if(row>=series_count)fail("segment series index out of bounds");
- uint8_t data[series_entry_bytes];if(page_cache)page_cache->read(fd,file_id,0,series_offset,series_count*series_entry_bytes,row*series_entry_bytes,data,sizeof data,cursor);else if(read_at(fd,data,sizeof data,off_t(series_offset+row*series_entry_bytes))!=sizeof data)fail("truncated segment series index");
+ uint8_t data[series_entry_bytes];if(page_cache)page_cache->read(*this,file_id,0,series_offset,series_count*series_entry_bytes,row*series_entry_bytes,data,sizeof data,cursor);else if(read_at(*this,data,sizeof data,off_t(series_offset+row*series_entry_bytes))!=sizeof data)fail("truncated segment series index");
  uint64_t id=get64(data),count=get64(data+24),first=get64(data+32);uint32_t blocks=get32(data+40);int64_t low=signed64(data+8),high=signed64(data+16);
  if(!count||low>high||first>block_count||blocks!=count/block_points+(count%block_points?1:0)||blocks>block_count-first||tsdb::internal::window_id(low,time_window_ticks)!=window_id||tsdb::internal::window_id(high,time_window_ticks)!=window_id)fail("invalid segment series index entry");
  return {id,SegmentEntry{count,first,blocks,low,high}};
@@ -94,8 +193,8 @@ SegmentBlock Segment::read_block_index(uint64_t row) const {
  if(row>=block_count)fail("segment block index out of bounds");
  uint8_t data[summary_row];
  const size_t size=block_entry_bytes;
- if(page_cache)page_cache->read(fd,file_id,1,block_offset,block_count*size,row*size,data,size);
- else if(read_at(fd,data,size,off_t(block_offset+row*size))!=size)fail("truncated segment block index");
+ if(page_cache)page_cache->read(*this,file_id,1,block_offset,block_count*size,row*size,data,size);
+ else if(read_at(*this,data,size,off_t(block_offset+row*size))!=size)fail("truncated segment block index");
  SegmentBlock block;
  block.offset=get64(data);block.first=signed64(data+8);block.last=signed64(data+16);
  block.count=get32(data+24);block.payload=get32(data+28);
@@ -136,7 +235,7 @@ bool Segment::find_disk_index_from(uint64_t id,SegmentEntry& entry,uint64_t& nex
  entry=item.second;++next;return true;
 }
 
-const uint8_t* CompactionReadWindow::read(int fd,uint64_t data_end,const SegmentBlock& block,uint64_t* requests,uint64_t* bytes){
+const uint8_t* CompactionReadWindow::read(const Segment& file,uint64_t data_end,const SegmentBlock& block,uint64_t* requests,uint64_t* bytes){
  // Keep the prefix of a block that straddles two reads and fetch only the missing suffix.
  size_t kept=0;
  if(block.offset>=offset&&block.offset-offset<valid){
@@ -147,7 +246,7 @@ const uint8_t* CompactionReadWindow::read(int fd,uint64_t data_end,const Segment
  }
  offset=block.offset;
  valid=size_t(std::min<uint64_t>(data.size(),data_end-offset));
- const size_t got=read_at(fd,data.data()+kept,valid-kept,off_t(offset+kept));
+ const size_t got=read_at(file,data.data()+kept,valid-kept,off_t(offset+kept));
  if(requests)++*requests;
  if(bytes)*bytes+=got;
  if(got!=valid-kept)fail("truncated segment column block");
@@ -164,9 +263,9 @@ size_t Segment::read_block(const SegmentEntry& entry,uint64_t local_block,std::a
  if(length<min_block_bytes||length>scratch.size())fail("invalid segment block length");
  const uint8_t* raw;
  if(window&&length<=window->data.size()){
-  raw=window->read(fd,series_offset,block,requests,bytes);
+  raw=window->read(*this,series_offset,block,requests,bytes);
  }else{
-  const size_t got=read_at(fd,scratch.data(),length,off_t(block.offset));
+  const size_t got=read_at(*this,scratch.data(),length,off_t(block.offset));
   if(requests)++*requests;
   if(bytes)*bytes+=got;
   if(got!=length)fail("truncated segment column block");
@@ -215,9 +314,18 @@ uint64_t Segment::lower_bound(const SegmentEntry& entry,int64_t timestamp,std::a
 }
 
 std::shared_ptr<Segment> load_segment(const std::string& path,uint64_t expected_id,size_t max_series,const std::shared_ptr<IndexBudget>& budget) {
- auto seg=std::make_shared<Segment>();seg->fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC);if(seg->fd<0)sysfail("open segment");
- struct stat st;if(fstat(seg->fd,&st)<0)sysfail("stat segment");if(st.st_size<off_t(segment_header_bytes))fail("truncated segment header");
- uint8_t h[segment_header_bytes];if(read_at(seg->fd,h,sizeof h,0)!=sizeof h)fail("truncated segment header");
+ auto seg=std::make_shared<Segment>();
+ if(budget->memory)seg->metadata.acquire(budget->memory,sizeof(Segment)+2*path.size()+96);
+ seg->files=budget->files;
+ seg->path=path;
+ struct stat st;
+ uint8_t h[segment_header_bytes];
+ {
+  auto lease=seg->files->acquire(*seg);
+  if(fstat(lease.fd(),&st)<0)sysfail("stat segment");
+  if(st.st_size<off_t(segment_header_bytes)||read_at(lease.fd(),h,sizeof h,0)!=sizeof h)
+   fail("truncated segment header");
+ }
  if(get32(h)!=segment_magic||get32(h+4)!=1)fail("legacy or invalid segment format");
  seg->file_id=get64(h+8);seg->window_id=signed64(h+16);seg->min_version=get64(h+24);seg->max_version=get64(h+32);
  uint64_t series_count=get64(h+40),point_count=get64(h+48),series_offset=get64(h+56),block_offset=get64(h+64),block_count=get64(h+72),file_size=get64(h+80);
@@ -228,6 +336,7 @@ std::shared_ptr<Segment> load_segment(const std::string& path,uint64_t expected_
  seg->block_entry_bytes=block_entry_bytes;
  if(series_count>(file_size-series_offset)/series_entry_bytes||block_offset!=series_offset+series_count*series_entry_bytes||block_offset>file_size||block_count>(file_size-block_offset)/block_entry_bytes||block_offset+block_count*block_entry_bytes!=file_size)fail("invalid segment index bounds");
  if(point_count>std::numeric_limits<size_t>::max())fail("segment point count overflow");
+ seg->point_count=point_count;
  seg->series_offset=series_offset;seg->series_count=series_count;seg->block_offset=block_offset;seg->block_count=block_count;seg->page_cache=budget->page_cache;
  uint64_t previous_id=0,total_points=0,expected_block=0,data_position=segment_header_bytes;
  int64_t actual_min=std::numeric_limits<int64_t>::max(),actual_max=std::numeric_limits<int64_t>::min();

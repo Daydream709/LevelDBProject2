@@ -1,6 +1,9 @@
 #!/bin/bash
 set -eu
 cd /home/tyj/LevelDBProject2
+if [[ -f results/bulk/.scope.json ]]; then
+ exec /usr/bin/python3 -B bench/bulk/run.py _scope
+fi
 if [[ -f results/native-bench/.longlong-cgroup-request.json ]]; then
  exec /usr/bin/python3 benchmarks/tsbs/run_longlong.py --helper-request
 fi

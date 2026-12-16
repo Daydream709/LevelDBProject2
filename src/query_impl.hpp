@@ -194,7 +194,7 @@ class ScanImpl final:public ScanCursor {
    if(s->has_cutoff&&s->cutoff>start)start=s->cutoff;
    if(start>=end)return;
    first_window=window_id(start,s->time_window_ticks);last_window=window_id(int64_t(__int128(end)-1),s->time_window_ticks);
-   auto windows=s->directory_view->range(first_window,last_window);
+   auto windows=s->query_windows(first_window,last_window);
    size_t files=0;
    for(const auto& window:windows)files+=window->files.size();
    lease->reserve_memory(files*sizeof(SegmentRef));
