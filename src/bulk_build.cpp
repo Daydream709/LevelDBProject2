@@ -323,10 +323,9 @@ class Builder {
    auto& pool = state_.install_pool;
    if (!pool.started()) pool.start();
    std::atomic<size_t> next{0};
-   auto encode = [&](size_t index, size_t threads) {
-    // The FIFO bulk barrier excludes ordinary installation. The submitting
-    // thread participates alongside the selected reusable workers.
-    if (index + 1 < threads && index + 1 >= 3) return;
+   // The FIFO barrier excludes ordinary installation. The submitting thread
+   // and all three reusable workers claim disjoint groups of blocks.
+   auto encode = [&] {
     for (;;) {
      size_t begin = next.fetch_add(16, std::memory_order_relaxed);
      if (begin >= queued_) return;
@@ -334,8 +333,8 @@ class Builder {
      for (size_t i = begin; i < end; ++i) jobs_[i].run();
     }
    };
-   pool.run(&encode, [](void* context, size_t i, size_t n) {
-    (*static_cast<decltype(encode)*>(context))(i, n);
+   pool.run(&encode, [](void* context, size_t, size_t) {
+    (*static_cast<decltype(encode)*>(context))();
    });
   }
   for (size_t i = 0; i < queued_; ++i) {
