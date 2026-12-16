@@ -14,12 +14,12 @@ using Version = uint64_t;
 struct WriteOptions { bool sync = false; };
 struct Options {
   size_t max_memory_bytes = 448 * 1024 * 1024;
-  size_t max_buffer_points = 524288;
   // Leave room for a second generation while the first one is being flushed.
-  static constexpr size_t default_flush_points = 262144;
+  static constexpr size_t default_flush_points = 1048576;
+  size_t max_buffer_points = 2 * default_flush_points;
   size_t flush_points = default_flush_points;
   size_t max_frozen_generations = 3;
-  size_t max_pending_flush_bytes = 128 * 1024 * 1024;
+  size_t max_pending_flush_bytes = 192 * 1024 * 1024;
   int64_t time_window_ticks = 1000000;
   size_t segment_target_bytes = 16 * 1024 * 1024;
   size_t compaction_trigger_files = 8;

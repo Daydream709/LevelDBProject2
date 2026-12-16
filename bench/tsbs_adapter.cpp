@@ -1,12 +1,15 @@
 #include "tsdb/db.hpp"
+#include "../src/flush_limits.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -190,11 +193,26 @@ bool read_binary_point(std::istream& input, Point& point) {
   return true;
 }
 
+void read_size_option(const char* name, size_t& option) {
+  const char* value = std::getenv(name);
+  if (!value) return;
+  const char* end = value + std::strlen(value);
+  const auto parsed = std::from_chars(value, end, option);
+  if (parsed.ec != std::errc{} || parsed.ptr != end)
+    throw std::runtime_error(std::string("invalid benchmark option: ") + name);
+}
+
 Options options_from_mib(uint64_t mib, bool longlong = false) {
   if (mib < 64 || mib > 3584)
     throw std::runtime_error("engine memory limit must be between 64 and 3584 MiB");
   Options options;
   options.max_memory_bytes = size_t(mib) * 1024 * 1024;
+  read_size_option("TSDB_BENCH_MAX_BUFFER_POINTS", options.max_buffer_points);
+  read_size_option("TSDB_BENCH_FLUSH_POINTS", options.flush_points);
+  read_size_option("TSDB_BENCH_MAX_FROZEN_GENERATIONS", options.max_frozen_generations);
+  read_size_option("TSDB_BENCH_MAX_PENDING_FLUSH_BYTES", options.max_pending_flush_bytes);
+  read_size_option("TSDB_BENCH_SEGMENT_BLOCK_CACHE_BYTES", options.segment_block_cache_bytes);
+  read_size_option("TSDB_BENCH_SEGMENT_INDEX_CACHE_BYTES", options.segment_index_cache_bytes);
   if (const char* wait = std::getenv("TSDB_GROUP_COMMIT_WAIT_US")) {
     size_t used = 0;
     const std::string value(wait);
@@ -610,6 +628,12 @@ int load(const std::string& input_path, const std::string& directory,
             << ",\"target_points_per_second\":" << target_rate
             << ",\"open_file_soft_limit\":" << []{ rlimit r{}; return getrlimit(RLIMIT_NOFILE, &r) ? 0ULL : static_cast<unsigned long long>(r.rlim_cur); }()
             << ",\"engine_memory_limit_mib\":" << memory_mib
+            << ",\"max_buffer_points\":" << options.max_buffer_points
+            << ",\"flush_points\":" << tsdb::internal::effective_flush_points(options)
+            << ",\"max_frozen_generations\":" << options.max_frozen_generations
+            << ",\"max_pending_flush_bytes\":" << options.max_pending_flush_bytes
+            << ",\"segment_block_cache_bytes\":" << options.segment_block_cache_bytes
+            << ",\"segment_index_cache_bytes\":" << options.segment_index_cache_bytes
             << ",\"rows\":" << rows << ",\"points\":" << points
             << ",\"succeeded_points\":" << succeeded_points
             << ",\"succeeded_batches\":" << succeeded_batches

@@ -1,4 +1,5 @@
 #include "tsdb/db.hpp"
+#include "../src/flush_limits.hpp"
 #include <cassert>
 #include <filesystem>
 #include <stdexcept>
@@ -8,6 +9,27 @@ using namespace tsdb;
 namespace fs=std::filesystem;
 template<class F> static std::string error(F&& f){try{f();}catch(const std::runtime_error& e){return e.what();}return {};}
 int main(){
+ {
+  Options o;
+  using internal::effective_flush_points;
+  assert(effective_flush_points(o)==1048576);
+  o.max_memory_bytes=384ULL<<20;
+  assert(effective_flush_points(o)==1048576);
+  o.max_pending_flush_bytes=128ULL<<20;
+  assert(effective_flush_points(o)==262144);
+  o.max_pending_flush_bytes=192ULL<<20;
+  o.max_memory_bytes=256ULL<<20;
+  assert(effective_flush_points(o)==262144);
+  o.max_memory_bytes=64ULL<<20;
+  assert(effective_flush_points(o)==131072);
+  o=Options{};
+  o.max_buffer_points=524288;
+  assert(effective_flush_points(o)==262144);
+  o.max_buffer_points=262144;
+  assert(effective_flush_points(o)==131072);
+  o.flush_points=32768;
+  assert(effective_flush_points(o)==32768);
+ }
  auto root=fs::temp_directory_path()/("tsdb-memory-budget-"+std::to_string(getpid()));fs::remove_all(root);
  {
   Options o;o.max_memory_bytes=16*1024;o.flush_points=1000;
