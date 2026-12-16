@@ -49,7 +49,7 @@ def fixture(out, tree, db, batch, recovery=False):
     run.save(out / "result.json", result)
 
 
-def compare(out, rows):
+def compare(out, rows, order):
     operations = ["Scan", "COUNT", "SUM", "MIN", "MAX", "AVG"]
     new_failures, previous_failures, resolved = [], [], []
     shared = []
@@ -62,7 +62,8 @@ def compare(out, rows):
         if len(signatures) > 1:
             raise RuntimeError(f"query result differs for {key}")
         missing = [r["status"] != "ok" for r in group]
-        a, b = missing[0] + missing[3], missing[1] + missing[2]
+        a = sum(miss for role, miss in zip(order, missing) if role == "A")
+        b = sum(miss for role, miss in zip(order, missing) if role == "B")
         if a:
             previous_failures.append(key)
         if b > a:
@@ -76,12 +77,14 @@ def compare(out, rows):
         common = [group for group in shared if int(group[0]["op"]) == index - 1]
         totals = [sum(float(g[i]["elapsed_us"]) for g in common) for i in range(4)]
         first = [sum(float(g[i]["first_us"]) for g in common) for i in range(4)]
-        delta = statistics.mean(totals[::3]) - statistics.mean(totals[1:3])
+        a = [total for role, total in zip(order, totals) if role == "A"]
+        b = [total for role, total in zip(order, totals) if role == "B"]
+        delta = statistics.mean(a) - statistics.mean(b)
         variation = max(abs(totals[0] - totals[3]), abs(totals[1] - totals[2]))
         results[name] = dict(comparable=len(common), elapsed_us=totals, first_us=first,
                              delta_us=delta, variation_us=variation,
-                             relative_improvement=delta / statistics.mean(totals[::3]) if common else None)
-    summary = dict(results=results, order="ABBA", samples_per_run=len(rows[0]),
+                             relative_improvement=delta / statistics.mean(a) if common else None)
+    summary = dict(results=results, order=order, samples_per_run=len(rows[0]),
                    previous_failures=previous_failures, new_failures=new_failures, resolved=resolved)
     run.save(out / "summary.json", summary)
     print(json.dumps(summary), flush=True)
@@ -94,7 +97,7 @@ def query(out, trees, args):
     with tempfile.TemporaryDirectory(prefix="bulk-query-", dir=run.DISK) as work:
         for role, batch in [("A", args.batch_a), ("B", args.batch_b)]:
             fixture(out / f"load-{role}", trees[role], Path(work) / role, batch)
-        for i, role in enumerate("ABBA"):
+        for i, role in enumerate(args.order):
             print("query", i, role, trees[role].name, flush=True)
             log = scope(out / f"{i}-{role}", trees[role] / "accept", "query", Path(work) / role,
                         "repeat" if args.repeat else "once")
@@ -102,7 +105,7 @@ def query(out, trees, args):
                 rows.append(list(csv.DictReader(stream)))
             if len(rows[-1]) != (240 if args.repeat else 90) + 24:
                 raise RuntimeError("incomplete query output")
-        compare(out, rows)
+        compare(out, rows, args.order)
 
 
 def recover(out, tree):
@@ -128,6 +131,7 @@ def main():
     q.add_argument("b")
     q.add_argument("--batch-a", type=int, default=4096)
     q.add_argument("--batch-b", type=int, default=2500000)
+    q.add_argument("--order", choices=["ABBA", "BAAB"], default="ABBA")
     q.add_argument("--repeat", action="store_true", help="include warm and shifted qformal repetitions")
     r = sub.add_parser("recover")
     r.add_argument("name")

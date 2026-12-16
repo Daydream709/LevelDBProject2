@@ -99,11 +99,13 @@ void query(DB& db, int n, int span, int width, int op, int rep, int offset) {
 }
 
 void queries(const std::string& path, const Options& options, bool repeat) {
+    // Each trial starts in a fresh process. Measure the post-import query
+    // sequence on one open database, including its normal cache behavior.
+    auto db = DB::open(path, options);
     std::cout << "n,span,width,op,rep,offset,status,rows,points,hash,first_us,elapsed_us,rss_kib\n";
     for (int n : {1, 10, 100, 1000, 10000}) {
         for (int span : {200, 2000, 20000}) {
             for (int op = -1; op < 5; ++op) {
-                auto db = DB::open(path, options);
                 const int reps = repeat ? (span == 20000 ? 2 : 3) : 1;
                 for (int rep = 0; rep < reps; ++rep) {
                     const int offset = rep == 2 ? std::min(20000 - span, span / 5) : 0;
@@ -113,7 +115,6 @@ void queries(const std::string& path, const Options& options, bool repeat) {
         }
     }
     // Repeat the dense, wide-bucket workload on the longest available TSBS span.
-    auto db = DB::open(path, options);
     for (int rep = 0; rep < 4; ++rep) {
         for (int op = -1; op < 5; ++op) query(*db, 100, 20000, 10000, op, rep, 0);
     }
