@@ -34,16 +34,31 @@ int main(){
  std::filesystem::path segment;for(const auto& e:std::filesystem::directory_iterator(dir))if(e.path().filename().string().rfind("SEG7-",0)==0)segment=e.path();
  assert(!segment.empty());std::fstream file(segment,std::ios::in|std::ios::out|std::ios::binary);assert(file);
  file.seekp(116+4);file.put(2);file.flush();assert(file);
- auto memory_before=db->metrics().memory_used_bytes;
+ // New segments load index pages lazily. A failed query may populate the
+ // shared cache, but must release all its private memory and page pins.
+ const auto before=db->metrics();
  fails([&]{db->scan({1},0,2);},"invalid column encoding");
- assert(db->metrics().active_queries==0&&db->metrics().memory_used_bytes==memory_before);
+ const auto after=db->metrics();
+ assert(after.active_queries==0 && after.active_query_heads==0);
+ assert(after.segment_index_temporary_bytes==0);
+ assert(after.memory_used_bytes-before.memory_used_bytes==
+        after.segment_index_cache_bytes-before.segment_index_cache_bytes);
+ fails([&]{db->scan({1},0,2);},"invalid column encoding");
+ assert(db->metrics().memory_used_bytes==after.memory_used_bytes);
  db.reset();std::filesystem::remove_all(dir);
  auto dir2=std::filesystem::temp_directory_path()/("tsdb-query-heads-"+std::to_string(getpid()));std::filesystem::remove_all(dir2);
  Options limited;limited.max_active_query_heads=1;auto multi=DB::open(dir2.string(),limited);
  multi->put({7,1,1});multi->checkpoint();multi->put({7,2,2});
  // One series in two generations needs two heads, and a partial reservation
  // from the failed constructor must be returned.
- auto head_budget_before=multi->metrics().memory_used_bytes;auto cache_before=multi->metrics().segment_block_cache_bytes;fails([&]{multi->scan({7},0,3);},"merge head capacity");assert(multi->metrics().active_query_heads==0&&multi->metrics().active_queries==0);auto failed_query_metrics=multi->metrics();assert(failed_query_metrics.memory_used_bytes-head_budget_before==failed_query_metrics.segment_block_cache_bytes-cache_before);
+ const auto head_before=multi->metrics();
+ fails([&]{multi->scan({7},0,3);},"merge head capacity");
+ const auto head_after=multi->metrics();
+ assert(head_after.active_query_heads==0 && head_after.active_queries==0);
+ assert(head_after.segment_index_temporary_bytes==0);
+ assert(head_after.memory_used_bytes-head_before.memory_used_bytes==
+        (head_after.segment_block_cache_bytes-head_before.segment_block_cache_bytes)+
+        (head_after.segment_index_cache_bytes-head_before.segment_index_cache_bytes));
  auto one=multi->scan({7},2,3);assert(multi->metrics().active_query_heads==1);
  fails([&]{multi->scan({7},2,3);},"merge head capacity");one->close();assert(multi->metrics().active_query_heads==0);
  auto retry=multi->scan({7},2,3);assert(retry->next(p)&&p.timestamp==2);assert(!retry->next(p));assert(multi->metrics().active_query_heads==0);
