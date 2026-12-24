@@ -26,7 +26,7 @@ using Version = uint64_t;
 struct WriteOptions { bool sync = false; };
 struct Options {
   // Vector and PointSpan writes use direct segment ingestion from this size.
-  static constexpr size_t bulk_threshold_points = 150000;
+  static constexpr size_t bulk_threshold_points = 160001;
   size_t max_memory_bytes = 448 * 1024 * 1024;
   // Leave room for a second generation while the first one is being flushed.
   static constexpr size_t default_flush_points = 1048576;

@@ -89,8 +89,9 @@ int main(){
    Point p;
    assert(snap->next(p)&&!snap->next(p));
   }
-  try{db->put({0,batch_points-1,0});assert(false);}catch(const std::runtime_error&){}
-  assert(db->put({0,batch_points+1,double(batch_points)})==3);
+  constexpr uint64_t next_series=batch_points%2;
+  try{db->put({next_series,batch_points-1,0});assert(false);}catch(const std::runtime_error&){}
+  assert(db->put({next_series,batch_points+1,double(batch_points)})==3);
   db.reset();db=DB::open(dir);
   assert(count(*db)==batch_points+2);
   db->checkpoint();

@@ -1,6 +1,7 @@
 #include "tsdb/db.hpp"
 
 #include <cassert>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -97,6 +98,45 @@ void check_retention(const fs::path& dir,bool pipeline,bool io_failure) {
  assert(fs::file_size(dir/"WAL")==28);
 }
 
+// The incoming batch cannot fit until the running flush releases its input.
+// Its WAL suffix should stay in the active generation, ready for more writes.
+void check_dense_flush(const fs::path& dir) {
+ Options options;
+ auto db=DB::open(dir.string(),options);
+ constexpr size_t count=150000;
+ std::vector<Point> batch(count);
+ auto write_batch=[&](size_t index) {
+  for(size_t i=0;i<count;++i)
+   batch[i]={7,int64_t(index*count+i),double(index)};
+  assert(db->write_batch(batch)==index+1);
+ };
+ {
+  Pause frozen("EARLY_FLUSH");
+  for(size_t i=0;i<7;++i)write_batch(i);
+  assert(db->metrics().active_points==7*count);
+  write_batch(7);
+  frozen.wait();
+  assert(db->metrics().frozen_points==8*count);
+  for(size_t i=8;i<13;++i)write_batch(i);
+  std::thread blocked([&]{write_batch(13);});
+  for(int i=0;i<5000&&!db->metrics().write_backpressure_events;++i)
+   std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  assert(db->metrics().write_backpressure_events>0);
+  frozen.release();
+  blocked.join();
+ }
+ assert(db->metrics().active_points==6*count);
+ db.reset();
+ db=DB::open(dir.string(),options);
+ assert(db->recovery_stats().checkpoint_version==8);
+ assert(db->recovery_stats().replayed_transactions==6);
+ auto cursor=db->scan({7},0,14*count);
+ Point point;
+ for(size_t i=0;i<14*count;++i)
+  assert(cursor->next(point) && point.timestamp==int64_t(i) && point.value==double(i/count));
+ assert(!cursor->next(point));
+}
+
 void check_prefix(const fs::path& dir,bool pipeline,bool appended) {
  Options opts;
  opts.single_sync_pipeline=pipeline;
@@ -156,6 +196,7 @@ int main() {
  alarm(90);
  auto base=fs::temp_directory_path()/("tsdb-wal-stable-prefix-"+std::to_string(getpid()));
  assert(fs::create_directory(base));
+ check_dense_flush(base/"dense");
  for(bool pipeline : {false,true})for(bool appended : {false,true})
   check_prefix(base/(std::to_string(pipeline)+"-"+std::to_string(appended)),pipeline,appended);
  for(bool pipeline : {false,true})for(bool failure : {false,true})

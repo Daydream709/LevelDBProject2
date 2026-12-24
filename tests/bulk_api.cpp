@@ -15,7 +15,7 @@
 using namespace tsdb;
 namespace fs = std::filesystem;
 constexpr int64_t bulk_points = Options::bulk_threshold_points;
-static_assert(bulk_points == 150000);
+static_assert(bulk_points == 160001);
 
 template<class F>
 static void fails(F&& action, const std::string& expected) {
@@ -219,7 +219,7 @@ static void large_ordinary_fifo(const fs::path& root, Options options) {
   first.paused.get_future().get();
   int64_t end = 65537;
   std::vector<std::future<Version>> queued;
-  for (size_t n : {65537, 100000, 125000, 149999}) {
+  for (size_t n : {65537, 100000, 150000, int(bulk_points - 1)}) {
     queued.push_back(std::async(std::launch::async, [&, batch = sequence(end, n)] {
       return db->write_batch(batch, {true});
     }));

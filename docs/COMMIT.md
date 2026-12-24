@@ -3,7 +3,7 @@
 # Commit ordering and group sync
 
 All Put, WriteBatch and ExpireBefore calls enter one FIFO coordinator.
-An explicit `PointSource` or a batch of at least 150,000 points occupies a single
+An explicit `PointSource` or a batch of at least 160,001 points occupies a single
 FIFO slot and acts as a barrier, including in pipeline mode. The caller reads
 the stream at the head of the queue, builds immutable segments under a separate
 workspace budget, then appends one type 4 frame. A synchronous call waits for
@@ -18,7 +18,7 @@ descriptor of at least 40 bytes and support replay beyond the checkpoint.
 For ordinary requests, the head caller selects a ready FIFO prefix with the
 same sync setting, up to 64 requests and 65,536 points per group.
 `Options::group_commit=false` limits each group to one request. Batches of
-65,537 through 149,999 points skip the collection wait and commit alone.
+65,537 through 160,000 points skip the collection wait and commit alone.
 If such a batch exceeds the configured point buffer, pending flush bytes,
 watermark capacity or estimated memory budget even with an empty generation,
 it uses the bulk path in the same FIFO slot before version assignment.

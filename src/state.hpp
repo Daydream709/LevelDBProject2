@@ -41,7 +41,7 @@ constexpr size_t wal_marker_bytes = wal_header_bytes + 8;
 constexpr size_t max_group_points = 65536;
 constexpr size_t max_queued_points = 1048576;
 // Keep type 1 frames written by this release readable if routing changes.
-constexpr size_t max_wal_batch_points = 149999;
+constexpr size_t max_wal_batch_points = 160000;
 static_assert(Options::bulk_threshold_points - 1 <= max_wal_batch_points);
 inline void encode_wal_header(uint8_t* header, uint32_t length, Version version, uint32_t type) {
  put32(header,wal_magic);
