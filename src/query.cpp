@@ -925,6 +925,13 @@ class ScanImpl final:public ScanCursor {
    const auto last=window_id(int64_t(__int128(end)-1),s->time_window_ticks);
    windows=s->directory_view->range(first,last);
   }
+#if defined(TSDB_FAST_QUERY_READS) && defined(TSDB_PARALLEL_DECODE)
+  // Do not start extra decode threads for a snapshot with unflushed data.
+  // Even a disk-only range competes with concurrent writes for CPU time.
+  team_disabled=std::any_of(memory.begin(),memory.end(),[](const auto& m){
+   return m->points.load(std::memory_order_relaxed)!=0;
+  });
+#endif
   pinned_windows.acquire(s->memory,windows.capacity()*sizeof(WindowRef));
   open_partition(start,true);
  }catch(...){close();throw;}
@@ -1148,10 +1155,10 @@ class ScanImpl final:public ScanCursor {
   stream_large_scan=capacity && covered_blocks>capacity/partitions;
 #if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN)
   if constexpr(!AggregateOrder && !Counting){
-   probe_first=first_open && stream_large_scan && sorted.size()>=8 &&
+   probe_first=!team_disabled && first_open && stream_large_scan && sorted.size()>=8 &&
                sorted.size()<=DecodeTeam::capacity && !heap.leaves.empty();
    initial_time=start;
-   if(eligible && !first_open && test_pause_used && try_tiles(start))return true;
+   if(!team_disabled && eligible && !first_open && test_pause_used && try_tiles(start))return true;
   }
 #endif
 #ifdef TSDB_FAST_QUERY_READS
