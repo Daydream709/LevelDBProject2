@@ -43,6 +43,38 @@ int main(){
   check(*db,{5,3,1,4,2},-997,1881,257,Operation::Sum,true);
   check(*db,{5,3,1,4,2},-997,1881,257,Operation::Sum,false);
  }
+ // Cross-bucket dense blocks with a one-block cache or no admission.
+ // Compare against the exact same snapshot consumed point by point.
+ for(size_t bytes:{0u,8192u}){
+  Options opt;opt.background_maintenance=false;opt.time_window_ticks=4096;
+  opt.segment_block_cache_bytes=bytes;
+  auto dense=DB::open((root/("split-"+std::to_string(bytes))).string(),opt);
+  for(int phase=0;phase<2;++phase){
+   std::vector<Point> batch;
+   for(int t=phase*1024;t<(phase+1)*1024;++t){
+    batch.push_back({1,t,t%2?-0.0:0.0});
+    batch.push_back({2,t,t%263==0?std::numeric_limits<double>::quiet_NaN():double(-t)});
+    batch.push_back({3,t,t%257==0?std::numeric_limits<double>::infinity():double(t)});
+    if(t%7)batch.push_back({4,t,double(-t)});
+   }
+   dense->write_batch(batch);dense->checkpoint();
+  }
+  for(auto op:{Operation::Min,Operation::Max}){
+   for(int w:{255,256,257,511,1000}){
+    check(*dense,{4,2,3,1},-1,2048,w,op,false);
+    check(*dense,{1,2,3,4},31,2027,w,op,false);
+   }
+   auto cur=dense->aggregate({1,2,3},-1,2048,256,op);
+   AggregateResult row;
+   assert(cur->next(row));cur->close();
+   assert(!cur->next(row)&&!dense->metrics().active_queries);
+  }
+  for(auto op:{Operation::Sum,Operation::Avg})
+   for(int w:{2,7,255,256,257,1000,4096})
+    check(*dense,{1,2,3,4},31,2027,w,op,false);
+  check(*dense,{1,2,3,4},0,2048,257,Operation::Max,true);
+  check(*dense,{1,2,3,4},0,2048,257,Operation::Min,false);
+ }
  Options o;o.background_maintenance=false;auto db=DB::open((root/"extreme").string(),o);
  auto lo=std::numeric_limits<int64_t>::min(),hi=std::numeric_limits<int64_t>::max();
  db->write_batch({{1,lo,1},{2,lo,2},{1,-1,3},{2,0,4},{1,hi-1,5},{2,hi-1,6}});db->checkpoint();

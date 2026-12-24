@@ -37,10 +37,10 @@ struct IndexPageCacheStats {
 };
 // Keep sparse probes in separate sections: the same page number refers to
 // different byte offsets in the regular and compact layouts.
-constexpr uint8_t sparse_series_section=2, sparse_block_section=3, packed_series_section=4;
+constexpr uint8_t sparse_series_section=2, sparse_block_section=3, packed_series_section=4, block_run_section=5;
 constexpr size_t sparse_series_bytes=44, sparse_block_bytes=512;
 struct IndexPageCursor {
- bool sparse=false;
+ bool sparse=false,pack_probe=false;
  uint64_t file=0,page=0;uint8_t section=0;bool valid=false;
  std::shared_ptr<const IndexPage> held;
 };
@@ -61,7 +61,8 @@ class IndexPageCache {
  // A tree does not retain a large hash bucket array after eviction; the node
  // and LRU overhead are included in each page's conservative charge.
  std::map<IndexPageKey,Entry> pages_;
- uint64_t hits_=0,misses_=0,reads_=0,evictions_=0,budget_failures_=0;
+ uint64_t hits_=0,misses_=0,evictions_=0,budget_failures_=0;
+ std::atomic<uint64_t> reads_{0};
  void evict_locked(size_t target){
   while(bytes_>target&&!lru_.empty()){
    auto key=lru_.back();auto it=pages_.find(key);
@@ -89,26 +90,48 @@ class IndexPageCache {
  void publish_pack(uint64_t file,const std::vector<uint64_t>& ids,const SegmentEntry* entries){
   if(ids.empty() || ids.size()>pack_limit)return;
   const size_t key=ids.size()*sizeof(uint64_t),len=key+ids.size()*sizeof(SegmentEntry);
+  publish_bytes({file,0,packed_series_section},ids.data(),key,entries,len-key);
+ }
+ // A run is a prefix of the immutable block index starting at an absolute
+ // row. Copy under the cache lock so a cursor never pins thousands of pages.
+ bool copy_run(uint64_t file,uint64_t row,size_t offset,void* out,size_t size){
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it=pages_.find({file,row,block_run_section});
+  if(it==pages_.end())return false;
+  auto& page=*it->second.page;
+  if(offset>page.valid || size>page.valid-offset)return false;
+  std::memcpy(out,page.data.get()+offset,size);
+  lru_.splice(lru_.begin(),lru_,it->second.position);
+  ++hits_;
+  return true;
+ }
+ void publish_run(uint64_t file,uint64_t row,const uint8_t* data,size_t size){
+  publish_bytes({file,row,block_run_section},data,size,nullptr,0);
+ }
+ private:
+ void publish_bytes(IndexPageKey k,const void* first,size_t key,const void* second,size_t tail){
+  const size_t len=key+tail;
   const size_t bytes=page_overhead+len;
   if(bytes>limit_/8)return;
-  const IndexPageKey k{file,0,packed_series_section};
-  {
-   std::lock_guard<std::mutex> lock(mu_);
-   if(pages_.count(k))return;
-   evict_locked(limit_-bytes);
-   if(live_bytes_->load(std::memory_order_relaxed)>limit_-bytes)return;
-  }
+  // Allocate before taking the cache lock. Admission is optional and
+  // try_acquire never invokes the budget's reclaim callback.
   try{
    auto p=std::make_shared<IndexPage>();
    if(!p->charge.try_acquire(memory_,bytes))return;
    p->data.reset(new uint8_t[len]);
    p->valid=len;
-   std::memcpy(p->data.get(),ids.data(),key);
-   std::memcpy(p->data.get()+key,entries,len-key);
+   std::memcpy(p->data.get(),first,key);
+   if(tail)std::memcpy(p->data.get()+key,second,tail);
    std::lock_guard<std::mutex> lock(mu_);
-   if(pages_.count(k)||live_bytes_->load(std::memory_order_relaxed)>limit_-bytes)return;
+   auto hint=pages_.lower_bound(k);
+   if(hint!=pages_.end() && hint->first==k)return;
+   if(bytes_>limit_-bytes){
+    evict_locked(limit_-bytes);
+    hint=pages_.lower_bound(k);
+   }
+   if(live_bytes_->load(std::memory_order_relaxed)>limit_-bytes)return;
    lru_.push_front(k);
-   try{pages_.emplace(k,Entry{p,lru_.begin()});}
+   try{pages_.emplace_hint(hint,k,Entry{p,lru_.begin()});}
    catch(...){lru_.pop_front();throw;}
    p->live_bytes=live_bytes_;
    p->accounted=bytes;
@@ -116,7 +139,8 @@ class IndexPageCache {
    bytes_+=bytes;
   }catch(const std::bad_alloc&){ /* Optional admission. */ }
  }
- void record_run_read(){std::lock_guard<std::mutex> lock(mu_);++reads_;}
+ public:
+ void record_run_read(){reads_.fetch_add(1,std::memory_order_relaxed);}
  void configure(std::shared_ptr<MemoryBudget> memory,size_t limit){memory_=std::move(memory);limit_=limit;}
  void reclaim(size_t needed){std::lock_guard<std::mutex> lock(mu_);evict_locked(needed>=bytes_?0:bytes_-needed);}
  // A segment acquires its descriptor only on a cache miss. Raw descriptors
@@ -157,7 +181,7 @@ class IndexPageCache {
   candidate->live_bytes=live_bytes_;candidate->accounted=page_charge;if(!counted)live_bytes_->fetch_add(page_charge,std::memory_order_relaxed);
   candidate->valid=size_t(std::min<uint64_t>(width,length-offset));
   size_t got=read_at(fd,candidate->data.get(),candidate->valid,off_t(base+offset));
-  {std::lock_guard<std::mutex> lock(mu_);++reads_;}
+  record_run_read();
   if(got!=candidate->valid)fail("truncated segment index page");
   std::lock_guard<std::mutex> lock(mu_);
   auto found=pages_.find(key);
@@ -188,6 +212,6 @@ class IndexPageCache {
    output+=n;offset+=n;count-=n;
   }
  }
- IndexPageCacheStats stats() const {std::lock_guard<std::mutex> lock(mu_);size_t live=live_bytes_->load(std::memory_order_relaxed);return {bytes_,live>=bytes_?live-bytes_:0,hits_,misses_,reads_,evictions_,budget_failures_};}
+ IndexPageCacheStats stats() const {std::lock_guard<std::mutex> lock(mu_);size_t live=live_bytes_->load(std::memory_order_relaxed);return {bytes_,live>=bytes_?live-bytes_:0,hits_,misses_,reads_.load(std::memory_order_relaxed),evictions_,budget_failures_};}
 };
 } // namespace tsdb::internal

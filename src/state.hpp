@@ -94,7 +94,8 @@ struct Segment {
   std::array<uint8_t,4096> payload;
   uint64_t offset=0;
   size_t valid=0;
-  std::array<uint8_t,16*summary_row> data;
+  static constexpr size_t index_bytes=16*summary_row;
+  std::array<uint8_t,index_bytes> data;
   uint64_t first=0,rows=0;
  };
  SegmentBlock parse_block_index(const uint8_t* data) const;
