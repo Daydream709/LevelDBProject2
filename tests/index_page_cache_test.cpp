@@ -47,6 +47,46 @@ int main(){
   auto stats=concurrent.stats();assert(stats.bytes+stats.temporary_bytes<=5000&&stats.budget_failures==0);
  }
  {
+  IndexPageCache mixed;
+  mixed.configure(budget, 5000);
+  for (int i=0;i<90;++i) {
+    uint8_t section=i%3==0?0:i%3==1?sparse_series_section:sparse_block_section;
+    size_t offset=(i*307)%8800;
+    std::array<uint8_t,117> output{};
+    mixed.read(fd,21,section,0,input.size(),offset,output.data(),output.size());
+    assert(std::equal(output.begin(),output.end(),input.begin()+offset));
+    assert(mixed.stats().bytes==budget->used && budget->used<=5000);
+  }
+  assert(mixed.stats().evictions>0);
+  mixed.reclaim(5000);
+  assert(!mixed.stats().bytes && !budget->used);
+ }
+ {
+  IndexPageCache packed;
+  packed.configure(budget,65536);
+  const std::vector<uint64_t> ids{3,17,899};
+  SegmentEntry entries[3]={{2,1,1,5,6},{},{1,2,1,20,20}},out[3]{};
+  packed.publish_pack(1,ids,entries);
+  assert(!packed.find_pack(2,ids,out));
+  assert(!packed.find_pack(1,{3,18,899},out));
+  assert(!packed.find_pack(1,{3,17},out));
+  assert(packed.find_pack(1,ids,out));
+  assert(out[0].count==2 && out[1].count==0 && out[2].low==20);
+  assert(packed.stats().bytes==budget->used);
+  auto exercise=[&]{
+   SegmentEntry copy[3]{};
+   for(int j=0;j<80;++j){
+    packed.publish_pack(1,ids,entries);
+    if(packed.find_pack(1,ids,copy))assert(copy[2].first_block==2);
+    if(j%5==0)packed.reclaim(65536);
+   }
+  };
+  std::thread other(exercise);
+  exercise();other.join();
+  packed.reclaim(65536);
+  assert(!budget->used && !packed.find_pack(1,ids,out));
+ }
+ {
   IndexPageCache disabled;disabled.configure(budget,0);uint8_t out=0;disabled.read(fd,9,0,0,input.size(),1,&out,1);
   assert(out==input[1]&&disabled.stats().bytes==0&&budget->used==0);
   bool io_failed=false;try{disabled.read(-1,13,0,0,input.size(),1,&out,1);}catch(const std::runtime_error&){io_failed=true;}

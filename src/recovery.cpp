@@ -119,6 +119,9 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
    if(get32(head)!=wal_magic)fail("invalid WAL format at offset "+std::to_string(pos));
    const uint32_t len=get32(head+4),type=get32(head+16);
    const Version ver=get64(head+8);
+   // Earlier bulk writes committed through MANIFEST. Their 8-byte version
+   // markers can remain in the WAL after upgrading to reference frames.
+   const bool bulk_marker=type==4&&len==8;
    if(type==3){
      // A crash after the new manifest is durable but before WAL rotation leaves
      // the older WAL intact. Its base marker can therefore precede the
@@ -127,7 +130,7 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
      if(!first||len!=8||!ver||ver>checkpoint_version)fail("WAL base marker requires matching checkpoint");
    }else{
      if(type!=1&&type!=2&&type!=4)fail("unsupported WAL type");
-     if(type==4&&(!s->bulk_identity||len<40||len>bulk_inline_limit))fail("invalid bulk WAL frame");
+     if(type==4&&!bulk_marker&&(!s->bulk_identity||len<40||len>bulk_inline_limit))fail("invalid bulk WAL frame");
      if(type==1&&(!len||len%24||len/24>max_batch))fail("invalid WAL batch");
      if(type==2&&len!=8)fail("invalid WAL expiration");
      if(wal_last==std::numeric_limits<Version>::max()||ver!=wal_last+1)fail("WAL version discontinuity");
@@ -141,6 +144,13 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
    if(wal_read(payload.data(),len,pos+wal_header_bytes)!=len){torn=true;break;}
    if(type==3){
      if(get64(payload.data())!=ver)fail("WAL base marker requires matching checkpoint");
+   }else if(bulk_marker){
+     if(get64(payload.data())!=ver)fail("invalid bulk version");
+     if(ver>checkpoint_version){
+       uint8_t extra;
+       if(wal_read(&extra,1,pos+off_t(frame_bytes)))fail("uncommitted bulk marker before WAL end");
+       torn=true;break;
+     }
    }else if(ver>checkpoint_version){
       auto apply=[&]{
        if(type==4)s->replay_bulk(ver,payload);

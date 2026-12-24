@@ -10,6 +10,11 @@ workspace budget, then appends one type 4 frame. A synchronous call waits for
 WAL sync before publishing its version, watermarks and pending segment directory.
 An empty stream returns the current version. See [CHECKPOINT.md](CHECKPOINT.md).
 
+Recovery also reads the earlier 8-byte type 4 prepare marker. The manifest
+determines whether that version committed. An uncovered marker is discarded
+only at the end of the WAL. New type 4 frames carry a segment reference
+descriptor of at least 40 bytes and support replay beyond the checkpoint.
+
 For ordinary requests, a caller
 becomes leader when it reaches the head; it uses bounded arrival windows and selects
 a ready FIFO prefix with the same sync setting, up to 64 requests and 65,536 points per group. `Options::group_commit=false` limits each group to one
