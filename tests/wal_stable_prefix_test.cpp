@@ -41,6 +41,62 @@ std::string bytes(const fs::path& path) {
  return {std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()};
 }
 
+// A large suffix may be kept in the original WAL with the older marker.
+// Recovery must skip both covered transactions and replay the whole suffix.
+void check_retention(const fs::path& dir,bool pipeline,bool io_failure) {
+ Options opts;
+ opts.single_sync_pipeline=pipeline;
+ opts.background_maintenance=false;
+ auto db=DB::open(dir.string(),opts);
+ assert(db->put({1,0,0},{true})==1);
+ db->checkpoint();
+ assert(db->put({1,1,1},{true})==2);
+ bool failed=false;
+ {
+  Pause frozen("CHECKPOINT");
+  std::thread checkpoint([&]{
+   try {db->checkpoint();}
+   catch(const std::runtime_error& error) {
+    assert(std::string(error.what()).find("wal_keep")!=std::string::npos);
+    failed=true;
+   }
+  });
+  frozen.wait();
+  std::vector<Point> batch;
+  for(int i=2;i<50002;++i)batch.push_back({1,i,double(i)});
+  assert(db->write_batch(batch,{true})==3);
+  const auto before=bytes(dir/"WAL");
+  if(io_failure){
+   setenv("TSDB_TEST_FAULT","wal_keep_before_sync",1);
+   setenv("TSDB_TEST_IO_ERROR","1",1);
+  }
+  frozen.release();
+  checkpoint.join();
+  unsetenv("TSDB_TEST_FAULT");
+  unsetenv("TSDB_TEST_IO_ERROR");
+  assert(failed==io_failure);
+  assert(bytes(dir/"WAL")==before);
+ }
+ if(io_failure){
+  bool refused=false;
+  try {db->put({1,50002,1});}
+  catch(const std::runtime_error&){refused=true;}
+  assert(refused);
+ }
+ db.reset();
+ db=DB::open(dir.string(),opts);
+ assert(db->recovery_stats().checkpoint_version==2);
+ assert(db->recovery_stats().replayed_transactions==1);
+ auto cursor=db->scan({1},0,50002);
+ Point point;
+ for(int i=0;i<50002;++i)
+  assert(cursor->next(point)&&point.timestamp==i&&point.value==double(i));
+ assert(!cursor->next(point));
+ assert(db->put({1,50002,1})==4);
+ db->checkpoint();
+ assert(fs::file_size(dir/"WAL")==28);
+}
+
 void check_prefix(const fs::path& dir,bool pipeline,bool appended) {
  Options opts;
  opts.single_sync_pipeline=pipeline;
@@ -102,5 +158,7 @@ int main() {
  assert(fs::create_directory(base));
  for(bool pipeline : {false,true})for(bool appended : {false,true})
   check_prefix(base/(std::to_string(pipeline)+"-"+std::to_string(appended)),pipeline,appended);
+ for(bool pipeline : {false,true})for(bool failure : {false,true})
+  check_retention(base/("retain-"+std::to_string(pipeline)+"-"+std::to_string(failure)),pipeline,failure);
  fs::remove_all(base);
 }

@@ -436,6 +436,12 @@ class WalRotation {
  State& state_;
  Version version_;
  off_t copied_end_;
+ // A retained WAL can include committed versions covered by the manifest.
+ // Bound the extra replay scan. Rotate when the suffix is small or the
+ // retained file would exceed this limit.
+ static constexpr off_t retention_limit=256*1024*1024;
+ static constexpr off_t minimum_suffix=1024*1024;
+ off_t retained_end_=0;
  uint64_t generation_;
  std::string temporary_;
  int fd_=-1;
@@ -484,6 +490,15 @@ class WalRotation {
    }
   }
   if(stable_end==copied_end_)return;
+  if(stable_end<=retention_limit && stable_end-copied_end_>=minimum_suffix){
+   // flush_mu pins the file. Only the committed prefix is guaranteed by
+   // this sync. Check for a new tail under the final commit barrier.
+   retained_end_=stable_end;
+   fault("wal_keep_before_sync");
+   if(fsync_once(state_.fd)<0)sysfail("sync retained WAL");
+   fault("wal_keep_after_sync");
+   return;
+  }
   // flush_mu pins the descriptor. Later commits can only append past this boundary.
   open_output();
   copy_to(stable_end);
@@ -497,6 +512,13 @@ class WalRotation {
  // All pending commits have drained and both the state and WAL locks are held.
  void finish(){
   if(state_.wal_generation!=generation_)fail("WAL generation changed during checkpoint");
+  if(retained_end_){
+   const auto end=wal_size();
+   if(end<=retention_limit){
+    if(end>retained_end_ && fsync_once(state_.fd)<0)sysfail("sync retained WAL tail");
+    return;
+   }
+  }
   if(fd_<0)open_output();
   copy_to(wal_size());
   fault("wal_rotate_after_copy");fault("wal_rotate_before_sync");
