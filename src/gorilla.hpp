@@ -25,10 +25,10 @@ inline void append_gorilla_raw_column(std::vector<uint8_t>& out,const Item* item
 // Each column is independently selected between raw and compressed encoding.
 // Header: three encoding bytes, one reserved zero, then three LE32 lengths.
 // The enclosing segment block supplies the point count.
-inline std::vector<uint8_t> encode_gorilla_block(const Item* items, size_t count) {
+inline void encode_gorilla_block(const Item* items, size_t count, std::vector<uint8_t>& out) {
  if (!count || count > 256) fail("invalid compression block count");
  const size_t raw_size=count*8;
- std::vector<uint8_t> out;
+ out.clear();
  // A candidate can overshoot the raw limit by at most one encoded item.
  out.reserve(16+count*24+10);
  out.resize(16);
@@ -77,6 +77,11 @@ inline std::vector<uint8_t> encode_gorilla_block(const Item* items, size_t count
   u64(out,items[i].version);out.push_back(uint8_t(end-i-1));i=end;
  }
  finish_column(2,&Item::version);
+}
+
+inline std::vector<uint8_t> encode_gorilla_block(const Item* items, size_t count) {
+ std::vector<uint8_t> out;
+ encode_gorilla_block(items,count,out);
  return out;
 }
 

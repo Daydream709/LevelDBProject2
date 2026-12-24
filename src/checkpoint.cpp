@@ -138,7 +138,8 @@ class SegmentWriter {
   pending_[pending_count_++]=item;min_version_=std::min(min_version_,item.version);max_version_=std::max(max_version_,item.version);min_timestamp_=std::min(min_timestamp_,item.t);max_timestamp_=std::max(max_timestamp_,item.t);
   if(pending_count_==Segment::block_points)flush_block();
  }
- void append_encoded(uint64_t id,SegmentBlock block,const uint8_t* payload){
+ void append_encoded(uint64_t id,SegmentBlock block,const uint8_t* payload,Version minimum_version){
+  if(!minimum_version||minimum_version>block.max_version)fail("invalid encoded block version");
   if(!block.count||block.count>Segment::block_points||block.payload>Segment::max_block_bytes-4||
      block.first>block.last||!block.max_version||window_id(block.first,state_.time_window_ticks)!=window_||
      window_id(block.last,state_.time_window_ticks)!=window_)fail("invalid encoded segment block");
@@ -166,7 +167,7 @@ class SegmentWriter {
   point_count_+=block.count;
   min_timestamp_=std::min(min_timestamp_,block.first);
   max_timestamp_=std::max(max_timestamp_,block.last);
-  min_version_=std::min(min_version_,block.max_version);
+  min_version_=std::min(min_version_,minimum_version);
   max_version_=std::max(max_version_,block.max_version);
  }
  SegmentRef finish(){
@@ -245,7 +246,7 @@ class BulkWriter final : public BulkOutput {
    window_=window;
    writer_=std::make_unique<SegmentWriter>(state_,window,0,false,state_.segment_target_bytes,true);
   }
-  writer_->append_encoded(id,meta,data);
+  writer_->append_encoded(id,meta,data,meta.max_version);
  }
 };
 
@@ -253,6 +254,133 @@ struct FlushCursor {uint64_t id=0;const std::vector<Item>* items=nullptr;size_t 
 struct FlushGreater {
  bool operator()(const FlushCursor& a,const FlushCursor& b)const{const auto& x=(*a.items)[a.pos];const auto& y=(*b.items)[b.pos];if(a.window!=b.window)return a.window>b.window;if(a.id!=b.id)return a.id>b.id;if(x.t!=y.t)return x.t>y.t;return a.pos>b.pos;}
 };
+
+// Frozen vectors stay immutable through publication. Only a block spanning
+// generations needs its own copy of the input items.
+constexpr size_t flush_job_count=1024;
+struct FlushBlock {
+ const Item* items;
+ uint64_t id;
+ int64_t window;
+ SegmentBlock index;
+ Version minimum_version;
+ std::vector<uint8_t> bytes;
+ std::vector<Item> joined;
+
+ size_t extend(const Item* more,size_t available) {
+  if(items[index.count-1].t>=more->t)fail("unordered frozen series");
+  const size_t take=std::min(available,Segment::block_points-index.count);
+  if(joined.empty()){
+   joined.reserve(Segment::block_points);
+   joined.insert(joined.end(),items,items+index.count);
+   items=joined.data();
+  }
+  joined.insert(joined.end(),more,more+take);
+  index.count+=uint32_t(take);
+  return take;
+ }
+
+ void encode() {
+  encode_gorilla_block(items,index.count,bytes);
+  index.payload=uint32_t(bytes.size());
+  index.first=items[0].t;
+  index.last=items[index.count-1].t;
+  index.minimum=index.maximum=index.first_value=items[0].v;
+  minimum_version=index.max_version=items[0].version;
+  for(size_t i=1;i<index.count;++i){
+   index.minimum=extreme_value(index.minimum,items[i].v,true);
+   index.maximum=extreme_value(index.maximum,items[i].v,false);
+   minimum_version=std::min(minimum_version,items[i].version);
+   index.max_version=std::max(index.max_version,items[i].version);
+  }
+ }
+};
+
+template<class Emit>
+void encode_frozen(State& state,std::vector<FlushCursor>& heap,bool has_cutoff,int64_t cutoff,
+                   uint64_t& expired,Emit emit) {
+ std::vector<FlushBlock> jobs(flush_job_count);
+ size_t queued=0;
+ InstallWorkerPool pool;
+ std::vector<FlushBlock> previous(flush_job_count);
+ size_t ready=0;
+ auto write_previous=[&]{
+  for(size_t i=0;i<ready;++i)emit(previous[i]);
+ };
+ auto drain=[&]{
+  if(!queued)return;
+  auto encode=[&]{
+   if(queued<32){
+    write_previous();
+    for(size_t i=0;i<queued;++i)jobs[i].encode();
+    return;
+   }
+   if(!pool.started())pool.start();
+   std::atomic<size_t> next{0};
+   // The checkpoint caller is the only writer. Workers encode the next
+   // group while it drains the previous group, then the caller helps.
+   auto work=[&](bool caller){
+    if(caller)write_previous();
+    for(;;){
+     size_t begin=next.fetch_add(16,std::memory_order_relaxed);
+     if(begin>=queued)return;
+     size_t end=std::min(begin+16,queued);
+     for(size_t i=begin;i<end;++i)jobs[i].encode();
+    }
+   };
+   pool.run(&work,[](void* context,size_t index,size_t count){
+    (*static_cast<decltype(work)*>(context))(index+1==count);
+   });
+  };
+  profile_call(state,false,GorillaEncode,encode);
+  previous.swap(jobs);
+  ready=queued;
+  queued=0;
+ };
+ FlushGreater greater;
+ while(!heap.empty()){
+  std::pop_heap(heap.begin(),heap.end(),greater);
+  auto cursor=heap.back();
+  heap.pop_back();
+  const auto& items=*cursor.items;
+  if(has_cutoff&&items[cursor.pos].t<cutoff){
+   auto end=std::lower_bound(items.begin()+cursor.pos,items.end(),cutoff,
+                             [](const Item& item,int64_t t){return item.t<t;});
+   expired+=size_t(end-items.begin())-cursor.pos;
+   cursor.pos=size_t(end-items.begin());
+  }
+  size_t last=items.size();
+  if(cursor.pos<last && window_id(items.back().t,state.time_window_ticks)!=cursor.window){
+   auto end=std::partition_point(items.begin()+cursor.pos,items.end(),[&](const Item& item){
+    return window_id(item.t,state.time_window_ticks)==cursor.window;
+   });
+   last=size_t(end-items.begin());
+  }
+  if(queued && cursor.pos<last){
+   auto& tail=jobs[queued-1];
+   if(tail.id==cursor.id && tail.window==cursor.window && tail.index.count<Segment::block_points)
+    cursor.pos+=tail.extend(items.data()+cursor.pos,last-cursor.pos);
+  }
+  while(cursor.pos<last){
+   if(queued==jobs.size())drain();
+   size_t count=std::min(last-cursor.pos,Segment::block_points);
+   auto& job=jobs[queued++];
+   job.joined.clear();
+   job.items=items.data()+cursor.pos;
+   job.id=cursor.id;
+   job.window=cursor.window;
+   job.index.count=uint32_t(count);
+   cursor.pos+=count;
+  }
+  if(cursor.pos<items.size()){
+   cursor.window=window_id(items[cursor.pos].t,state.time_window_ticks);
+   heap.push_back(cursor);
+   std::push_heap(heap.begin(),heap.end(),greater);
+  }
+ }
+ drain();
+ write_previous();
+}
 
 void publish_manifest(State& s,const std::string& phase,Version version,bool has_cutoff,int64_t cutoff,uint64_t next_id,const std::vector<SegmentRef>& refs,size_t high_count,bool& rename_attempted){
  constexpr size_t bytes_per_segment=manifest_segment_bytes+sizeof(const SegmentRef*);
@@ -603,7 +731,27 @@ void DB::checkpoint(){
   for(const auto& generation:frozen){auto snapshot=generation->snapshot();std::sort(snapshot.begin(),snapshot.end(),[](const auto& a,const auto& b){return a.first<b.first;});snapshots.push_back(std::move(snapshot));}
   std::vector<FlushCursor> heap;heap.reserve(stream_count);for(const auto& generation:snapshots)for(const auto& entry:generation)if(!entry.second->empty())heap.push_back({entry.first,entry.second,0,window_id(entry.second->front().t,s.time_window_ticks)});FlushGreater greater;std::make_heap(heap.begin(),heap.end(),greater);
   fault("checkpoint_before_segment");std::unique_ptr<SegmentWriter> writer;int64_t current_window=0;bool have_writer=false;
-  while(!heap.empty()){
+  MemoryCharge block_workspace;
+  const size_t join_bytes=frozen.size()>1 ? Segment::block_points*sizeof(Item)+32 : 0;
+  const size_t workspace_bytes=2*flush_job_count*(sizeof(FlushBlock)+Segment::max_block_bytes+64+join_bytes);
+  const size_t used=s.memory->used.load(std::memory_order_relaxed);
+  if(!frozen.empty() && frozen.front()->points.load(std::memory_order_relaxed)>=65536 &&
+     workspace_bytes<=(s.memory->maximum-used)/2 &&
+     block_workspace.try_acquire(s.memory,workspace_bytes)){
+   encode_frozen(s,heap,has_cutoff,cutoff,expired_points,[&](const FlushBlock& block){
+    if(!writer || block.window!=current_window || writer->should_roll()){
+     if(writer){
+      auto output=writer->finish();
+      write_bytes+=output.segment->file_bytes;
+      outputs.push_back(std::move(output));
+     }
+     current_window=block.window;
+     writer=std::make_unique<SegmentWriter>(s,current_window,0,false,s.segment_target_bytes);
+     have_writer=true;
+    }
+    writer->append_encoded(block.id,block.index,block.bytes.data(),block.minimum_version);
+   });
+  }else while(!heap.empty()){
    std::pop_heap(heap.begin(),heap.end(),greater);auto cursor=heap.back();heap.pop_back();
    for(;;){const Item item=(*cursor.items)[cursor.pos];int64_t current=cursor.window;
    if(!has_cutoff||item.t>=cutoff){if(!writer||current!=current_window){if(writer){auto output=writer->finish();write_bytes+=output.segment->file_bytes;outputs.push_back(std::move(output));writer.reset();}current_window=current;writer=std::make_unique<SegmentWriter>(s,current_window,0,false,s.segment_target_bytes);have_writer=true;}
