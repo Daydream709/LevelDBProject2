@@ -138,6 +138,28 @@ class SegmentWriter {
   pending_[pending_count_++]=item;min_version_=std::min(min_version_,item.version);max_version_=std::max(max_version_,item.version);min_timestamp_=std::min(min_timestamp_,item.t);max_timestamp_=std::max(max_timestamp_,item.t);
   if(pending_count_==Segment::block_points)flush_block();
  }
+ // A decoded, ordered fragment belongs to one series and one window.
+ // Fill an incomplete block carried over from the preceding fragment.
+ void append_fragment(uint64_t id,const Item* items,size_t count){
+  append(id,*items);
+  if(--count==0)return;
+  ++items;
+  max_timestamp_=std::max(max_timestamp_,items[count-1].t);
+  const int64_t last=items[count-1].t;
+  for(size_t i=0;i<count;++i){
+   min_version_=std::min(min_version_,items[i].version);
+   max_version_=std::max(max_version_,items[i].version);
+  }
+  while(count){
+   size_t n=std::min(count,Segment::block_points-pending_count_);
+   std::copy_n(items,n,pending_.data()+pending_count_);
+   items+=n;
+   pending_count_+=n;
+   count-=n;
+   if(pending_count_==Segment::block_points)flush_block();
+  }
+  series_.back().high=last;
+ }
  void append_encoded(uint64_t id,SegmentBlock block,const uint8_t* payload,Version minimum_version){
   if(!minimum_version||minimum_version>block.max_version)fail("invalid encoded block version");
   if(!block.count||block.count>Segment::block_points||block.payload>Segment::max_block_bytes-4||
@@ -610,12 +632,42 @@ bool compact_once(State& s){
    auto advance_index=[&](IndexCursor cursor){size_t next=cursor.index+1;if(next<inputs[cursor.source].segment->series_count){index_heap.push_back({cursor.source,next,inputs[cursor.source].segment->read_series_index(next)});std::push_heap(index_heap.begin(),index_heap.end(),index_greater);}};
    advance_index(first);
    while(!index_heap.empty()&&index_heap.front().value.first==id){std::pop_heap(index_heap.begin(),index_heap.end(),index_greater);auto cursor=index_heap.back();index_heap.pop_back();same.push_back(cursor);advance_index(cursor);}
+   // Non-overlapping time ranges can be concatenated using the same
+   // block decoder and the same output layout as the general merge.
+   std::sort(same.begin(),same.end(),[](const auto& a,const auto& b){
+    return a.value.second.low<b.value.second.low;
+   });
+   bool ordered=!has_cutoff || same.front().value.second.low>=cutoff;
+   for(size_t i=1;i<same.size();++i){
+    if(same[i-1].value.second.high>=same[i].value.second.low)ordered=false;
+   }
+   if(ordered){
+    std::array<Item,Segment::block_points> items;
+    for(const auto& cursor:same){
+     const auto& entry=cursor.value.second;
+     auto& source=*inputs[cursor.source].segment;
+     auto window=read_windows ? &read_windows[cursor.source] : nullptr;
+     for(size_t i=0;i<entry.block_count;++i){
+      if(!writer)writer=std::make_unique<SegmentWriter>(s,selected_window,output_level,true,output_target);
+
+      size_t count=profile_call(s,true,ReadDecode,[&]{
+       return source.read_block(entry,i,items,&read_requests,&read_bytes,window,true);
+      });
+      writer->append_fragment(id,items.data(),count);
+      if(outputs.size()+2<inputs.size() && writer->should_roll()){
+       outputs.push_back(writer->finish());
+       writer.reset();
+      }
+     }
+    }
+    continue;
+   }
    struct Source {const Segment* segment=nullptr;CompactionReadWindow* window=nullptr;SegmentEntry entry{};uint64_t position=0,block_start=0;size_t block_count=0;std::array<Item,Segment::block_points> cache{};};
    struct PointHead {uint64_t source=0;Item item{};};auto point_greater=[](const PointHead& a,const PointHead& b){return a.item.t>b.item.t;};std::vector<Source> sources;sources.reserve(same.size());std::vector<PointHead> heap;heap.reserve(same.size());
    auto load_block=[&](Source& source){
     const uint64_t block=source.position/Segment::block_points;
     source.block_count=profile_call(s,true,ReadDecode,[&]{
-     return source.segment->read_block(source.entry,block,source.cache,&read_requests,&read_bytes,source.window);
+     return source.segment->read_block(source.entry,block,source.cache,&read_requests,&read_bytes,source.window,true);
     });
     source.block_start=block*Segment::block_points;
    };

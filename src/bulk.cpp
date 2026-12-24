@@ -336,9 +336,16 @@ Version DB::State::commit_bulk(PointSource& source,bool sync,uint64_t wait_us) {
  if(checkpoint_running)++write_transactions_during_checkpoint;
  if(compaction_running)++write_transactions_during_compaction;
  if(background_maintenance){
-  bool due=pending_ingests.size()>=compaction_trigger_files||!tx.ingest->descriptor.empty();
-  for(const auto& w:tx.ingest->directory->windows)
-   if(window_files(w->id)>=compaction_trigger_files){due=true;break;}
+  // Publish several ingests together so that a fast compactor can pick up
+  // fuller L0 runs. Descriptors and windows under pressure are urgent.
+  const size_t adoption_batch=std::min<size_t>(compaction_trigger_files,4);
+  bool due=pending_ingests.size()>=adoption_batch||!tx.ingest->descriptor.empty();
+  for(const auto& w:tx.ingest->directory->windows){
+   if(window_files(w->id)>=compaction_backpressure_files){
+    due=true;
+    break;
+   }
+  }
   if(due){background_requested=true;background_cv.notify_one();}
  }
  return next;

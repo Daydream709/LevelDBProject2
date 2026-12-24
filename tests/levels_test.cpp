@@ -138,6 +138,32 @@ int main() {
   assert(!merged->next(extra));
   db.reset();
 
+  // The first point of the second fragment fills an output block exactly.
+  // Subsequent fragments straddle block boundaries and have different versions.
+  dir = root / "partial-blocks";
+  Options fragments = options;
+  fragments.time_window_ticks = 4096;
+  db = DB::open(dir.string(), fragments);
+  int64_t t = 0;
+  for (int length : {255, 257, 1, 509}) {
+    std::vector<Point> batch;
+    for (int i = 0; i < length; ++i, ++t)
+      batch.push_back({3, t, -double(t)});
+    db->write_batch(batch);
+    db->checkpoint();
+  }
+  db->compact();
+  assert(segment_count(dir) == 1);
+  db.reset();
+  db = DB::open(dir.string(), fragments);
+  auto span = db->scan({3}, 0, t);
+  for (int64_t i = 0; i < t; ++i) {
+    Point point{};
+    assert(span->next(point) && point.timestamp == i && point.value == -double(i));
+  }
+  assert(!span->next(extra));
+  db.reset();
+
   // Compaction may combine flush files split only by the flush-side series
   // cap. Its output must be able to contain the full configured series set,
   // or otherwise the LSM can never reduce its file count at high cardinality.
