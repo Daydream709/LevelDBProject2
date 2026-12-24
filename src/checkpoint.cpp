@@ -196,18 +196,28 @@ class SegmentWriter {
   if(series_.empty())fail("cannot publish an empty segment");
   flush_block();
   write_buffered_blocks();
+  std::vector<uint8_t> header;
+  off_t end;
   { MaintenanceSpan index_write(state_,compaction_,FileWrite);
   constexpr size_t index_batch_capacity=16*1024;MemoryCharge index_batch_charge;index_batch_charge.acquire(state_.memory,index_batch_capacity);
   auto index_batch=std::make_unique<uint8_t[]>(index_batch_capacity);size_t index_batch_used=0;
   auto flush_index=[&](CheckpointFileType type,size_t category){if(!index_batch_used)return;checkpoint_write(state_,fd_,index_batch.get(),index_batch_used,type);if(state_.write_profiling){++write_calls_[category];write_bytes_[category]+=index_batch_used;}index_batch_used=0;};
-  auto append_index=[&](const std::vector<uint8_t>& row,CheckpointFileType type,size_t category){if(row.size()>index_batch_capacity)fail("index row exceeds batch capacity");if(row.size()>index_batch_capacity-index_batch_used)flush_index(type,category);std::memcpy(index_batch.get()+index_batch_used,row.data(),row.size());index_batch_used+=row.size();};
+  auto index_row=[&](size_t width,CheckpointFileType type,size_t category){
+   if(width>index_batch_capacity-index_batch_used)flush_index(type,category);
+   auto row=index_batch.get()+index_batch_used;
+   index_batch_used+=width;
+   return row;
+  };
   off_t series_offset=::lseek(fd_,0,SEEK_CUR);if(series_offset<0)sysfail("locate segment series index");
   for(const auto& entry:series_){
-   std::vector<uint8_t> row;row.reserve(series_entry_bytes);
-   u64(row,entry.id);put_i64(row,entry.low);put_i64(row,entry.high);
-   u64(row,entry.count);u64(row,entry.first_block);u32(row,entry.block_count);
-   if(row.size()!=series_entry_bytes)fail("invalid segment series index encoding");
-   append_index(row,SegmentSeriesIndex,1);
+   static_assert(series_entry_bytes==44);
+   auto row=index_row(series_entry_bytes,SegmentSeriesIndex,1);
+   put64(row,entry.id);
+   put64(row+8,uint64_t(entry.low));
+   put64(row+16,uint64_t(entry.high));
+   put64(row+24,entry.count);
+   put64(row+32,entry.first_block);
+   put32(row+40,entry.block_count);
   }
   flush_index(SegmentSeriesIndex,1);
   off_t block_offset=::lseek(fd_,0,SEEK_CUR);if(block_offset<0)sysfail("locate segment block index");
@@ -215,22 +225,23 @@ class SegmentWriter {
   // segments would otherwise spend 32 extra bytes on even a single point.
   const size_t row_bytes=point_count_/blocks_.size()>=64?Segment::summary_row:Segment::base_row;
   for(const auto& entry:blocks_){
-   std::vector<uint8_t> row;
-   row.reserve(row_bytes);
-   u64(row,entry.offset);put_i64(row,entry.first);put_i64(row,entry.last);
-   u32(row,entry.count);u32(row,entry.payload);
+   static_assert(Segment::base_row==32 && Segment::summary_row==64);
+   auto row=index_row(row_bytes,SegmentBlockIndex,2);
+   put64(row,entry.offset);
+   put64(row+8,uint64_t(entry.first));
+   put64(row+16,uint64_t(entry.last));
+   put32(row+24,entry.count);
+   put32(row+28,entry.payload);
    if(row_bytes==Segment::summary_row){
-    u64(row,gorilla_bits(entry.first_value));
-    u64(row,gorilla_bits(entry.minimum));
-    u64(row,gorilla_bits(entry.maximum));
-    u64(row,entry.max_version);
+    put64(row+32,gorilla_bits(entry.first_value));
+    put64(row+40,gorilla_bits(entry.minimum));
+    put64(row+48,gorilla_bits(entry.maximum));
+    put64(row+56,entry.max_version);
    }
-   if(row.size()!=row_bytes)fail("invalid segment block index encoding");
-   append_index(row,SegmentBlockIndex,2);
   }
   flush_index(SegmentBlockIndex,2);
-  off_t end=::lseek(fd_,0,SEEK_CUR);if(end<0)sysfail("locate segment end");
-  std::vector<uint8_t> header;header.reserve(segment_header_bytes);
+  end=::lseek(fd_,0,SEEK_CUR);if(end<0)sysfail("locate segment end");
+  header.reserve(segment_header_bytes);
   u32(header,segment_magic);u32(header,1);u64(header,id_);put_i64(header,window_);
   u64(header,min_version_);u64(header,max_version_);u64(header,series_.size());u64(header,point_count_);
   u64(header,uint64_t(series_offset));u64(header,uint64_t(block_offset));u64(header,blocks_.size());u64(header,uint64_t(end));
@@ -244,7 +255,7 @@ class SegmentWriter {
   if(bulk_)fault("bulk_after_segment_rename");
   else profile_call(state_,compaction_,FileSync,[&]{sync_directory(state_.directory);});
   fault(compaction_?"compaction_after_segment_rename":"checkpoint_after_segment_rename");
-  auto segment=load_segment(final_,id_,state_.max_series,state_.index_budget);
+  auto segment=written_segment(final_,id_,state_.max_series,state_.index_budget,header,uint64_t(end));
   completed_=true;return {std::move(segment),level_};
  }
 };

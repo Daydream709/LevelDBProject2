@@ -114,6 +114,8 @@ struct Segment {
 };
 size_t read_at(const Segment&,uint8_t*,size_t,off_t);
 std::shared_ptr<Segment> load_segment(const std::string&,uint64_t,size_t,const std::shared_ptr<IndexBudget>&);
+std::shared_ptr<Segment> written_segment(const std::string&,uint64_t,size_t,const std::shared_ptr<IndexBudget>&,
+                                         const std::vector<uint8_t>&,uint64_t);
 std::string segment_path(const std::string&,uint64_t);
 struct SegmentRef {std::shared_ptr<Segment> segment;uint32_t level=0;};
 struct WindowEntry {

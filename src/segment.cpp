@@ -374,11 +374,43 @@ uint64_t Segment::lower_bound(const SegmentEntry& entry,int64_t timestamp,std::a
  return lo*block_points+left;
 }
 
-std::shared_ptr<Segment> load_segment(const std::string& path,uint64_t expected_id,size_t max_series,const std::shared_ptr<IndexBudget>& budget) {
+static std::shared_ptr<Segment> new_segment(const std::string& path,const std::shared_ptr<IndexBudget>& budget) {
  auto seg=std::make_shared<Segment>();
  if(budget->memory)seg->metadata.acquire(budget->memory,sizeof(Segment)+2*path.size()+96);
  seg->files=budget->files;
  seg->path=path;
+ seg->page_cache=budget->page_cache;
+ return seg;
+}
+
+static void parse_header(Segment& seg,const uint8_t* h,uint64_t expected_id,size_t max_series,uint64_t expected_size) {
+ if(get32(h)!=segment_magic||get32(h+4)!=1)fail("legacy or invalid segment format");
+ seg.file_id=get64(h+8);seg.window_id=signed64(h+16);seg.min_version=get64(h+24);seg.max_version=get64(h+32);
+ uint64_t series_count=get64(h+40),point_count=get64(h+48),series_offset=get64(h+56),block_offset=get64(h+64),block_count=get64(h+72),file_size=get64(h+80);
+ seg.time_window_ticks=signed64(h+88);seg.min_timestamp=signed64(h+96);seg.max_timestamp=signed64(h+104);seg.file_bytes=file_size;
+ if(seg.file_id!=expected_id||seg.time_window_ticks<=0||seg.min_timestamp>seg.max_timestamp||window_id(seg.min_timestamp,seg.time_window_ticks)!=seg.window_id||window_id(seg.max_timestamp,seg.time_window_ticks)!=seg.window_id||!seg.min_version||seg.min_version>seg.max_version||file_size!=expected_size||series_offset<segment_header_bytes||series_offset>file_size||series_count>max_series||series_count>std::numeric_limits<size_t>::max()||block_count>std::numeric_limits<size_t>::max())fail("invalid segment header bounds");
+ const size_t block_entry_bytes=get32(h+112);
+ if(block_entry_bytes!=Segment::base_row&&block_entry_bytes!=Segment::summary_row)fail("invalid block index width");
+ seg.block_entry_bytes=block_entry_bytes;
+ if(series_count>(file_size-series_offset)/series_entry_bytes||block_offset!=series_offset+series_count*series_entry_bytes||block_offset>file_size||block_count>(file_size-block_offset)/block_entry_bytes||block_offset+block_count*block_entry_bytes!=file_size)fail("invalid segment index bounds");
+ if(point_count>std::numeric_limits<size_t>::max())fail("segment point count overflow");
+ seg.point_count=point_count;
+ seg.series_offset=series_offset;seg.series_count=series_count;seg.block_offset=block_offset;seg.block_count=block_count;
+}
+
+// The writer has already produced the exact header and both indexes.
+// Only files opened from disk need the full index walk below.
+std::shared_ptr<Segment> written_segment(const std::string& path,uint64_t id,size_t max_series,
+                                         const std::shared_ptr<IndexBudget>& budget,
+                                         const std::vector<uint8_t>& header,uint64_t file_size) {
+ if(header.size()!=segment_header_bytes)fail("invalid written segment header");
+ auto seg=new_segment(path,budget);
+ parse_header(*seg,header.data(),id,max_series,file_size);
+ return seg;
+}
+
+std::shared_ptr<Segment> load_segment(const std::string& path,uint64_t expected_id,size_t max_series,const std::shared_ptr<IndexBudget>& budget) {
+ auto seg=new_segment(path,budget);
  struct stat st;
  uint8_t h[segment_header_bytes];
  {
@@ -387,18 +419,9 @@ std::shared_ptr<Segment> load_segment(const std::string& path,uint64_t expected_
   if(st.st_size<off_t(segment_header_bytes)||read_at(lease.fd(),h,sizeof h,0)!=sizeof h)
    fail("truncated segment header");
  }
- if(get32(h)!=segment_magic||get32(h+4)!=1)fail("legacy or invalid segment format");
- seg->file_id=get64(h+8);seg->window_id=signed64(h+16);seg->min_version=get64(h+24);seg->max_version=get64(h+32);
- uint64_t series_count=get64(h+40),point_count=get64(h+48),series_offset=get64(h+56),block_offset=get64(h+64),block_count=get64(h+72),file_size=get64(h+80);
- seg->time_window_ticks=signed64(h+88);seg->min_timestamp=signed64(h+96);seg->max_timestamp=signed64(h+104);seg->file_bytes=file_size;
- if(seg->file_id!=expected_id||seg->time_window_ticks<=0||seg->min_timestamp>seg->max_timestamp||window_id(seg->min_timestamp,seg->time_window_ticks)!=seg->window_id||window_id(seg->max_timestamp,seg->time_window_ticks)!=seg->window_id||!seg->min_version||seg->min_version>seg->max_version||file_size!=uint64_t(st.st_size)||series_offset<segment_header_bytes||series_offset>file_size||series_count>max_series||series_count>std::numeric_limits<size_t>::max()||block_count>std::numeric_limits<size_t>::max())fail("invalid segment header bounds");
- const size_t block_entry_bytes=get32(h+112);
- if(block_entry_bytes!=Segment::base_row&&block_entry_bytes!=Segment::summary_row)fail("invalid block index width");
- seg->block_entry_bytes=block_entry_bytes;
- if(series_count>(file_size-series_offset)/series_entry_bytes||block_offset!=series_offset+series_count*series_entry_bytes||block_offset>file_size||block_count>(file_size-block_offset)/block_entry_bytes||block_offset+block_count*block_entry_bytes!=file_size)fail("invalid segment index bounds");
- if(point_count>std::numeric_limits<size_t>::max())fail("segment point count overflow");
- seg->point_count=point_count;
- seg->series_offset=series_offset;seg->series_count=series_count;seg->block_offset=block_offset;seg->block_count=block_count;seg->page_cache=budget->page_cache;
+ parse_header(*seg,h,expected_id,max_series,uint64_t(st.st_size));
+ const auto series_count=seg->series_count,block_count=seg->block_count;
+ const auto point_count=seg->point_count,series_offset=seg->series_offset;
  uint64_t previous_id=0,total_points=0,expected_block=0,data_position=segment_header_bytes;
  int64_t actual_min=std::numeric_limits<int64_t>::max(),actual_max=std::numeric_limits<int64_t>::min();
  for(uint64_t i=0;i<series_count;++i){
