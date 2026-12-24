@@ -25,7 +25,12 @@ std::array<std::atomic<uint64_t>, 64> ordinary_wait_ns{};
 
 namespace {
 constexpr size_t mib = 1024 * 1024;
+constexpr size_t input_chunk_points = 65536;
+#ifdef LEGACY_BATCH_LIMIT
 constexpr size_t ordinary_limit = 65536;
+#else
+constexpr size_t ordinary_limit = Options::bulk_threshold_points - 1;
+#endif
 static_assert(sizeof(Point) == 24 && std::is_trivially_copyable_v<Point>);
 static_assert(offsetof(Point, timestamp) == 8 && offsetof(Point, value) == 16);
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
@@ -128,7 +133,8 @@ std::vector<Sample> ordinary(DB& db, std::ifstream& file, size_t n, size_t batch
     auto send = [&](Writer& w) {
         if (w.pending.empty()) return;
         std::unique_lock<std::mutex> lock(mutex);
-        w.changed.wait(lock, [&] { return error || w.queue.size() < 16; });
+        const size_t queue_depth = batch > input_chunk_points ? 2 : 16;
+        w.changed.wait(lock, [&] { return error || w.queue.size() < queue_depth; });
         if (error) std::rethrow_exception(error);
         w.queue.push_back(std::move(w.pending));
         w.changed.notify_one();
@@ -156,7 +162,7 @@ std::vector<Sample> ordinary(DB& db, std::ifstream& file, size_t n, size_t batch
                 } catch (...) { fail(); }
             });
         }
-        std::vector<Point> chunk(ordinary_limit);
+        std::vector<Point> chunk(input_chunk_points);
         while (n) {
             const size_t count = std::min(chunk.size(), n);
             read_points(file, chunk.data(), count);
@@ -231,7 +237,7 @@ int main(int argc, char** argv) try {
     options.max_memory_bytes = 384 * mib;
     options.time_window_ticks = 3600000000000LL;
     options.write_profiling = std::stoi(argv[7]) != 0;
-    size_t chunk = ordinary_limit;
+    size_t chunk = input_chunk_points;
     for (int i = 8; i < argc; ++i) {
         const std::string arg(argv[i]);
         if (arg.rfind("chunk=", 0) == 0) {
@@ -322,6 +328,8 @@ int main(int argc, char** argv) try {
     if (batch > ordinary_limit) {
         require(bulk.points == total && bulk.transactions == transactions, "incorrect bulk counters");
         wal_bytes = bulk.wal_bytes;
+    } else {
+        require(!bulk.transactions, "unexpected bulk transaction");
     }
     wait += bulk.backpressure_us * 1000;
     std::cout << ",\"bulk_segment_bytes\":" << bulk.segment_bytes

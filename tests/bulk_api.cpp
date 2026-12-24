@@ -14,6 +14,8 @@
 
 using namespace tsdb;
 namespace fs = std::filesystem;
+constexpr int64_t bulk_points = Options::bulk_threshold_points;
+static_assert(bulk_points == 150000);
 
 template<class F>
 static void fails(F&& action, const std::string& expected) {
@@ -64,28 +66,34 @@ class Chunks : public PointSource {
 
 static void boundaries(const fs::path& root, Options options) {
   auto db = DB::open(root.string(), options);
-  const auto first = sequence(0, 65536);
+  auto first = sequence(0, bulk_points - 1);
+  first.back().timestamp--;
+  fails([&] { db->write_batch(first); }, "timestamp");
+  assert(!fs::file_size(root / "WAL"));
+  first.back().timestamp++;
   assert(db->write_batch(PointSpan(first.data(), first.size()), {true}) == 1);
   assert(db->metrics().bulk.transactions == 0 && db->metrics().active_points == first.size());
-  auto second = sequence(65536, 65537);
+  auto second = sequence(first.size(), bulk_points);
+  const int64_t end = first.size() + second.size();
   Chunks broken(second);
   broken.interrupt = true;
   fails([&] { db->write_batch(broken, {true}); }, "source interrupted");
-  second.back().timestamp = second[65535].timestamp;
+  second.back().timestamp--;
   Chunks invalid(second);
   fails([&] { db->write_batch(invalid); }, "timestamp");
-  second.back().timestamp = 131072;
-  check_sequence(*db->scan({7}, 0, 200000), 0, 65536);
-  fails([&] { db->write_batch(PointSpan(nullptr, 65537)); }, "missing batch data");
+  second.back().timestamp++;
+  check_sequence(*db->scan({7}, 0, end), 0, first.size());
+  fails([&] { db->write_batch(PointSpan(nullptr, bulk_points)); }, "missing batch data");
   assert(db->write_batch({}) == 1);
   assert(db->write_batch(second, {true}) == 2);
   auto metrics = db->metrics();
-  assert(metrics.bulk.transactions == 1 && metrics.bulk.points == 65537);
-  assert(metrics.active_points == 65536 && metrics.bulk.pending_files == 1);
+  assert(metrics.bulk.transactions == 1 && metrics.bulk.points == second.size());
+  assert(metrics.active_points == first.size() && metrics.bulk.pending_files == 1);
   fails([&] { db->write_batch(second); }, "timestamp");
   db.reset();
   db = DB::open(root.string(), options);
-  check_sequence(*db->scan({7}, 0, 200000), 0, 131073);
+  assert(db->recovery_stats().replayed_transactions == 2);
+  check_sequence(*db->scan({7}, 0, end), 0, end);
   assert(db->expire_before(100) == 3);
   const std::vector<Point> expired{{9, 99, 1}};
   Chunks too_old(expired);
@@ -94,6 +102,40 @@ static void boundaries(const fs::path& root, Options options) {
   Chunks one(valid);
   assert(db->write_batch(one) == 4);
   assert(db->metrics().bulk.points == 1);
+}
+
+static void constrained_batches(const fs::path& root, Options options) {
+  {
+    auto low_memory = options;
+    low_memory.max_memory_bytes = 32 * 1024 * 1024;
+    low_memory.bulk_workspace_bytes = 16 * 1024 * 1024;
+    const auto dir = (root / "memory").string();
+    auto db = DB::open(dir, low_memory);
+    assert(db->write_batch(sequence(0, bulk_points - 1)) == 1);
+    assert(db->metrics().bulk.points == bulk_points - 1);
+    db.reset();
+    db = DB::open(dir, low_memory);
+    check_sequence(*db->scan({7}, 0, bulk_points), 0, bulk_points - 1);
+  }
+  const auto points = sequence(0, 65537);
+  options.max_buffer_points = options.flush_points = 65536;
+  auto db = DB::open((root / "buffer").string(), options);
+  assert(db->write_batch(points) == 1);
+  assert(db->metrics().bulk.points == points.size());
+  db.reset();
+
+  options.max_buffer_points = 200000;
+  options.high_watermark_cache_bytes = 1024;
+  auto mixed = points;
+  for (auto& p : mixed) p.series_id = p.timestamp % 10;
+  const auto dir = (root / "watermarks").string();
+  db = DB::open(dir, options);
+  assert(db->write_batch(mixed) == 1);
+  assert(db->metrics().bulk.points == mixed.size());
+  db.reset();
+  db = DB::open(dir, options);
+  fails([&] { db->put(mixed.back()); }, "timestamp");
+  assert(db->put({mixed.back().series_id, 65537, 0}) == 2);
 }
 
 static void staggered_series(const fs::path& root, Options options) {
@@ -162,6 +204,39 @@ class PausedBatch : public PointSource {
   }
 };
 
+static void wait_for_queue(DB& db, size_t n) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (db.pending_writes() != n) {
+    assert(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::yield();
+  }
+}
+
+static void large_ordinary_fifo(const fs::path& root, Options options) {
+  auto db = DB::open(root.string(), options);
+  PausedBatch first(0);
+  auto leader = std::async(std::launch::async, [&] { return db->write_batch(first, {true}); });
+  first.paused.get_future().get();
+  int64_t end = 65537;
+  std::vector<std::future<Version>> queued;
+  for (size_t n : {65537, 100000, 125000, 149999}) {
+    queued.push_back(std::async(std::launch::async, [&, batch = sequence(end, n)] {
+      return db->write_batch(batch, {true});
+    }));
+    end += n;
+    wait_for_queue(*db, queued.size());
+  }
+  first.resume.set_value();
+  assert(leader.get() == 1);
+  for (size_t i = 0; i < queued.size(); ++i) assert(queued[i].get() == i + 2);
+  const auto metrics = db->metrics();
+  assert(metrics.bulk.transactions == 1 && metrics.bulk.points == 65537);
+  assert(metrics.wal_syncs == 5 && metrics.wal_max_group == 1);
+  db.reset();
+  db = DB::open(root.string(), options);
+  check_sequence(*db->scan({7}, 0, end), 0, end);
+}
+
 static void fifo(const fs::path& root, Options options) {
   auto db = DB::open(root.string(), options);
   assert(db->put({7, -1, -1}, {true}) == 1);
@@ -169,19 +244,12 @@ static void fifo(const fs::path& root, Options options) {
   auto a = std::async(std::launch::async, [&] { return db->write_batch(first, {true}); });
   first.paused.get_future().get();
   auto old = db->scan({7}, -1, 200000);
-  auto wait_for_queue = [&](size_t n) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (db->pending_writes() != n) {
-      assert(std::chrono::steady_clock::now() < deadline);
-      std::this_thread::yield();
-    }
-  };
   auto small = std::async(std::launch::async, [&] { return db->put({7, 65537, 65537}, {true}); });
-  wait_for_queue(1);
+  wait_for_queue(*db, 1);
   auto b = std::async(std::launch::async, [&] { return db->write_batch(second, {true}); });
-  wait_for_queue(2);
+  wait_for_queue(*db, 2);
   auto expire = std::async(std::launch::async, [&] { return db->expire_before(65537); });
-  wait_for_queue(3);
+  wait_for_queue(*db, 3);
   db->checkpoint();
   check_sequence(*db->scan({7}, -1, 200000), -1, 0);
   first.resume.set_value();
@@ -207,7 +275,7 @@ static void fifo(const fs::path& root, Options options) {
 static void io_failures(const fs::path& root, Options options) {
   options.time_window_ticks = 8192;
   auto db = DB::open(root.string(), options);
-  const auto points = sequence(0, 65537);
+  const auto points = sequence(0, bulk_points);
   const auto before = fs::file_size(root / "WAL");
   assert(setenv("TSDB_TEST_ENOSPC_AFTER", "25000", 1) == 0);
   fails([&] { db->write_batch(points, {true}); }, std::strerror(ENOSPC));
@@ -215,15 +283,15 @@ static void io_failures(const fs::path& root, Options options) {
   assert(fs::file_size(root / "WAL") == before);
   for (const auto& file : fs::directory_iterator(root))
     assert(file.path().filename().string().rfind("SEG7-", 0) != 0);
-  check_sequence(*db->scan({7}, 0, 65537), 0, 0);
+  check_sequence(*db->scan({7}, 0, bulk_points), 0, 0);
   assert(setenv("TSDB_TEST_FDATASYNC_ERROR", "1", 1) == 0);
   fails([&] { db->write_batch(points, {true}); }, std::strerror(EIO));
   unsetenv("TSDB_TEST_FDATASYNC_ERROR");
   fails([&] { db->write_batch(points, {true}); }, "unavailable");
   db.reset();
   db = DB::open(root.string(), options);
-  check_sequence(*db->scan({7}, 0, 65537), 0, 65537);
-  assert(db->put({7, 65537, 65537}) == 2);
+  check_sequence(*db->scan({7}, 0, bulk_points), 0, bulk_points);
+  assert(db->put({7, bulk_points, double(bulk_points)}) == 2);
 }
 
 static void spill_and_recover(const fs::path& root, Options options) {
@@ -275,7 +343,7 @@ static void retry_and_progress(const fs::path& root, Options options) {
   options.compaction_trigger_files = 2;
   options.compaction_backpressure_files = 3;
   auto db = DB::open(root.string(), options);
-  auto points = sequence(0, 65537);
+  auto points = sequence(0, bulk_points);
   assert(setenv("TSDB_TEST_INSTALL_POOL_FAIL_AFTER", "2", 1) == 0);
   fails([&] { db->write_batch(points); }, "initialization failure");
   unsetenv("TSDB_TEST_INSTALL_POOL_FAIL_AFTER");
@@ -284,8 +352,8 @@ static void retry_and_progress(const fs::path& root, Options options) {
   assert(db->metrics().segment_files >= 3);
   db->compact();
   assert(db->metrics().segment_files == 1);
-  check_sequence(*db->scan({7}, 0, 65537), 0, 65537);
-  assert(db->write_batch(sequence(65537, 65537), {true}) == 2);
+  check_sequence(*db->scan({7}, 0, bulk_points), 0, bulk_points);
+  assert(db->write_batch(sequence(bulk_points, bulk_points), {true}) == 2);
   db.reset();
   options.background_maintenance = true;
   db = DB::open(root.string(), options);
@@ -294,7 +362,7 @@ static void retry_and_progress(const fs::path& root, Options options) {
     assert(std::chrono::steady_clock::now() < deadline);
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
-  check_sequence(*db->scan({7}, 0, 131074), 0, 131074);
+  check_sequence(*db->scan({7}, 0, 2 * bulk_points), 0, 2 * bulk_points);
 }
 
 int main() {
@@ -304,11 +372,14 @@ int main() {
   Options options;
   options.background_maintenance = false;
   boundaries(root / "boundaries", options);
+  constrained_batches(root / "constrained", options);
   spill_and_recover(root / "spill", options);
   retry_and_progress(root / "retry", options);
   fifo(root / "fifo", options);
+  large_ordinary_fifo(root / "ordinary", options);
   options.single_sync_pipeline = true;
   fifo(root / "pipeline", options);
+  large_ordinary_fifo(root / "ordinary-pipeline", options);
   io_failures(root / "io", options);
   staggered_series(root / "staggered", options);
   fs::remove_all(root);

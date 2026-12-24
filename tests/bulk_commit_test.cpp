@@ -7,13 +7,14 @@
 #include <unistd.h>
 using namespace tsdb;
 namespace {
+constexpr int batch_points = Options::bulk_threshold_points;
 std::vector<Point> batch() {
  std::vector<Point> v;
- for(int i=0;i<70000;++i)v.push_back({uint64_t(i%2),i+1,double(i)});
+ for(int i=0;i<batch_points;++i)v.push_back({uint64_t(i%2),i+1,double(i)});
  return v;
 }
 int count(DB& db){
- auto c=db.scan({0,1},0,80000);
+ auto c=db.scan({0,1},0,batch_points+2);
  Point p;
  int n=0;
  while(c->next(p)){
@@ -55,7 +56,7 @@ void check_marker_upgrade(const std::filesystem::path& dir) {
  db.reset();
  db=DB::open(dir.string(),options);
  assert(db->recovery_stats().replayed_transactions==1);
- assert(count(*db)==70001);
+ assert(count(*db)==batch_points+1);
 }
 }
 int main(){
@@ -78,9 +79,9 @@ int main(){
   assert(waitpid(pid,&status,0)==pid&&WIFSIGNALED(status)&&WTERMSIG(status)==SIGKILL);
   auto db=DB::open(dir);
   bool committed=std::string(phase)=="bulk_after_sync"||std::string(phase)=="checkpoint_after_manifest_dirsync";
-  assert(count(*db)==(committed?70001:1));
+  assert(count(*db)==(committed?batch_points+1:1));
   if(!committed){
-   auto snap=db->scan({0,1},0,80000);
+   auto snap=db->scan({0,1},0,batch_points+2);
    auto bad=batch(); bad.back().timestamp=1;
    try{db->write_batch(bad);assert(false);}catch(const std::runtime_error&){}
    assert(count(*db)==1);
@@ -88,10 +89,10 @@ int main(){
    Point p;
    assert(snap->next(p)&&!snap->next(p));
   }
-  try{db->put({0,69999,0});assert(false);}catch(const std::runtime_error&){}
-  assert(db->put({0,70001,70000})==3);
+  try{db->put({0,batch_points-1,0});assert(false);}catch(const std::runtime_error&){}
+  assert(db->put({0,batch_points+1,double(batch_points)})==3);
   db.reset();db=DB::open(dir);
-  assert(count(*db)==70002);
+  assert(count(*db)==batch_points+2);
   db->checkpoint();
  }
  std::filesystem::remove_all(root);

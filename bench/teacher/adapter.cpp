@@ -81,7 +81,7 @@ private:
 class BatchSource final : public db::PointSource {
 public:
     explicit BatchSource(DataPointSpan input) : remaining_(input) {
-        if (input.size() <= chunk_points) return;
+        if (input.size() < db::Options::bulk_threshold_points) return;
         // The course worker can pass either a vector or a read-only file mapping.
         // Only the latter can discard consumed pages without changing input bytes.
         const auto start = reinterpret_cast<uintptr_t>(input.data());
@@ -100,14 +100,18 @@ public:
     }
 
     db::Version write(db::DB& engine, db::WriteOptions options) {
-        if (remaining_.size() > chunk_points) return engine.write_batch(*this, options);
-        next_chunk();
-        return engine.write_batch(buffer_, options);
+        if (remaining_.size() >= db::Options::bulk_threshold_points)
+            return engine.write_batch(*this, options);
+        return engine.write_batch(take(remaining_.size()), options);
     }
 
     db::PointSpan next_chunk() override {
-        if (remaining_.empty()) return {nullptr, 0};
-        const auto count = std::min(chunk_points, remaining_.size());
+        return take(std::min(chunk_points, remaining_.size()));
+    }
+
+private:
+    db::PointSpan take(size_t count) {
+        if (!count) return {nullptr, 0};
         buffer_.clear();
         buffer_.reserve(count);
         for (size_t i = 0; i < count; ++i) {
@@ -123,7 +127,6 @@ public:
         return {buffer_.data(), count};
     }
 
-private:
     static constexpr size_t chunk_points = 65536;
     long page_size_ = 0;
     DataPointSpan remaining_;

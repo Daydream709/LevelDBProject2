@@ -109,6 +109,8 @@ def build(name, revision):
     flags = ["c++", "-std=gnu++17", "-O3", "-DNDEBUG", "-Iinclude", "-pthread"]
     if "class PointSource" not in header:
         flags.append("-DLEGACY")
+    if "bulk_threshold_points" not in header:
+        flags.append("-DLEGACY_BATCH_LIMIT")
     for field in ("bulk_workers", "bulk_input_points", "bulk_layout", "bulk_sync_workers"):
         if field in header:
             flags.append("-DHAS_" + field.upper())

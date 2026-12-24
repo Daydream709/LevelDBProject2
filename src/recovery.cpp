@@ -131,7 +131,7 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
    }else{
      if(type!=1&&type!=2&&type!=4)fail("unsupported WAL type");
      if(type==4&&!bulk_marker&&(!s->bulk_identity||len<40||len>bulk_inline_limit))fail("invalid bulk WAL frame");
-     if(type==1&&(!len||len%24||len/24>max_batch))fail("invalid WAL batch");
+     if(type==1&&(!len||len%24||len/24>max_wal_batch_points))fail("invalid WAL batch");
      if(type==2&&len!=8)fail("invalid WAL expiration");
      if(wal_last==std::numeric_limits<Version>::max()||ver!=wal_last+1)fail("WAL version discontinuity");
    }

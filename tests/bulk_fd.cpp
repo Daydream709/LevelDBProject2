@@ -26,15 +26,16 @@ int main() {
   const auto root = fs::temp_directory_path() / ("tsdb-bulk-fd-" + std::to_string(getpid()));
   fs::remove_all(root);
   Options options;
-  options.time_window_ticks = 512;
+  options.time_window_ticks = 2048;
   options.background_maintenance = false;
   options.segment_block_cache_bytes = 0;
   options.segment_index_cache_bytes = 0;
-  constexpr int64_t count = 129 * 512;
+  const int64_t count = 129 * options.time_window_ticks;
   auto db = DB::open(root.string(), options);
   std::vector<Point> points;
   for (int64_t t = 0; t < count; ++t) points.push_back({9, t, double(t)});
   assert(db->write_batch(points, {true}) == 1);
+  assert(db->metrics().bulk.transactions == 1);
   db->checkpoint();
   assert(files(root, "SEG7-") == 129);
   db.reset();

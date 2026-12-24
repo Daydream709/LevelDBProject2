@@ -12,17 +12,8 @@ Version DB::write_batch(const std::vector<Point>& points,WriteOptions options) {
 }
 Version DB::write_batch(PointSpan points,WriteOptions options) {
  if(points.size && !points.data)fail("missing batch data");
- if(points.size<=max_batch)return state_->submit(1,points.data,points.size,0,options.sync);
- struct BorrowedBatch final : PointSource {
-  PointSpan remaining;
-  explicit BorrowedBatch(PointSpan span):remaining(span){}
-  PointSpan next_chunk() override {
-   PointSpan chunk=remaining;
-   remaining={nullptr,0};
-   return chunk;
-  }
- } source(points);
- return write_batch(source,options);
+ const bool bulk = points.size >= Options::bulk_threshold_points;
+ return state_->submit(bulk ? 4 : 1,points.data,points.size,0,options.sync);
 }
 Version DB::write_batch(PointSource& source,WriteOptions options) {
  return state_->submit(4,nullptr,0,0,options.sync,&source);

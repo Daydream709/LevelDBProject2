@@ -38,7 +38,11 @@ namespace internal {
 constexpr uint32_t wal_magic = 0x33424454; // TDB3
 constexpr size_t wal_header_bytes = 20;
 constexpr size_t wal_marker_bytes = wal_header_bytes + 8;
-constexpr size_t max_batch = 65536;
+constexpr size_t max_group_points = 65536;
+constexpr size_t max_queued_points = 1048576;
+// Keep type 1 frames written by this release readable if routing changes.
+constexpr size_t max_wal_batch_points = 149999;
+static_assert(Options::bulk_threshold_points - 1 <= max_wal_batch_points);
 inline void encode_wal_header(uint8_t* header, uint32_t length, Version version, uint32_t type) {
  put32(header,wal_magic);
  put32(header+4,length);
@@ -324,7 +328,7 @@ struct DB::State {
  ~State(){ install_pool.shutdown(); if(fd>=0) ::close(fd); if(watermark_fd>=0)::close(watermark_fd);if(lock_fd>=0) ::close(lock_fd); }
  void apply(uint8_t type, Version ver, const uint8_t* p,size_t len,const std::vector<BatchSeries>* validated=nullptr) {
    if(ver!=version+1 || version==std::numeric_limits<Version>::max()) fail("WAL version discontinuity");
-   if(type==1) { if(len%24 || !len || len/24>max_batch) fail("invalid WAL batch");
+   if(type==1) { if(len%24 || !len || len/24>max_wal_batch_points) fail("invalid WAL batch");
      size_t used=budget->points.load(std::memory_order_relaxed);if(len/24>budget->maximum)fail("WAL batch exceeds configured buffer point limit");if(used>budget->maximum||len/24>budget->maximum-used)throw ReplayCheckpointNeeded{};
      size_t new_series=0;std::vector<uint64_t> ids;
      if(validated){

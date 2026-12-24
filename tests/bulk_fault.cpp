@@ -50,7 +50,7 @@ static constexpr CrashPoint phases[] = {
 
 static void verify(DB& db, const std::vector<uint64_t>& ids,
                    const std::vector<Point>& points, bool committed) {
-  auto cursor = db.scan(ids, -50000, 50000);
+  auto cursor = db.scan(ids, -50000, points.back().timestamp + 1);
   Point point;
   assert(cursor->next(point) && point.series_id == 0 && point.timestamp == -40000 &&
          point.value == 3.5);
@@ -79,7 +79,7 @@ int main() {
     std::vector<uint64_t> ids(cardinality);
     std::iota(ids.begin(), ids.end(), uint64_t{0});
     std::vector<Point> points;
-    for (uint64_t i = 0; i < 65536 + cardinality; ++i)
+    for (uint64_t i = 0; i < Options::bulk_threshold_points + cardinality; ++i)
       points.push_back({i % cardinality, int64_t(i) - 32768, double(i) + 0.25});
 
     for (const auto& phase : phases) {
@@ -120,7 +120,7 @@ int main() {
         duplicate = true;
       }
       assert(duplicate);
-      assert(db->put({points.back().series_id, 50000, 1.0}, {true}) == 3);
+      assert(db->put({points.back().series_id, points.back().timestamp + 1, 1.0}, {true}) == 3);
       db.reset();
       fs::remove_all(dir);
     }
