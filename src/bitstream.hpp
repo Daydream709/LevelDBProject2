@@ -84,6 +84,16 @@ class ValueBitReader {
     if (needed < 64) value |= prefix << needed;
     return true;
   }
+  // A 10 prefix reuses the previous XOR window. Consume prefix and
+  // payload together. Never consume on failure: get() handles the tail,
+  // window changes, and fields which straddle the buffer boundary.
+  bool reused(unsigned width, uint64_t& value) {
+    if (!width || width > 62 || available_ < width + 2 || word_ >> 62 != 2) return false;
+    value = (word_ << 2) >> (64 - width);
+    word_ = width == 62 ? 0 : word_ << (width + 2);
+    available_ -= width + 2;
+    return true;
+  }
   bool finished() const { return left_ == 0 && available_ < 8 && word_ == 0; }
  private:
   uint64_t take(unsigned width) {

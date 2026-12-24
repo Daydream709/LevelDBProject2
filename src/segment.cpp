@@ -84,18 +84,25 @@ int64_t window_id(int64_t timestamp,int64_t width) {
 
 std::pair<uint64_t,SegmentEntry> Segment::read_series_index(uint64_t row,IndexPageCursor* cursor) const {
  if(row>=series_count)fail("segment series index out of bounds");
- uint8_t data[series_entry_bytes];if(page_cache)page_cache->read(fd,file_id,0,series_offset,series_count*series_entry_bytes,row*series_entry_bytes,data,sizeof data,cursor);else if(read_at(fd,data,sizeof data,off_t(series_offset+row*series_entry_bytes))!=sizeof data)fail("truncated segment series index");
+ static_assert(series_entry_bytes==sparse_series_bytes);
+ const uint8_t section=cursor && cursor->sparse?sparse_series_section:0;
+ uint8_t data[series_entry_bytes];if(page_cache)page_cache->read(fd,file_id,section,series_offset,series_count*series_entry_bytes,row*series_entry_bytes,data,sizeof data,cursor);else if(read_at(fd,data,sizeof data,off_t(series_offset+row*series_entry_bytes))!=sizeof data)fail("truncated segment series index");
  uint64_t id=get64(data),count=get64(data+24),first=get64(data+32);uint32_t blocks=get32(data+40);int64_t low=signed64(data+8),high=signed64(data+16);
  if(!count||low>high||first>block_count||blocks!=count/block_points+(count%block_points?1:0)||blocks>block_count-first||tsdb::internal::window_id(low,time_window_ticks)!=window_id||tsdb::internal::window_id(high,time_window_ticks)!=window_id)fail("invalid segment series index entry");
  return {id,SegmentEntry{count,first,blocks,low,high}};
 }
 
-SegmentBlock Segment::read_block_index(uint64_t row) const {
+SegmentBlock Segment::read_block_index(uint64_t row,bool sparse) const {
  if(row>=block_count)fail("segment block index out of bounds");
  uint8_t data[summary_row];
  const size_t size=block_entry_bytes;
- if(page_cache)page_cache->read(fd,file_id,1,block_offset,block_count*size,row*size,data,size);
+ if(page_cache)page_cache->read(fd,file_id,sparse?sparse_block_section:1,block_offset,block_count*size,row*size,data,size);
  else if(read_at(fd,data,size,off_t(block_offset+row*size))!=size)fail("truncated segment block index");
+ return parse_block_index(data);
+}
+
+SegmentBlock Segment::parse_block_index(const uint8_t* data) const {
+ const size_t size=block_entry_bytes;
  SegmentBlock block;
  block.offset=get64(data);block.first=signed64(data+8);block.last=signed64(data+16);
  block.count=get32(data+24);block.payload=get32(data+28);
@@ -155,9 +162,51 @@ const uint8_t* CompactionReadWindow::read(int fd,uint64_t data_end,const Segment
 }
 
 size_t Segment::read_block(const SegmentEntry& entry,uint64_t local_block,std::array<Item,block_points>& out,
-                           uint64_t* requests,uint64_t* bytes,CompactionReadWindow* window,[[maybe_unused]] bool query_read) const {
+                           uint64_t* requests,uint64_t* bytes,CompactionReadWindow* window,[[maybe_unused]] bool query_read,bool sparse) const {
  if(local_block>=entry.block_count)fail("segment block index out of bounds");
- const auto block=read_block_index(entry.first_block+local_block);
+ const auto block=read_block_index(entry.first_block+local_block,sparse);
+ return decode_block(block,out,requests,bytes,window,query_read);
+}
+
+size_t Segment::read_run_block(const SegmentEntry& e,uint64_t local,
+                               std::array<Item,block_points>& out,BlockRun& run) const {
+ if(local>=e.block_count || e.first_block>block_count || e.block_count>block_count-e.first_block)
+  fail("segment block run out of bounds");
+ const auto row=e.first_block+local;
+ const size_t width=block_entry_bytes;
+ if(width!=base_row && width!=summary_row)fail("invalid block index width");
+ // Each fragment starts at local zero, including after a file change.
+ if(!local || row<run.first || row-run.first>=run.rows){
+  const size_t rows=std::min<uint64_t>(e.block_count-local,run.data.size()/width);
+  const auto length=rows*width;
+  if(read_at(fd,run.data.data(),length,off_t(block_offset+row*width))!=length)
+   fail("truncated segment block run");
+  if(page_cache)page_cache->record_run_read();
+  run.valid=0;
+  run.first=row;
+  run.rows=rows;
+ }
+ const auto block=parse_block_index(run.data.data()+(row-run.first)*width);
+ if(block.payload>run.payload.size())return decode_block(block,out,nullptr,nullptr,nullptr,true);
+ if(block.offset<run.offset || block.offset-run.offset>run.valid ||
+    block.payload>run.valid-(block.offset-run.offset)){
+  // Bound speculative reads by this fragment, the file data and the buffer.
+  // Never trust a later header to validate the current block.
+  const auto* tail=run.data.data()+(run.rows-1)*width;
+  const uint64_t last=get64(tail),length=get32(tail+28);
+  size_t want=block.payload;
+  if(last>=block.offset && last<=series_offset && length<=series_offset-last)
+   want=std::max<size_t>(want,std::min<uint64_t>(run.payload.size(),last+length-block.offset));
+  run.offset=block.offset;
+  run.valid=read_at(fd,run.payload.data(),want,off_t(run.offset));
+  if(run.valid<block.payload)fail("truncated segment column block");
+ }
+ return decode_payload(block,out,run.payload.data()+(block.offset-run.offset),true);
+}
+
+size_t Segment::decode_block(const SegmentBlock& block,std::array<Item,block_points>& out,
+                             uint64_t* requests,uint64_t* bytes,CompactionReadWindow* window,
+                             [[maybe_unused]] bool query_read) const {
  if(!block.count||block.count>block_points)fail("invalid segment block size");
  std::array<uint8_t,max_block_bytes> scratch;
  const size_t length=block.payload;
@@ -172,30 +221,40 @@ size_t Segment::read_block(const SegmentEntry& entry,uint64_t local_block,std::a
   if(got!=length)fail("truncated segment column block");
   raw=scratch.data();
  }
+ return decode_payload(block,out,raw,query_read);
+}
+
+size_t Segment::decode_payload(const SegmentBlock& block,std::array<Item,block_points>& out,
+                               const uint8_t* raw,[[maybe_unused]] bool query_read) const {
+ const size_t length=block.payload;
  if(get32(raw)!=block.count)fail("segment block count mismatch");
+ bool checked=false;
 #ifdef TSDB_FAST_QUERY_READS
- if (query_read) decode_gorilla_block<true>(raw+count_bytes,length-count_bytes,block.count,out.data());
+ if(query_read)checked=decode_gorilla_block<true,true>(raw+count_bytes,length-count_bytes,
+                                                       block.count,out.data(),min_version,max_version);
  else
 #endif
   decode_gorilla_block(raw+count_bytes,length-count_bytes,block.count,out.data());
- int64_t previous=0;
- for(size_t i=0;i<block.count;++i){
-  auto& item=out[i];
-  // Matching the indexed endpoints and enforcing strict ordering bounds all
-  // intermediate timestamps to the same window.
-  if(item.version<min_version||item.version>max_version||item.version==0)fail("invalid segment record version");
-  if(i&&item.t<=previous)fail("unordered segment time column");previous=item.t;
+ if(!checked){
+  int64_t previous=0;
+  for(size_t i=0;i<block.count;++i){
+   auto& item=out[i];
+   // Matching the indexed endpoints and enforcing strict ordering bounds all
+   // intermediate timestamps to the same window.
+   if(item.version<min_version||item.version>max_version||item.version==0)fail("invalid segment record version");
+   if(i&&item.t<=previous)fail("unordered segment time column");previous=item.t;
+  }
  }
  if(out[0].t!=block.first||out[block.count-1].t!=block.last)fail("segment block time bounds mismatch");
  return block.count;
 }
 
-uint64_t Segment::lower_bound(const SegmentEntry& entry,int64_t timestamp,std::array<Item,block_points>& scratch,size_t& count,SegmentBlockCache* cache,std::shared_ptr<DecodedBlock>* cached,uint64_t* requests,uint64_t* bytes,bool defer_whole_block) const {
+uint64_t Segment::lower_bound(const SegmentEntry& entry,int64_t timestamp,std::array<Item,block_points>& scratch,size_t& count,SegmentBlockCache* cache,std::shared_ptr<DecodedBlock>* cached,uint64_t* requests,uint64_t* bytes,bool defer_whole_block,bool sparse) const {
  uint64_t lo=0,hi=entry.block_count;
  bool whole=false;
  while(lo<hi){
   uint64_t middle=lo+(hi-lo)/2;
-  const auto block=read_block_index(entry.first_block+middle);
+  const auto block=read_block_index(entry.first_block+middle,sparse);
   if(block.last<timestamp)lo=middle+1;
   else {hi=middle;whole=block.first>=timestamp;}
  }
@@ -206,8 +265,8 @@ uint64_t Segment::lower_bound(const SegmentEntry& entry,int64_t timestamp,std::a
   return lo*block_points;
  }
  std::shared_ptr<DecodedBlock> block_data;
- if(cache){SegmentBlockKey key{file_id,entry.first_block+lo};block_data=cache->find(key);if(!block_data){auto candidate=cache->create(key);if(candidate){candidate->count=read_block(entry,lo,candidate->items,requests,bytes,nullptr,true);block_data=cache->publish(key,std::move(candidate));}}}
- if(block_data)count=block_data->count;else count=read_block(entry,lo,scratch,requests,bytes,nullptr,true);
+ if(cache){SegmentBlockKey key{file_id,entry.first_block+lo};block_data=cache->find(key);if(!block_data){auto candidate=cache->create(key);if(candidate){candidate->count=read_block(entry,lo,candidate->items,requests,bytes,nullptr,true,sparse);block_data=cache->publish(key,std::move(candidate));}}}
+ if(block_data)count=block_data->count;else count=read_block(entry,lo,scratch,requests,bytes,nullptr,true,sparse);
  if(cached)*cached=block_data;
  const Item* items=block_data?block_data->items.data():scratch.data();
  size_t left=0,right=count;while(left<right){size_t middle=left+(right-left)/2;if(items[middle].t<timestamp)left=middle+1;else right=middle;}

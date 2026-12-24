@@ -26,4 +26,90 @@ int main(){namespace fs=std::filesystem;using namespace tsdb::internal;auto root
   assert(after.memory_used_bytes==before.memory_used_bytes&&after.background_error.empty());
  }
  assert(::pwrite(fd,&original,1,offset)==1);assert(::close(fd)==0);auto q=db->scan({7,8},0,600);Point point;for(int i=0;i<1200;++i)assert(q->next(point)&&point.series_id==uint64_t(7+i%2)&&point.timestamp==i/2&&point.value==double(i/2+(i%2)*1000));assert(!q->next(point));q.reset();db.reset();fs::remove_all(root);
+ // Damage only a private lookahead destination. Readers that close before
+ // the next block must join the team; readers that continue get the error.
+ o.segment_block_cache_bytes=128*1024;
+ db=DB::open(root.string(),o);
+ std::vector<uint64_t> ids;
+ std::vector<Point> rows;
+ for(uint64_t id=1;id<=16;++id)ids.push_back(id);
+ for(int t=0;t<1024;++t)for(auto id:ids)rows.push_back({id,t,double(t+id)});
+ db->write_batch(rows);
+ db->checkpoint();
+ for(auto& f:fs::directory_iterator(root))
+  if(f.path().filename().string().rfind("SEG7-",0)==0)file=f.path();
+ segment=load_segment(file.string(),std::stoull(file.filename().string().substr(5)),100,budget);
+ assert(segment->find_disk_index(8,entry)&&entry.block_count==4);
+ auto second=segment->read_block_index(entry.first_block+1);
+ segment.reset();
+ fd=::open(file.c_str(),O_RDWR|O_CLOEXEC);
+ assert(fd>=0);
+ const auto bad=off_t(second.offset+4);
+ assert(::pread(fd,&original,1,bad)==1);
+ assert(::pwrite(fd,&invalid_encoding,1,bad)==1);
+ for(bool early:{true,false}){
+  auto c=db->scan(ids,0,1024);
+  for(int i=0;i<32;++i)assert(c->next(point)&&point.timestamp==i/16);
+  if(early)c->close();
+  else{
+   bool failed=false;
+   try{while(c->next(point)){}}
+   catch(const std::runtime_error& e){
+    failed=std::string(e.what()).find("invalid column encoding")!=std::string::npos;
+   }
+   assert(failed);
+  }
+  assert(!db->metrics().active_queries&&!db->metrics().active_query_heads);
+ }
+ assert(::pwrite(fd,&original,1,bad)==1);
+ assert(::close(fd)==0);
+ q=db->scan(ids,0,1024);
+ for(auto expected:rows)
+  assert(q->next(point)&&point.timestamp==expected.timestamp&&point.series_id==expected.series_id&&point.value==expected.value);
+ assert(!q->next(point));
+ q.reset();
+ // The second partition can run the dense scan. Corrupt its second tile
+ // after opening the database and check both cancellation and error delivery.
+ for(auto& p:rows)p.timestamp+=o.time_window_ticks;
+ db->write_batch(rows);
+ db->checkpoint();
+ for(auto& f:fs::directory_iterator(root)){
+  if(f.path().filename().string().rfind("SEG7-",0)!=0)continue;
+  auto seg=load_segment(f.path().string(),std::stoull(f.path().filename().string().substr(5)),100,budget);
+  if(seg->window_id==1){segment=seg;file=f.path();break;}
+ }
+ assert(segment&&segment->find_disk_index(8,entry));
+ const auto bad_tile=off_t(segment->read_block_index(entry.first_block+1).offset+4);
+ segment.reset();
+ fd=::open(file.c_str(),O_RDWR|O_CLOEXEC);
+ assert(fd>=0&&::pread(fd,&original,1,bad_tile)==1);
+ assert(::pwrite(fd,&invalid_encoding,1,bad_tile)==1);
+ for(bool early:{true,false}){
+  auto c=db->scan(ids,0,o.time_window_ticks+1024);
+  for(size_t i=0;i<rows.size()+32;++i)assert(c->next(point));
+  if(early)c->close();
+  else{
+   bool failed=false;
+   try{while(c->next(point)){}}
+   catch(const std::runtime_error& e){
+    failed=std::string(e.what()).find("invalid column encoding")!=std::string::npos;
+   }
+   assert(failed);
+  }
+  assert(!db->metrics().active_queries&&!db->metrics().active_query_heads);
+ }
+ {
+  ScanBatch batch;
+  auto c=db->scan(ids,0,o.time_window_ticks+1024);
+  bool failed=false;
+  try{while(c->next_batch(batch)){}}
+  catch(const std::runtime_error& e){
+   failed=std::string(e.what()).find("invalid column encoding")!=std::string::npos;
+  }
+  assert(failed && batch.size()==0 && !db->metrics().active_queries);
+ }
+ assert(::pwrite(fd,&original,1,bad_tile)==1);
+ assert(::close(fd)==0);
+ db.reset();
+ fs::remove_all(root);
 }

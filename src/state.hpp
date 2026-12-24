@@ -78,13 +78,25 @@ struct Segment {
  uint64_t series_offset=0,series_count=0,block_offset=0,block_count=0;IndexPageCache* page_cache=nullptr;
  ~Segment(){if(fd>=0)::close(fd);}
  std::pair<uint64_t,SegmentEntry> read_series_index(uint64_t row,IndexPageCursor* cursor=nullptr) const;
- SegmentBlock read_block_index(uint64_t row) const;
+ // A tile worker owns this small, budgeted run for one series fragment.
+ struct BlockRun {
+  std::array<uint8_t,4096> payload;
+  uint64_t offset=0;
+  size_t valid=0;
+  std::array<uint8_t,16*summary_row> data;
+  uint64_t first=0,rows=0;
+ };
+ SegmentBlock parse_block_index(const uint8_t* data) const;
+ SegmentBlock read_block_index(uint64_t row,bool sparse=false) const;
  bool find_disk_index(uint64_t id,SegmentEntry& entry) const;
  bool find_disk_index_from(uint64_t id,SegmentEntry& entry,uint64_t& next,IndexPageCursor& cursor) const;
  size_t read_block(const SegmentEntry&,uint64_t,std::array<Item,block_points>&,
                    uint64_t* requests=nullptr,uint64_t* bytes=nullptr,
-                   CompactionReadWindow* window=nullptr,bool query_read=false) const;
- uint64_t lower_bound(const SegmentEntry&,int64_t,std::array<Item,block_points>&,size_t&,SegmentBlockCache* cache=nullptr,std::shared_ptr<DecodedBlock>* cached=nullptr,uint64_t* requests=nullptr,uint64_t* bytes=nullptr,bool defer_whole_block=false) const;
+                   CompactionReadWindow* window=nullptr,bool query_read=false,bool sparse=false) const;
+ size_t read_run_block(const SegmentEntry&,uint64_t,std::array<Item,block_points>&,BlockRun&) const;
+ size_t decode_payload(const SegmentBlock&,std::array<Item,block_points>&,const uint8_t*,bool) const;
+ size_t decode_block(const SegmentBlock&,std::array<Item,block_points>&,uint64_t*,uint64_t*,CompactionReadWindow*,bool) const;
+ uint64_t lower_bound(const SegmentEntry&,int64_t,std::array<Item,block_points>&,size_t&,SegmentBlockCache* cache=nullptr,std::shared_ptr<DecodedBlock>* cached=nullptr,uint64_t* requests=nullptr,uint64_t* bytes=nullptr,bool defer_whole_block=false,bool sparse=false) const;
  template<class F>void for_each(const SegmentEntry& e,std::array<Item,block_points>& scratch,uint64_t* requests,uint64_t* bytes,F&& consume) const {
   for(uint64_t block=0;block<e.block_count;++block){size_t n=read_block(e,block,scratch,requests,bytes);for(size_t i=0;i<n;++i)consume(scratch[i]);}
  }

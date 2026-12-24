@@ -175,11 +175,55 @@ struct Metrics {
 };
 enum class Operation { Count, Sum, Min, Max, Avg };
 struct AggregateResult { uint64_t series_id; int64_t bucket_start, bucket_end; uint64_t count; double value; };
+// Borrowed until the next cursor operation (including close or destruction).
+// Visit in the same order as next(). Do not advance the cursor during a visit.
+class ScanBatch {
+  friend class ScanCursor;
+  std::array<Point,128> scratch_;
+  const Point* records_=nullptr;
+  const double* values_=nullptr;
+  const uint64_t* ids_=nullptr;
+  int64_t time_=0;
+  size_t width_=0,rows_=0,count_=0;
+ public:
+  ScanBatch() = default;
+  ScanBatch(const ScanBatch&) = delete;
+  ScanBatch& operator=(const ScanBatch&) = delete;
+  size_t size() const noexcept { return count_; }
+  template<class F> void for_each(F&& visit) const {
+    if(values_){
+      for(size_t r=0;r<rows_;++r){
+        const int64_t t=time_+int64_t(r);
+        const double* row=values_+r*width_;
+        size_t i=0;
+        for(;width_-i>=4;i+=4){
+          visit(Point{ids_[i],t,row[i]});
+          visit(Point{ids_[i+1],t,row[i+1]});
+          visit(Point{ids_[i+2],t,row[i+2]});
+          visit(Point{ids_[i+3],t,row[i+3]});
+        }
+        for(;i<width_;++i)visit(Point{ids_[i],t,row[i]});
+      }
+    }else{
+      const Point* p=records_?records_:scratch_.data();
+      for(size_t i=0;i<count_;++i)visit(p[i]);
+    }
+  }
+};
 class ScanCursor {
  public:
   virtual ~ScanCursor() = default;
-  virtual bool next(Point& point) = 0;
+  // Keep the virtual entry for custom cursors. A concrete disk scan may
+  // publish a ready span; only its slow path rotates or releases the span.
+  virtual bool next(Point& point) {
+    if (tile_row!=tile_limit) { point=*tile_row++;return true; }
+    return refill_scan_point(point);
+  }
+  bool next_batch(ScanBatch& batch);
   virtual void close() = 0;
+ protected:
+  Point *tile_row=nullptr,*tile_limit=nullptr;
+  virtual bool refill_scan_point(Point&) {return false;}
 };
 class AggregateCursor {
  public:
