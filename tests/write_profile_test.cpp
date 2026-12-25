@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <filesystem>
 #include <thread>
 #include <unistd.h>
@@ -124,12 +125,28 @@ int main() {
   }
   {
     auto task_count=[](){return std::distance(fs::directory_iterator("/proc/self/task"),fs::directory_iterator{});};
+    // A joined thread can still have a /proc entry while the kernel finishes
+    // teardown. Establish a clean baseline before measuring the new pool.
+    auto wait_for_main_thread = [&] {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while (task_count() != 1) {
+        assert(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    };
+    wait_for_main_thread();
     Options o=options;o.reuse_install_workers=true;o.group_commit=false;auto db=DB::open((root/"pool-lifetime").string(),o);auto before=task_count();
     assert(db->write_batch({{1,1,1},{1,2,2}},WriteOptions{true})==1);
     assert(db->metrics().write_profile.install_pool_start.count==0);
     std::vector<Point> points;for(uint64_t id=2;id<=65;++id)points.push_back({id,1,double(id)});
     assert(db->write_batch(points,WriteOptions{true})==2);assert(db->metrics().write_profile.install_pool_start.count==1);
-    assert(task_count()==before+3);auto cursor=db->scan({1},0,3);db.reset();assert(task_count()<=before);Point point;assert(cursor->next(point));cursor->close();
+    assert(task_count()==before+3);
+    auto cursor=db->scan({1},0,3);
+    db.reset();
+    wait_for_main_thread();
+    Point point;
+    assert(cursor->next(point));
+    cursor->close();
   }
   Options disabled=options;disabled.write_profiling=false;
   {
