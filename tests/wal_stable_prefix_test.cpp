@@ -98,12 +98,12 @@ void check_retention(const fs::path& dir,bool pipeline,bool io_failure) {
  assert(fs::file_size(dir/"WAL")==28);
 }
 
-// The incoming batch cannot fit until the running flush releases its input.
-// Its WAL suffix should stay in the active generation, ready for more writes.
-void check_dense_flush(const fs::path& dir) {
- Options options;
+// Hold the first checkpoint while a second generation accumulates. With a
+// smaller point budget the last batch has to wait for the frozen input.
+void check_dense_flush(const fs::path& dir, Options options, size_t count,
+                       size_t frozen_batches, size_t suffix_batches) {
  auto db=DB::open(dir.string(),options);
- constexpr size_t count=150000;
+ const size_t total_batches=frozen_batches+suffix_batches;
  std::vector<Point> batch(count);
  auto write_batch=[&](size_t index) {
   for(size_t i=0;i<count;++i)
@@ -112,27 +112,37 @@ void check_dense_flush(const fs::path& dir) {
  };
  {
   Pause frozen("EARLY_FLUSH");
-  for(size_t i=0;i<7;++i)write_batch(i);
-  assert(db->metrics().active_points==7*count);
-  write_batch(7);
+  for(size_t i=0;i<frozen_batches-1;++i)write_batch(i);
+  assert(db->metrics().active_points==(frozen_batches-1)*count);
+  write_batch(frozen_batches-1);
   frozen.wait();
-  assert(db->metrics().frozen_points==8*count);
-  for(size_t i=8;i<13;++i)write_batch(i);
-  std::thread blocked([&]{write_batch(13);});
-  for(int i=0;i<5000&&!db->metrics().write_backpressure_events;++i)
-   std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  assert(db->metrics().write_backpressure_events>0);
-  frozen.release();
-  blocked.join();
+  assert(db->metrics().frozen_points==frozen_batches*count);
+  for(size_t i=frozen_batches;i<total_batches-1;++i)write_batch(i);
+  if(total_batches*count>options.max_buffer_points){
+   std::thread blocked([&]{write_batch(total_batches-1);});
+   for(int i=0;i<5000&&!db->metrics().write_backpressure_events;++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+   assert(db->metrics().write_backpressure_events>0);
+   frozen.release();
+   blocked.join();
+  }else{
+   write_batch(total_batches-1);
+   assert(db->metrics().buffered_points==total_batches*count);
+   frozen.release();
+   // Keep the pause descriptors open until the worker consumes the signal.
+   for(int i=0;i<5000&&!db->metrics().completed_checkpoints;++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+   assert(db->metrics().completed_checkpoints==1);
+  }
  }
- assert(db->metrics().active_points==6*count);
+ assert(db->metrics().active_points==suffix_batches*count);
  db.reset();
  db=DB::open(dir.string(),options);
- assert(db->recovery_stats().checkpoint_version==8);
- assert(db->recovery_stats().replayed_transactions==6);
- auto cursor=db->scan({7},0,14*count);
+ assert(db->recovery_stats().checkpoint_version==frozen_batches);
+ assert(db->recovery_stats().replayed_transactions==suffix_batches);
+ auto cursor=db->scan({7},0,total_batches*count);
  Point point;
- for(size_t i=0;i<14*count;++i)
+ for(size_t i=0;i<total_batches*count;++i)
   assert(cursor->next(point) && point.timestamp==int64_t(i) && point.value==double(i/count));
  assert(!cursor->next(point));
 }
@@ -196,7 +206,11 @@ int main() {
  alarm(90);
  auto base=fs::temp_directory_path()/("tsdb-wal-stable-prefix-"+std::to_string(getpid()));
  assert(fs::create_directory(base));
- check_dense_flush(base/"dense");
+ Options smaller;
+ smaller.max_buffer_points=2*Options::default_flush_points;
+ check_dense_flush(base/"dense",smaller,150000,8,6);
+ // At the ordinary batch limit, nine full batches fit in half the buffer.
+ check_dense_flush(base/"overlap",Options{},160000,9,8);
  for(bool pipeline : {false,true})for(bool appended : {false,true})
   check_prefix(base/(std::to_string(pipeline)+"-"+std::to_string(appended)),pipeline,appended);
  for(bool pipeline : {false,true})for(bool failure : {false,true})

@@ -28,9 +28,10 @@ struct Options {
   // Vector and PointSpan writes use direct segment ingestion from this size.
   static constexpr size_t bulk_threshold_points = 160001;
   size_t max_memory_bytes = 448 * 1024 * 1024;
-  // Leave room for a second generation while the first one is being flushed.
+  // Allow two overlapping generations. The pending flush byte limit and
+  // the overall memory budget may require an earlier checkpoint.
   static constexpr size_t default_flush_points = 1048576;
-  size_t max_buffer_points = 2 * default_flush_points;
+  size_t max_buffer_points = 3 * default_flush_points;
   size_t flush_points = default_flush_points;
   size_t max_frozen_generations = 3;
   size_t max_pending_flush_bytes = 192 * 1024 * 1024;

@@ -9,6 +9,20 @@ constexpr size_t dense_batch_points = 150000;
 constexpr size_t install_point_bytes = 48;
 constexpr size_t range_bytes = sizeof(InstallRange);
 
+// A large ordinary request commits alone. With room for two larger
+// generations, keep the target near half the buffer and align to a batch.
+// Preserve explicit targets and the denser policy for smaller buffers.
+size_t generation_target(size_t base, size_t capacity, size_t points) {
+ if (base != Options::default_flush_points) return base;
+ if (capacity >= 3 * base) {
+  const size_t target = base + base / 2;
+  if (points > max_group_points)
+   return (target / points) * points;
+  return target;
+ }
+ return points >= dense_batch_points ? base + base / 8 : base;
+}
+
 // Check the configured limits for an empty generation. Transient pressure
 // from other writes is handled by the normal admission and checkpoint logic.
 bool fits_ordinary_batch(const DB::State& state, size_t points, size_t series_count) {
@@ -463,10 +477,7 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
   }
   watermark_reserved=true;
   if(single_sync_pipeline){group.completion=std::make_shared<CommitCompletion>();group.completion->charge.acquire(memory,sizeof(CommitCompletion)+64);group.completion->remaining=count;for(size_t i=0;i<count;++i)requests[i]->release_signal.completion=group.completion;}
-  // Large ordinary batches benefit from denser blocks. Respect a custom
-  // flush target and keep the same hard limit across active and frozen data.
-  const bool dense = reserved_points >= dense_batch_points && flush_points == Options::default_flush_points;
-  const size_t freeze_limit = dense ? std::min(budget->maximum, flush_points + flush_points/8) : flush_points;
+  const size_t freeze_limit = generation_target(flush_points, budget->maximum, reserved_points);
   bool freeze_after_commit = background_maintenance &&
       series->points.load(std::memory_order_relaxed) + reserved_points >= freeze_limit;
 #if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
