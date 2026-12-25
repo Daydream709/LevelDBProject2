@@ -1,4 +1,5 @@
 #include "state.hpp"
+#include <cerrno>
 
 namespace tsdb {
 using namespace internal;
@@ -484,6 +485,10 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
   const size_t freeze_limit = dense ? std::min(budget->maximum, flush_points + flush_points/8) : flush_points;
   bool freeze_after_commit = background_maintenance &&
       series->points.load(std::memory_order_relaxed) + reserved_points >= freeze_limit;
+#if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
+  // Start writing large asynchronous frames back while the generation fills.
+  const bool start_writeback = background_maintenance && !requests[0]->sync && reserved_points > max_group_points;
+#endif
   std::shared_ptr<Series> next_active;if(freeze_after_commit||(single_sync_pipeline&&background_maintenance&&reserved_points)){next_active=std::make_shared<Series>(budget,memory);frozen.reserve(frozen.size()+1);}
   auto memory_prepare_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
   std::array<size_t, series_shards> shard_points{};
@@ -584,6 +589,12 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
     auto wal_lock_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};std::unique_lock<std::mutex> wal_lock(wal_mu);if(write_profiling)record_write_stage(&WriteProfileMetrics::wal_lock_wait,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-wal_lock_start).count()));
     if(single_sync_pipeline&&group.wal_generation!=wal_generation)fail("WAL generation changed while commit was pending");
     append_wal_group(fd,group,direct_wal,wal_write_attempted,wal_write_elapsed);
+#if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
+    // A hint only. Rotation still synchronizes the committed WAL prefix and tail.
+    if (start_writeback && ::sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE) < 0 &&
+        (errno == EIO || errno == ENOSPC))
+     sysfail("start WAL writeback");
+#endif
     std::unique_lock<std::mutex> sync_lock(wal_sync_mu,std::defer_lock);
     if(single_sync_pipeline){struct stat st;if(fstat(fd,&st)<0)sysfail("stat WAL after append");group.wal_end=st.st_size;}
     if(single_sync_pipeline&&requests[0]->sync&&requests[0]->type==1&&requests[0]->point_count){
