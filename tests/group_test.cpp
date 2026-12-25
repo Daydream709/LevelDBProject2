@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -60,8 +61,62 @@ static void check_payload_ranges(const fs::path& dir) {
  check();
 }
 
+// Exercise regular rows, a repeated ID in the first row, a late pattern
+// change and an all-distinct batch. All timestamps are globally unique so
+// the input is also the expected scan ordering.
+static void check_batch_index(const fs::path& dir) {
+ Options options;
+ options.background_maintenance = false;
+ options.time_window_ticks = 100;
+ auto db = DB::open(dir.string(), options);
+ std::vector<Point> expected;
+ std::vector<uint64_t> ids{0, 33, UINT64_MAX};
+ int64_t time = -2000;
+ Version version = 0;
+ auto submit = [&](const std::vector<uint64_t>& row, size_t count, bool change_last) {
+  std::vector<Point> batch;
+  for (size_t i = 0; i < count; ++i, ++time)
+   batch.push_back({row[i % row.size()], time, double(time)});
+  if (change_last) batch.back().series_id = row.front();
+  auto invalid = batch;
+  invalid.back() = invalid.front();
+  bool rejected = false;
+  try {
+   db->write_batch(invalid);
+  } catch (const std::runtime_error& error) {
+   rejected = std::string(error.what()).find("timestamp order") != std::string::npos;
+  }
+  assert(rejected);
+  ++version;
+  assert(db->write_batch(batch) == version);
+  expected.insert(expected.end(), batch.begin(), batch.end());
+ };
+ submit(ids, 1024, false);
+ submit({0, 33, UINT64_MAX, 33}, 2049, false);
+ submit(ids, 1025, true);
+ std::vector<uint64_t> distinct;
+ for (uint64_t i = 100; i < 8293; ++i) distinct.push_back(i);
+ submit(distinct, distinct.size(), false);
+ ids.insert(ids.end(), distinct.begin(), distinct.end());
+ auto check = [&] {
+  auto cursor = db->scan(ids, -2000, time);
+  Point point;
+  for (const auto& p : expected) {
+   assert(cursor->next(point) && point.series_id == p.series_id);
+   assert(point.timestamp == p.timestamp && point.value == p.value);
+  }
+  assert(!cursor->next(point));
+ };
+ check();
+ db.reset();
+ db = DB::open(dir.string(), options);
+ assert(db->recovery_stats().replayed_transactions == version);
+ check();
+}
+
 int main(){alarm(90);auto base=fs::temp_directory_path()/("tsdb-group-"+std::to_string(getpid()));fs::remove_all(base);fs::create_directory(base);
  check_payload_ranges(base/"payload-ranges");
+ check_batch_index(base/"batch-index");
  for(int scenario=0;scenario<2;++scenario){auto dir=base/std::to_string(scenario);Options options;options.background_maintenance=false;options.group_commit_wait_us=1000;auto db=DB::open(dir.string(),options);int notify[2],resume[2];assert(pipe(notify)==0&&pipe(resume)==0);auto a=std::to_string(notify[1]),b=std::to_string(resume[0]);setenv("TSDB_TEST_GROUP_NOTIFY_FD",a.c_str(),1);setenv("TSDB_TEST_GROUP_RESUME_FD",b.c_str(),1);if(scenario)setenv("TSDB_TEST_FAIL_MULTI_SYNC","1",1);
   Version first=0;std::thread leader([&]{first=db->put({1,0,1}, tsdb::WriteOptions{true});});char c;assert(read(notify[0],&c,1)==1);std::array<Version,5> versions{};std::array<bool,5> errors{};std::vector<std::thread> waiters;
   if(!scenario){

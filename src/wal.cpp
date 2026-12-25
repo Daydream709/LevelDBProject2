@@ -21,6 +21,84 @@ bool fits_ordinary_batch(const DB::State& state, size_t points, size_t series_co
         pending + staging + wal + series_count * WatermarkCache::entry_charge <= state.memory->maximum;
 }
 
+// Store one-based indices so all series IDs, including zero, are usable.
+class BatchIndex {
+ std::vector<uint32_t> slots;
+ std::vector<BatchSeries>& entries;
+
+ size_t find(uint64_t id) const {
+  uint64_t hash = (id ^ (id >> 33)) * 0xff51afd7ed558ccdULL;
+  size_t pos = (hash ^ (hash >> 33)) & (slots.size() - 1);
+  while (slots[pos] && entries[slots[pos] - 1].id != id)
+   pos = (pos + 1) & (slots.size() - 1);
+  return pos;
+ }
+
+ public:
+ BatchIndex(std::vector<BatchSeries>& series, size_t count) : entries(series) {
+  size_t capacity = 1;
+  while (capacity < count * 2) capacity *= 2;
+  slots.resize(capacity);
+ }
+
+ uint32_t add(const Point& point) {
+  auto& slot = slots[find(point.series_id)];
+  if (!slot) {
+   entries.push_back({point.series_id, point.timestamp, point.timestamp, 1});
+   slot = uint32_t(entries.size());
+  } else {
+   auto& entry = entries[slot - 1];
+   if (point.timestamp <= entry.last) fail("timestamp order or expiration violation");
+   entry.last = point.timestamp;
+   ++entry.payload_count;
+  }
+  return slot - 1;
+ }
+};
+
+// A full ID check and unique first period are required before grouping
+// columns independently. The final period may be incomplete.
+size_t batch_period(const Point* points, size_t count, std::vector<BatchSeries>& entries) {
+ size_t stride = 1;
+ while (stride < count && points[stride].series_id != points[0].series_id) ++stride;
+ if (stride > count / 2) return 0;
+ for (size_t i = stride; i < count; ++i) {
+  if (points[i].series_id != points[i - stride].series_id) return 0;
+  if (points[i].timestamp <= points[i - stride].timestamp)
+   fail("timestamp order or expiration violation");
+ }
+ BatchIndex index(entries, stride);
+ for (size_t i = 0; i < stride; ++i) {
+  if (index.add(points[i]) != i) {
+   entries.clear();
+   return 0;
+  }
+ }
+ const size_t rows = count / stride;
+ const size_t extra = count % stride;
+ for (size_t i = 0; i < stride; ++i) {
+  auto& entry = entries[i];
+  entry.payload_count = rows + (i < extra);
+  entry.last = points[i + (entry.payload_count - 1) * stride].timestamp;
+ }
+ return stride;
+}
+
+void encode_payload_point(uint8_t* out, const Point& point) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+ std::memcpy(out, &point.series_id, 8);
+ std::memcpy(out + 8, &point.timestamp, 8);
+ std::memcpy(out + 16, &point.value, 8);
+#else
+ uint64_t time, value;
+ std::memcpy(&time, &point.timestamp, 8);
+ std::memcpy(&value, &point.value, 8);
+ put64(out, point.series_id);
+ put64(out + 8, time);
+ put64(out + 16, value);
+#endif
+}
+
 struct BorrowedBatch final : PointSource {
  PointSpan remaining;
  explicit BorrowedBatch(PointSpan span):remaining(span){}
@@ -98,12 +176,16 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
  try {
   if(type==1){
    request.batch_series.reserve(weight);
-   std::unordered_map<uint64_t,size_t> positions;positions.reserve(weight);
    bool group_payload=false;if(weight>=1024&&weight>1)for(size_t i=1;i<weight;++i)if(points[i].series_id!=points[0].series_id){group_payload=true;break;}
    if(group_payload){
-    std::vector<uint32_t> point_series;point_series.reserve(weight);
+    std::vector<uint32_t> point_series;
     auto group_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-    for(size_t point_index=0;point_index<weight;++point_index){const auto& p=points[point_index];auto inserted=positions.emplace(p.series_id,request.batch_series.size());if(inserted.second)request.batch_series.push_back({p.series_id,p.timestamp,p.timestamp});else{auto& series=request.batch_series[inserted.first->second];if(p.timestamp<=series.last)fail("timestamp order or expiration violation");series.last=p.timestamp;}auto& series=request.batch_series[inserted.first->second];++series.payload_count;point_series.push_back(uint32_t(inserted.first->second));}
+    const size_t stride = batch_period(points, weight, request.batch_series);
+    if (!stride) {
+     BatchIndex index(request.batch_series, weight);
+     point_series.reserve(weight);
+     for (size_t i = 0; i < weight; ++i) point_series.push_back(index.add(points[i]));
+    }
     if(write_profiling)record_write_stage(&WriteProfileMetrics::request_group_and_validate,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-group_start).count()));
     request.grouped_payload = true;
     std::array<size_t, series_shards> cursor{};
@@ -122,9 +204,25 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
     }
     request.payload.resize(weight*24);
     auto encode_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-    for(size_t point_index=0;point_index<weight;++point_index){const auto& p=points[point_index];auto& series=request.batch_series[point_series[point_index]];size_t offset=series.payload_cursor;uint64_t t,v;std::memcpy(&t,&p.timestamp,8);std::memcpy(&v,&p.value,8);put64(request.payload.data()+offset,p.series_id);put64(request.payload.data()+offset+8,t);put64(request.payload.data()+offset+16,v);series.payload_cursor+=24;}
+    auto encode_point = [&](const Point& point, BatchSeries& entry) {
+     encode_payload_point(request.payload.data() + entry.payload_cursor, point);
+     entry.payload_cursor += 24;
+    };
+    if (stride) {
+     constexpr size_t columns = 16;
+     for (size_t begin = 0; begin < stride; begin += columns) {
+      const size_t end = std::min(stride, begin + columns);
+      for (size_t base = 0; base < weight; base += stride)
+       for (size_t i = begin; i < end && base + i < weight; ++i)
+        encode_point(points[base + i], request.batch_series[i]);
+     }
+    } else {
+     for (size_t i = 0; i < weight; ++i)
+      encode_point(points[i], request.batch_series[point_series[i]]);
+    }
     if(write_profiling)record_write_stage(&WriteProfileMetrics::request_payload_encode,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-encode_start).count()));
    }else{
+    std::unordered_map<uint64_t,size_t> positions;positions.reserve(weight);
     auto fused_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     request.payload.reserve(weight*24);
     std::array<uint8_t,24> encoded;
