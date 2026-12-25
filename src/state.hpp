@@ -148,6 +148,36 @@ struct SegmentDirectory {
                   const std::shared_ptr<MemoryBudget>& memory,size_t trigger,bool has_cutoff,int64_t cutoff);
 };
 
+// Check the ID sequence, including a partial last row. Callers also
+// check that the first row is unique before consuming independent columns.
+// Streaming chunks validate timestamps against their open tails instead.
+inline size_t interleaved_stride(const Point* points, size_t count, size_t limit,
+                                 bool check_timestamps) {
+ limit = std::min(limit, count / 2);
+ size_t stride = 1;
+ while (stride <= limit && points[stride].series_id != points[0].series_id) ++stride;
+ if (stride > limit) return 0;
+ for (size_t i = stride; i < count; ++i) {
+  if (points[i].series_id != points[i - stride].series_id) return 0;
+  if (check_timestamps && points[i].timestamp <= points[i - stride].timestamp)
+   fail("timestamp order or expiration violation");
+ }
+ return stride;
+}
+
+// A borrowed span is one complete transaction. Only a stream may
+// invalidate its previous chunk or supply another row for an open tail.
+struct BulkInput {
+ PointSpan span;
+ PointSource* stream;
+ PointSpan next_chunk() {
+  if (stream) return stream->next_chunk();
+  auto chunk = span;
+  span = {nullptr, 0};
+  return chunk;
+ }
+};
+
 struct BatchSeries {uint64_t id;int64_t first,last;size_t payload_count=0,payload_cursor=0;};
 constexpr size_t bulk_inline_limit = 512 * 1024;
 struct Ingest {
@@ -188,7 +218,7 @@ struct DB::State {
   for(const auto& ingest:pending_ingests)count+=ingest->directory->count(id);
   return count;
  }
- Version commit_bulk(PointSource&,bool sync,uint64_t wait_us);
+ Version commit_bulk(BulkInput&,bool sync,uint64_t wait_us);
  void replay_bulk(Version version,const std::vector<uint8_t>& payload);
  std::mutex mu; std::mutex flush_mu,checkpoint_mu,compaction_mu,wal_mu,wal_sync_mu; std::condition_variable background_cv,compaction_cv,commit_cv,maintenance_cv;
  std::mutex query_mu;size_t active_queries=0,active_query_series=0,active_query_heads=0,max_active_queries=0,max_query_series=0,max_active_query_series=0,max_active_query_heads=0;

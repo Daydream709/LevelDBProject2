@@ -232,15 +232,32 @@ struct Tail {
 };
 
 struct Job {
+ // Every input row up to header.meta.count is filled before encoding.
+ // Avoid clearing all 256 items for jobs containing only a short tail.
+ Job() noexcept {}
  Header header;
  std::array<Item, Segment::block_points> items;
  std::vector<uint8_t> bytes;
+ const Point* column = nullptr;
+ size_t stride = 0;
 
  void run() {
   const size_t count = header.meta.count;
-  bytes = encode_gorilla_block(items.data(), count);
+  // Each worker repeatedly gathers a short column in its own scratch block.
+  std::array<Item, Segment::block_points> scratch;
+  const Item* data = items.data();
+  if (column) {
+   data = scratch.data();
+   for (size_t i = 0; i < count; ++i) {
+    const Point& point = column[i * stride];
+    scratch[i] = {point.timestamp, point.value, header.meta.max_version};
+   }
+  }
+  // Release an undersized buffer before growth to stay within job_bytes.
+  if (bytes.capacity() < gorilla_capacity(count)) std::vector<uint8_t>().swap(bytes);
+  encode_gorilla_block(data, count, bytes);
   const uint64_t split = header.meta.offset;
-  header = summarize(header.window, header.id, items.data(), count, bytes.size());
+  header = summarize(header.window, header.id, data, count, bytes.size());
   header.meta.offset = split;
  }
 };
@@ -261,7 +278,8 @@ class Builder {
  std::pmr::vector<Block> blocks_;
  std::unique_ptr<Runs> runs_;
  BulkBuildStats stats_;
- std::vector<Job> jobs_;
+ std::vector<Job> jobs_, previous_;
+ size_t ready_ = 0;
  size_t queued_ = 0;
  size_t input_points_ = 0;
  std::vector<Bucket> table_;
@@ -271,10 +289,11 @@ class Builder {
   {
    // Includes input ownership, the encoder's maximum vector capacity,
    // allocator overhead and the temporary column overshoot.
-   constexpr size_t job_bytes = sizeof(Job) + Segment::max_block_bytes + 64;
-   size_t jobs = std::min<size_t>(384, available_ / 8 / job_bytes);
+   constexpr size_t job_bytes = sizeof(Job) + gorilla_capacity(Segment::block_points) + 64;
+   size_t jobs = std::min<size_t>(384, available_ / 16 / job_bytes);
    if (jobs >= 32) {
-    available_ -= jobs * job_bytes;
+    available_ -= 2 * jobs * job_bytes;
+    previous_.resize(jobs);
     jobs_.resize(jobs);
    }
   }
@@ -285,10 +304,15 @@ class Builder {
   while (capacity * per_row > available_ / 4) capacity /= 2;
   input_points_ = std::min(input_points_, capacity);
   available_ -= capacity * per_row;
-  table_.resize(capacity * 2);
-  slots_.resize(capacity);
-  order_.resize(capacity);
-  rows_.resize(capacity);
+ }
+ void prepare_buckets() {
+  // Release the period probe before allocating the full fallback index.
+  std::vector<Bucket>().swap(table_);
+  std::vector<uint32_t>().swap(order_);
+  table_.resize(input_points_ * 2);
+  slots_.resize(input_points_);
+  order_.resize(input_points_);
+  rows_.resize(input_points_);
  }
 
  void sort_blocks() {
@@ -315,32 +339,20 @@ class Builder {
    blocks_.emplace_back(h, bytes, blocks_pool_);
   }
  }
+ void collect() {
+  for (size_t i = 0; i < ready_; ++i) {
+   save(previous_[i].header, previous_[i].bytes);
+  }
+  ready_ = 0;
+ }
  void drain_jobs() {
   if (!queued_) return;
-  if (queued_ < 32) {
-   for (size_t i = 0; i < queued_; ++i) jobs_[i].run();
-  } else {
-   auto& pool = state_.install_pool;
-   if (!pool.started()) pool.start();
-   std::atomic<size_t> next{0};
-   // The FIFO barrier excludes ordinary installation. The submitting thread
-   // and all three reusable workers claim disjoint groups of blocks.
-   auto encode = [&] {
-    for (;;) {
-     size_t begin = next.fetch_add(16, std::memory_order_relaxed);
-     if (begin >= queued_) return;
-     size_t end = std::min(queued_, begin + 16);
-     for (size_t i = begin; i < end; ++i) jobs_[i].run();
-    }
-   };
-   pool.run(&encode, [](void* context, size_t, size_t) {
-    (*static_cast<decltype(encode)*>(context))();
-   });
-  }
-  for (size_t i = 0; i < queued_; ++i) {
-   save(jobs_[i].header, jobs_[i].bytes);
-   std::vector<uint8_t>().swap(jobs_[i].bytes);
-  }
+  // The FIFO barrier excludes ordinary installation. The caller alone
+  // touches the transaction's memory pools and spill file during collect.
+  state_.install_pool.run_blocks(queued_, [&](size_t i) { jobs_[i].run(); },
+                                 [&] { collect(); });
+  previous_.swap(jobs_);
+  ready_ = queued_;
   queued_ = 0;
  }
  void encode(uint64_t id, Tail& tail, bool split) {
@@ -453,13 +465,47 @@ class Builder {
    entry.count = 0;
   }
  }
- bool transpose(const Point* input, size_t count) {
-  size_t stride = 1;
-  while (stride < count && input[stride].series_id != input[0].series_id) ++stride;
-  if (stride > count / 2) return false;
-  for (size_t i = stride; i < count; ++i)
-   if (input[i].series_id != input[i - stride].series_id) return false;
-
+ // For a complete borrowed batch the final partial block of each
+ // series is already known. Workers can gather columns while encoding.
+ void encode_columns(const Point* input, size_t count, size_t stride) {
+  for (size_t column = 0; column < stride; ++column) {
+   const size_t rows = 1 + (count - 1 - column) / stride;
+   const auto id = input[column].series_id;
+   sink_.first(id, input[column].timestamp);
+   size_t row = 0;
+   while (row < rows) {
+    const Point* first = input + column + row * stride;
+    const int64_t window = window_id(first->timestamp, state_.time_window_ticks);
+    const int64_t end = window_end(window);
+    size_t n = std::min(rows - row, Segment::block_points);
+    if (first[(n - 1) * stride].timestamp > end) {
+     n = 1;
+     while (row + n < rows && n < Segment::block_points && first[n * stride].timestamp <= end)
+      ++n;
+    }
+    auto& job = jobs_[queued_++];
+    job.header = {window, id, {}};
+    job.header.meta.count = uint32_t(n);
+    job.header.meta.max_version = version_;
+    job.column = first;
+    job.stride = stride;
+    if (queued_ == jobs_.size()) drain_jobs();
+    row += n;
+   }
+   sink_.last(id, input[column + (rows - 1) * stride].timestamp);
+  }
+ }
+ bool transpose(const Point* input, size_t count, bool complete = false) {
+  const size_t stride = interleaved_stride(input, count, input_points_, complete);
+  if (!stride) return false;
+  // The full fallback index is already budgeted. For a complete batch
+  // allocate only the small table needed to check the first period.
+  if (complete) {
+   size_t capacity = 1;
+   while (capacity < stride) capacity *= 2;
+   table_.resize(capacity * 2);
+   order_.resize(capacity);
+  }
   // A repeated ID within the first period would cause the corresponding
   // columns to reorder points from that series. Fall back before consuming it.
   size_t distinct = 0;
@@ -472,6 +518,10 @@ class Builder {
   }
   for (size_t i = 0; i < distinct; ++i) table_[order_[i]].count = 0;
   if (distinct != stride) return false;
+  if (complete) {
+   encode_columns(input, count, stride);
+   return true;
+  }
   if (stride == 1) {
    group(input[0].series_id, count, [&](size_t i) -> const Point& { return input[i]; });
    return true;
@@ -514,6 +564,7 @@ class Builder {
   }
   tails_.clear();
   drain_jobs();
+  collect();
   Output output(sink_);
   if (!runs_) {
    sort_blocks();
@@ -539,7 +590,7 @@ class Builder {
        tails_pool_(available_, 64 * 1024), blocks_pool_(available_, 0),
        tails_(&tails_pool_), blocks_(&blocks_pool_) {}
 
- BulkBuildStats consume(PointSource& source) {
+ BulkBuildStats consume(BulkInput& source) {
   prepare();
   for (;;) {
    auto chunk = source.next_chunk();
@@ -547,7 +598,10 @@ class Builder {
    if (!chunk.data || chunk.size > std::numeric_limits<size_t>::max() / sizeof(Point) ||
        chunk.size > std::numeric_limits<uint64_t>::max() - stats_.points)
     fail("invalid bulk input span");
-   process(chunk.data, chunk.size);
+   if (source.stream || jobs_.empty() || !transpose(chunk.data, chunk.size, true)) {
+    if (rows_.empty()) prepare_buckets();
+    process(chunk.data, chunk.size);
+   }
    stats_.points += chunk.size;
   }
   finish();
@@ -557,7 +611,7 @@ class Builder {
 
 } // namespace
 
-BulkBuildStats build_bulk(DB::State& state, PointSource& source, Version version, BulkSink& sink) {
+BulkBuildStats build_bulk(DB::State& state, BulkInput& source, Version version, BulkSink& sink) {
  // Leave room for the writer and publication metadata. Shrink the builder
  // under pressure from concurrent queries before evicting the shared cache.
  if (state.bulk_workspace_bytes < 13 * mib) fail("insufficient bulk workspace");

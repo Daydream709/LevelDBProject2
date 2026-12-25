@@ -238,7 +238,7 @@ std::vector<WindowRef> DB::State::query_windows(int64_t first,int64_t last) cons
  return windows;
 }
 
-Version DB::State::commit_bulk(PointSource& source,bool sync,uint64_t wait_us) {
+Version DB::State::commit_bulk(BulkInput& source,bool sync,uint64_t wait_us) {
  Version next;
  {
   std::lock_guard<std::mutex> lock(mu);

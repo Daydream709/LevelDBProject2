@@ -161,6 +161,8 @@ class SegmentWriter {
   series_.back().high=last;
  }
  void append_encoded(uint64_t id,SegmentBlock block,const uint8_t* payload,Version minimum_version){
+  // A preceding series may have used the point merge for expiration.
+  if (pending_count_) flush_block();
   if(!minimum_version||minimum_version>block.max_version)fail("invalid encoded block version");
   if(!block.count||block.count>Segment::block_points||block.payload>Segment::max_block_bytes-4||
      block.first>block.last||!block.max_version||window_id(block.first,state_.time_window_ticks)!=window_||
@@ -329,6 +331,65 @@ struct FlushBlock {
  }
 };
 
+// Bulk L0 files often contain one short fragment per series. Assemble
+// consecutive fragments before dispatch and publish blocks in series order.
+class CompactionBlocks {
+ static constexpr size_t capacity = 512;
+ static constexpr size_t workspace = capacity *
+   (sizeof(FlushBlock) + Segment::block_points * sizeof(Item) +
+    gorilla_capacity(Segment::block_points) + 64);
+ MemoryCharge charge_;
+ std::vector<FlushBlock> jobs_;
+ size_t queued_ = 0;
+ InstallWorkerPool pool_;
+ State& state_;
+
+ public:
+ explicit CompactionBlocks(State& state) : state_(state) {}
+
+ void prepare() {
+  auto& memory = state_.memory;
+  if (workspace <= memory->maximum / 32 &&
+      memory->used.load(std::memory_order_relaxed) < memory->maximum / 2 &&
+      charge_.try_acquire(memory, workspace)) {
+   jobs_.resize(capacity);
+  }
+ }
+ bool enabled() const { return !jobs_.empty(); }
+
+ template<class Emit>
+ void drain(Emit emit) {
+  if (!queued_) return;
+  profile_call(state_, true, GorillaEncode, [&] {
+   pool_.run_blocks(queued_, [&](size_t i) { jobs_[i].encode(); }, [] {});
+  });
+  for (size_t i = 0; i < queued_; ++i) emit(jobs_[i]);
+  queued_ = 0;
+ }
+
+ template<class Emit>
+ void append(uint64_t id, const Item* items, size_t count, Emit emit) {
+  while (count) {
+   if (!queued_ || jobs_[queued_ - 1].id != id ||
+       jobs_[queued_ - 1].index.count == Segment::block_points) {
+    if (queued_ == capacity) drain(emit);
+    auto& block = jobs_[queued_++];
+    block.id = id;
+    block.joined.clear();
+    block.joined.reserve(Segment::block_points);
+    block.bytes.reserve(gorilla_capacity(Segment::block_points));
+   }
+   auto& block = jobs_[queued_ - 1];
+   const size_t n = std::min(count, Segment::block_points - block.joined.size());
+   block.joined.insert(block.joined.end(), items, items + n);
+   block.items = block.joined.data();
+   block.index.count = uint32_t(block.joined.size());
+   items += n;
+   count -= n;
+  }
+ }
+};
+
 template<class Emit>
 void encode_frozen(State& state,std::vector<FlushCursor>& heap,bool has_cutoff,int64_t cutoff,
                    uint64_t& expired,Emit emit) {
@@ -342,30 +403,9 @@ void encode_frozen(State& state,std::vector<FlushCursor>& heap,bool has_cutoff,i
  };
  auto drain=[&]{
   if(!queued)return;
-  auto encode=[&]{
-   if(queued<32){
-    write_previous();
-    for(size_t i=0;i<queued;++i)jobs[i].encode();
-    return;
-   }
-   if(!pool.started())pool.start();
-   std::atomic<size_t> next{0};
-   // The checkpoint caller is the only writer. Workers encode the next
-   // group while it drains the previous group, then the caller helps.
-   auto work=[&](bool caller){
-    if(caller)write_previous();
-    for(;;){
-     size_t begin=next.fetch_add(16,std::memory_order_relaxed);
-     if(begin>=queued)return;
-     size_t end=std::min(begin+16,queued);
-     for(size_t i=begin;i<end;++i)jobs[i].encode();
-    }
-   };
-   pool.run(&work,[](void* context,size_t index,size_t count){
-    (*static_cast<decltype(work)*>(context))(index+1==count);
-   });
-  };
-  profile_call(state,false,GorillaEncode,encode);
+  profile_call(state, false, GorillaEncode, [&] {
+   pool.run_blocks(queued, [&](size_t i) { jobs[i].encode(); }, write_previous);
+  });
   previous.swap(jobs);
   ready=queued;
   queued=0;
@@ -603,6 +643,24 @@ bool compact_once(State& s){
     }
     while(first<files.size()&&files[first].level==level)++first;
    }
+   // When the producer runs ahead of compaction, the smallest L0
+   // files may come from distant transactions. Prefer an adjacent group
+   // of full fan-in when it fits the same input budget.
+   if (source_level == 0 && candidates.size() == 8 && files.size() > 8 && files[8].level == 0) {
+    std::partial_sort(files.begin(), files.begin() + 8, files.end(), [](const auto& a, const auto& b) {
+     if (a.level != b.level) return a.level < b.level;
+     return a.segment->file_id < b.segment->file_id;
+    });
+    size_t remaining = s.compaction_max_input_bytes;
+    size_t count = 0;
+    while (count < 8) {
+     const auto& segment = *files[count].segment;
+     if (segment.min_version != segment.max_version || segment.file_bytes > remaining) break;
+     remaining -= segment.file_bytes;
+     ++count;
+    }
+    if (count == 8) candidates.assign(files.begin(), files.begin() + 8);
+   }
    if(candidates.empty()){
     candidates.assign(files.begin(),files.begin()+2);
     source_level=candidates.back().level;
@@ -650,15 +708,33 @@ bool compact_once(State& s){
   }
   struct IndexCursor{size_t source=0,index=0;std::pair<uint64_t,SegmentEntry> value;};auto index_greater=[](const IndexCursor& a,const IndexCursor& b){return a.value.first>b.value.first;};std::vector<IndexCursor> index_heap;index_heap.reserve(inputs.size());for(size_t i=0;i<inputs.size();++i)if(inputs[i].segment->series_count)index_heap.push_back({i,0,inputs[i].segment->read_series_index(0)});std::make_heap(index_heap.begin(),index_heap.end(),index_greater);
   std::unique_ptr<SegmentWriter> writer;
-  auto append_output=[&](uint64_t id,const Item& item){
-   if(!writer)writer=std::make_unique<SegmentWriter>(s,selected_window,output_level,true,output_target);
-   writer->append(id,item);
-   // A partially filled block is estimated at its raw size. Leave room
-   // for the last output even if that estimate exceeds the byte target.
-   if(outputs.size()+2<inputs.size()&&writer->should_roll()){
+  CompactionBlocks blocks(s);
+  if (source_level == 0 && !expiration_cleanup && input_bytes >= 1024 * 1024 &&
+      std::all_of(inputs.begin(), inputs.end(), [](const auto& input) {
+       return input.segment->min_version == input.segment->max_version;
+      })) {
+   blocks.prepare();
+  }
+  auto ensure_writer = [&] {
+   if (!writer) writer = std::make_unique<SegmentWriter>(s, selected_window, output_level, true, output_target);
+  };
+  auto roll = [&] {
+   // Keep at least one fewer output than inputs, even if the estimate
+   // for a partial block pushes the writer over its target.
+   if (outputs.size() + 2 < inputs.size() && writer->should_roll()) {
     outputs.push_back(writer->finish());
     writer.reset();
    }
+  };
+  auto emit = [&](const FlushBlock& block) {
+   ensure_writer();
+   writer->append_encoded(block.id, block.index, block.bytes.data(), block.minimum_version);
+   roll();
+  };
+  auto append_output = [&](uint64_t id, const Item& item) {
+   ensure_writer();
+   writer->append(id, item);
+   roll();
   };
   while(!index_heap.empty()){
    std::pop_heap(index_heap.begin(),index_heap.end(),index_greater);auto first=index_heap.back();index_heap.pop_back();uint64_t id=first.value.first;std::vector<IndexCursor> same; same.push_back(first);
@@ -681,20 +757,21 @@ bool compact_once(State& s){
      auto& source=*inputs[cursor.source].segment;
      auto window=read_windows ? &read_windows[cursor.source] : nullptr;
      for(size_t i=0;i<entry.block_count;++i){
-      if(!writer)writer=std::make_unique<SegmentWriter>(s,selected_window,output_level,true,output_target);
-
       size_t count=profile_call(s,true,ReadDecode,[&]{
        return source.read_block(entry,i,items,&read_requests,&read_bytes,window,true);
       });
-      writer->append_fragment(id,items.data(),count);
-      if(outputs.size()+2<inputs.size() && writer->should_roll()){
-       outputs.push_back(writer->finish());
-       writer.reset();
+      if (blocks.enabled()) {
+       blocks.append(id, items.data(), count, emit);
+      } else {
+       ensure_writer();
+       writer->append_fragment(id, items.data(), count);
+       roll();
       }
      }
     }
     continue;
    }
+   blocks.drain(emit);
    struct Source {const Segment* segment=nullptr;CompactionReadWindow* window=nullptr;SegmentEntry entry{};uint64_t position=0,block_start=0;size_t block_count=0;std::array<Item,Segment::block_points> cache{};};
    struct PointHead {uint64_t source=0;Item item{};};auto point_greater=[](const PointHead& a,const PointHead& b){return a.item.t>b.item.t;};std::vector<Source> sources;sources.reserve(same.size());std::vector<PointHead> heap;heap.reserve(same.size());
    auto load_block=[&](Source& source){
@@ -735,6 +812,7 @@ bool compact_once(State& s){
     }
    }
   }
+  blocks.drain(emit);
   if(writer){outputs.push_back(writer->finish());writer.reset();}for(const auto& ref:outputs)saturating_add(output_bytes,ref.segment->file_bytes);fault("compaction_after_merge"); } if(!expiration_cleanup&&outputs.size()>=inputs.size())fail("compaction did not reduce the segment file count");
   std::unordered_set<uint64_t> input_ids;for(const auto& ref:inputs)input_ids.insert(ref.segment->file_id);
   {

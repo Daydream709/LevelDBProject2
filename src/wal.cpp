@@ -60,14 +60,8 @@ class BatchIndex {
 // A full ID check and unique first period are required before grouping
 // columns independently. The final period may be incomplete.
 size_t batch_period(const Point* points, size_t count, std::vector<BatchSeries>& entries) {
- size_t stride = 1;
- while (stride < count && points[stride].series_id != points[0].series_id) ++stride;
- if (stride > count / 2) return 0;
- for (size_t i = stride; i < count; ++i) {
-  if (points[i].series_id != points[i - stride].series_id) return 0;
-  if (points[i].timestamp <= points[i - stride].timestamp)
-   fail("timestamp order or expiration violation");
- }
+ const size_t stride = interleaved_stride(points, count, count, true);
+ if (!stride) return 0;
  BatchIndex index(entries, stride);
  for (size_t i = 0; i < stride; ++i) {
   if (index.add(points[i]) != i) {
@@ -99,16 +93,6 @@ void encode_payload_point(uint8_t* out, const Point& point) {
  put64(out + 16, value);
 #endif
 }
-
-struct BorrowedBatch final : PointSource {
- PointSpan remaining;
- explicit BorrowedBatch(PointSpan span):remaining(span){}
- PointSpan next_chunk() override {
-  PointSpan chunk=remaining;
-  remaining={nullptr,0};
-  return chunk;
- }
-};
 }
 DB::State::Request::ReleaseSignal::~ReleaseSignal(){
  if(!completion)return;
@@ -296,8 +280,8 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
    WriteTraceGroup event;
    lock.unlock();
    if(request.type==4){
-    BorrowedBatch batch({points,point_count});
-    try {request.result=commit_bulk(source ? *source : batch,request.sync,request.wait_us);}
+    BulkInput batch{{points,point_count},source};
+    try {request.result=commit_bulk(batch,request.sync,request.wait_us);}
     catch(...) {request.error=std::current_exception();}
    }else process_group(selected.data(),count,std::move(predecessor),trace_sampled?&event:nullptr);
    lock.lock();

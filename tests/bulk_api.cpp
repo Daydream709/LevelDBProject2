@@ -294,6 +294,93 @@ static void io_failures(const fs::path& root, Options options) {
   assert(db->put({7, bulk_points, double(bulk_points)}) == 2);
 }
 
+// A borrowed batch can end in the middle of a row. Split each series at
+// its own window boundaries, including a partial block after 256 points.
+static void borrowed_columns(const fs::path& root, Options options) {
+  options.time_window_ticks = 300;
+  options.bulk_workspace_bytes = 32 * 1024 * 1024;
+  auto db = DB::open(root.string(), options);
+  std::vector<uint64_t> ids(401);
+  std::iota(ids.begin(), ids.end(), uint64_t{0});
+  ids.back() = UINT64_MAX;
+  std::vector<Point> points;
+  for (size_t i = 0; i < 401 * 630 + 13; ++i) {
+    const size_t column = i % ids.size();
+    const int64_t t = int64_t(i / ids.size()) - 350 + int64_t(column % 7) * 50;
+    points.push_back({ids[column], t, double(i)});
+  }
+  auto invalid = points;
+  invalid.back().timestamp = points[points.size() - 1 - ids.size()].timestamp;
+  fails([&] { db->write_batch(invalid); }, "timestamp");
+  assert(db->metrics().bulk.transactions == 0);
+  assert(fs::file_size(root / "WAL") == 0);
+  assert(db->write_batch(PointSpan(points.data(), points.size()), {true}) == 1);
+  assert(db->metrics().bulk.points == points.size());
+  std::sort(points.begin(), points.end(), [](const Point& a, const Point& b) {
+    return std::tie(a.timestamp, a.series_id) < std::tie(b.timestamp, b.series_id);
+  });
+  auto check = [&] {
+    auto cursor = db->scan(ids, -350, 600);
+    Point point;
+    for (const auto& expected : points) {
+      assert(cursor->next(point));
+      assert(point.series_id == expected.series_id && point.timestamp == expected.timestamp);
+      assert(point.value == expected.value);
+    }
+    assert(!cursor->next(point));
+  };
+  check();
+  db.reset();
+  db = DB::open(root.string(), options);
+  check();
+  db->checkpoint();
+  check();
+  fails([&] { db->put(points.back()); }, "timestamp");
+}
+
+static void compact_borrowed_columns(const fs::path& root, Options options) {
+  auto db = DB::open(root.string(), options);
+  constexpr size_t width = 2600;
+  std::vector<uint64_t> ids(width);
+  std::iota(ids.begin(), ids.end(), uint64_t{0});
+  auto write = [&](int64_t start, int64_t end) {
+    std::vector<Point> batch;
+    batch.reserve((end - start) * width);
+    for (int64_t t = start; t < end; ++t)
+      for (auto id : ids) batch.push_back({id, t, double(t * width + id)});
+    db->write_batch(batch);
+  };
+  auto check = [&](ScanCursor& cursor, int64_t end) {
+    Point point;
+    for (int64_t t = 0; t < end; ++t) {
+      for (auto id : ids) {
+        assert(cursor.next(point));
+        assert(point.series_id == id && point.timestamp == t);
+        assert(point.value == double(t * width + id));
+      }
+    }
+    assert(!cursor.next(point));
+  };
+
+  // Each series crosses two full blocks, including across worker groups.
+  for (int i = 0; i < 8; ++i) write(i * 65, (i + 1) * 65);
+  auto pinned = db->scan(ids, 0, 582);
+  write(520, 582);
+  db->checkpoint();
+  assert(db->metrics().segment_files == 9);
+  assert(setenv("TSDB_TEST_INSTALL_POOL_FAIL_AFTER", "1", 1) == 0);
+  fails([&] { db->compact(); }, "pool initialization failure");
+  unsetenv("TSDB_TEST_INSTALL_POOL_FAIL_AFTER");
+  assert(db->metrics().segment_files == 9);
+  db->compact();
+  assert(db->metrics().segment_files == 2);
+  check(*pinned, 520);
+  pinned.reset();
+  db.reset();
+  db = DB::open(root.string(), options);
+  check(*db->scan(ids, 0, 582), 582);
+}
+
 static void spill_and_recover(const fs::path& root, Options options) {
   // Force partial tails to spill across a full 256-point block, then force
   // the sorted runs through more than one merge pass.
@@ -373,6 +460,8 @@ int main() {
   options.background_maintenance = false;
   boundaries(root / "boundaries", options);
   constrained_batches(root / "constrained", options);
+  borrowed_columns(root / "borrowed", options);
+  compact_borrowed_columns(root / "compact", options);
   spill_and_recover(root / "spill", options);
   retry_and_progress(root / "retry", options);
   fifo(root / "fifo", options);

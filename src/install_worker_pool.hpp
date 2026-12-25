@@ -1,5 +1,7 @@
 #pragma once
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <chrono>
 #include <cstdint>
@@ -52,6 +54,30 @@ class InstallWorkerPool {
     if(wait_us)*wait_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-wait_start).count());
     context_=nullptr;callback_=nullptr;
     if(error_) std::rethrow_exception(error_);
+  }
+  // The caller alone may emit the previous group. Other participants
+  // can start encoding immediately and work on disjoint ranges.
+  template<class Encode, class Collect>
+  void run_blocks(size_t size, Encode encode, Collect collect) {
+    if (size < 32) {
+      collect();
+      for (size_t i = 0; i < size; ++i) encode(i);
+      return;
+    }
+    if (!started()) start();
+    std::atomic<size_t> next{0};
+    auto work = [&](bool caller) {
+      if (caller) collect();
+      for (;;) {
+        const size_t begin = next.fetch_add(16, std::memory_order_relaxed);
+        if (begin >= size) return;
+        const size_t end = std::min(begin + 16, size);
+        for (size_t i = begin; i < end; ++i) encode(i);
+      }
+    };
+    run(&work, [](void* context, size_t index, size_t count) {
+      (*static_cast<decltype(work)*>(context))(index + 1 == count);
+    });
   }
   void shutdown() noexcept { stop(); }
  private:

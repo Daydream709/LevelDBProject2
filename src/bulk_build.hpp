@@ -22,6 +22,7 @@ class BulkSink {
                     const uint8_t* payload) = 0;
 };
 
-BulkBuildStats build_bulk(DB::State&, PointSource&, Version, BulkSink&);
+struct BulkInput;
+BulkBuildStats build_bulk(DB::State&, BulkInput&, Version, BulkSink&);
 
 } // namespace tsdb::internal
