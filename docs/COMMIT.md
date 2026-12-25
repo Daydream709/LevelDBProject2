@@ -26,7 +26,10 @@ At most 64 additional requests and 1,048,576 ordinary points may
 wait in the queue. Exceeding either returns an error before WAL append. Each
 request reserves estimated bytes for its input, encoded payload, per-series
 summary and preparation map. The selected group's WAL frame buffer and
-per-shard install vectors reserve additional bytes before WAL append.
+per-shard range descriptors reserve additional bytes before WAL append.
+Each descriptor references a contiguous series run in a group-owned payload
+and carries the request version. Workers decode directly into the target
+series vector while the payload remains live.
 
 `Options::group_commit_wait_us` defaults to 500 microseconds; setting it to 0
 selects the adaptive arrival-window policy. `Options::single_sync_pipeline`

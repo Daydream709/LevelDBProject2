@@ -1,6 +1,8 @@
 #pragma once
 
 #include "tsdb/db.hpp"
+#include "encoding.hpp"
+#include <cstring>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -121,6 +123,14 @@ constexpr size_t series_shards=64;
 constexpr size_t memory_point_charge=64;
 constexpr size_t memory_series_charge=128;
 constexpr size_t memory_high_charge=64;
+// One consecutive series run in a WAL payload. The commit group owns
+// the payload until all shard workers have returned, including on failure.
+struct InstallRange {
+ const uint8_t* data;
+ size_t count;
+ Version version;
+};
+
 struct Series {
  struct Shard { mutable std::mutex mu;std::unordered_map<uint64_t,std::vector<Item>> data; };
  std::shared_ptr<BufferBudget> budget;std::shared_ptr<MemoryBudget> memory;std::array<Shard,series_shards> shards;std::atomic<size_t> points{0},resident_bytes{0};
@@ -149,8 +159,9 @@ struct Series {
   budget->points.fetch_add(1, std::memory_order_relaxed);
  }
 
- template<class Entries, class Counts>
- void install_shard(size_t index, const Entries& entries, MemoryCharge& reserved, Counts* counts) {
+ template<class Counts>
+ void install_shard(size_t index, const std::vector<InstallRange>& ranges, size_t point_count,
+                    MemoryCharge& reserved, Counts* counts) {
   auto& shard = shards[index];
   std::lock_guard<std::mutex> lock(shard.mu);
   // Transfer only charges for completed insertions, including on allocation failure.
@@ -166,15 +177,14 @@ struct Series {
     generation.budget->points.fetch_add(points, std::memory_order_relaxed);
    }
   } installed{*this, reserved};
-  if (entries.size() > reserved.bytes / memory_point_charge)
+  if (point_count > reserved.bytes / memory_point_charge)
    fail("insufficient point reservation");
-  size_t series_bytes = reserved.bytes - entries.size() * memory_point_charge;
+  size_t series_bytes = reserved.bytes - point_count * memory_point_charge;
 
-  for (size_t begin = 0; begin < entries.size();) {
-   const uint64_t id = entries[begin].id;
-   size_t end = begin + 1;
-   while (end < entries.size() && entries[end].id == id) ++end;
-   const size_t count = end - begin;
+  for (const auto& range : ranges) {
+   const uint8_t* data = range.data;
+   const uint64_t id = get64(data);
+   const size_t count = range.count;
    auto [it, inserted] = shard.data.try_emplace(id);
    if (inserted) {
     if (series_bytes < memory_series_charge) fail("insufficient series reservation");
@@ -189,7 +199,20 @@ struct Series {
     const size_t grown = capacity <= values.max_size() / 2 ? capacity * 2 : capacity;
     values.reserve(std::max({needed, grown, size_t{2}}));
    }
-   for (size_t i = begin; i < end; ++i) values.push_back(entries[i].item);
+   for (size_t i = 0; i < count; ++i, data += 24) {
+    Item item;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    std::memcpy(&item.t, data + 8, 8);
+    std::memcpy(&item.v, data + 16, 8);
+#else
+    const auto time_bits = get64(data + 8);
+    const auto value_bits = get64(data + 16);
+    std::memcpy(&item.t, &time_bits, 8);
+    std::memcpy(&item.v, &value_bits, 8);
+#endif
+    item.version = range.version;
+    values.push_back(item);
+   }
    installed.points += count;
    installed.bytes += count * memory_point_charge;
    if (counts) {
@@ -199,7 +222,6 @@ struct Series {
      counts->points += count;
     }
    }
-   begin = end;
   }
  }
  template<class F>void for_each(F&& visit) const {for(const auto& shard:shards){std::lock_guard<std::mutex> lock(shard.mu);for(const auto& entry:shard.data)visit(entry.first,entry.second);}}

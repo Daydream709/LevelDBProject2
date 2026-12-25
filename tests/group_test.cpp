@@ -11,7 +11,57 @@
 using namespace tsdb;namespace fs=std::filesystem;
 static void wait_depth(DB& db,size_t n){auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(db.pending_writes()<n){assert(std::chrono::steady_clock::now()<until);std::this_thread::yield();}}
 static int count(DB& db){auto c=db.scan({1,2,3,4,5,6,7,8,9},-100,100);Point p;int n=0;while(c->next(p))++n;return n;}
+
+// One commit group mixes an interleaved payload, grouped payloads, and
+// a single series. The same series spans multiple requests and versions.
+static void check_payload_ranges(const fs::path& dir) {
+ Options options;
+ options.background_maintenance = false;
+ options.group_commit_wait_us = 500000;
+ auto db = DB::open(dir.string(), options);
+ const std::vector<uint64_t> ids{0, 33, UINT64_MAX};
+ std::array<std::vector<Point>, 4> batches;
+ int64_t timestamp = -1000;
+ for (size_t i = 0; i < batches.size(); ++i) {
+  const size_t n = std::array<size_t, 4>{1023, 1024, 2049, 1025}[i];
+  for (size_t j = 0; j < n; ++j, ++timestamp) {
+   const auto id = i == 3 ? ids.front() : ids[j % ids.size()];
+   batches[i].push_back({id, timestamp, double(timestamp)});
+  }
+ }
+ auto old = db->scan(ids, -1000, timestamp);
+ std::array<std::thread, 4> writers;
+ for (size_t i = 0; i < writers.size(); ++i) {
+  writers[i] = std::thread([&, i] {
+   assert(db->write_batch(batches[i], WriteOptions{true}) == i + 1);
+  });
+  if (i + 1 < writers.size()) wait_depth(*db, i + 1);
+ }
+ for (auto& writer : writers) writer.join();
+ assert(db->metrics().wal_max_group == 4);
+ Point point;
+ assert(!old->next(point));
+ old->close();
+ auto check = [&] {
+  auto cursor = db->scan(ids, -1000, timestamp);
+  for (const auto& batch : batches) {
+   for (const auto& expected : batch) {
+    assert(cursor->next(point));
+    assert(point.series_id == expected.series_id && point.timestamp == expected.timestamp);
+    assert(point.value == expected.value);
+   }
+  }
+  assert(!cursor->next(point));
+ };
+ check();
+ db.reset();
+ db = DB::open(dir.string(), options);
+ assert(db->recovery_stats().replayed_transactions == 4);
+ check();
+}
+
 int main(){alarm(90);auto base=fs::temp_directory_path()/("tsdb-group-"+std::to_string(getpid()));fs::remove_all(base);fs::create_directory(base);
+ check_payload_ranges(base/"payload-ranges");
  for(int scenario=0;scenario<2;++scenario){auto dir=base/std::to_string(scenario);Options options;options.background_maintenance=false;options.group_commit_wait_us=1000;auto db=DB::open(dir.string(),options);int notify[2],resume[2];assert(pipe(notify)==0&&pipe(resume)==0);auto a=std::to_string(notify[1]),b=std::to_string(resume[0]);setenv("TSDB_TEST_GROUP_NOTIFY_FD",a.c_str(),1);setenv("TSDB_TEST_GROUP_RESUME_FD",b.c_str(),1);if(scenario)setenv("TSDB_TEST_FAIL_MULTI_SYNC","1",1);
   Version first=0;std::thread leader([&]{first=db->put({1,0,1}, tsdb::WriteOptions{true});});char c;assert(read(notify[0],&c,1)==1);std::array<Version,5> versions{};std::array<bool,5> errors{};std::vector<std::thread> waiters;
   if(!scenario){

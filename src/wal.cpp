@@ -5,14 +5,16 @@ using namespace internal;
 namespace {
 constexpr size_t request_point_bytes = 128;
 constexpr size_t dense_batch_points = 150000;
-constexpr size_t install_point_bytes = sizeof(DB::State::CommitGroup::InstallItem) + 48;
+constexpr size_t install_point_bytes = 48;
+constexpr size_t range_bytes = sizeof(InstallRange);
 
 // Check the configured limits for an empty generation. Transient pressure
 // from other writes is handled by the normal admission and checkpoint logic.
 bool fits_ordinary_batch(const DB::State& state, size_t points, size_t series_count) {
  const size_t pending = 2 * (sizeof(Series) + 64) + points * memory_point_charge +
                         series_count * memory_series_charge;
- const size_t staging = 256 + 4096 + points * (request_point_bytes + install_point_bytes);
+ const size_t staging = 256 + 4096 + points * (request_point_bytes + install_point_bytes) +
+                        series_count * range_bytes;
  const size_t wal = series_count == 1 ? 0 : 2 * (wal_header_bytes + points * 24);
  return points <= state.budget->maximum && series_count <= state.high->capacity() &&
         pending <= state.max_pending_flush_bytes &&
@@ -103,13 +105,15 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
     auto group_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     for(size_t point_index=0;point_index<weight;++point_index){const auto& p=points[point_index];auto inserted=positions.emplace(p.series_id,request.batch_series.size());if(inserted.second)request.batch_series.push_back({p.series_id,p.timestamp,p.timestamp});else{auto& series=request.batch_series[inserted.first->second];if(p.timestamp<=series.last)fail("timestamp order or expiration violation");series.last=p.timestamp;}auto& series=request.batch_series[inserted.first->second];++series.payload_count;point_series.push_back(uint32_t(inserted.first->second));}
     if(write_profiling)record_write_stage(&WriteProfileMetrics::request_group_and_validate,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-group_start).count()));
-    request.shard_offsets.resize(series_shards + 1);
-    for (const auto& entry : request.batch_series)
-     request.shard_offsets[Series::shard_for(entry.id) + 1] += entry.payload_count;
+    request.grouped_payload = true;
     std::array<size_t, series_shards> cursor{};
-    for (size_t i = 0; i < series_shards; ++i) {
-     cursor[i] = request.shard_offsets[i] * 24;
-     request.shard_offsets[i+1] += request.shard_offsets[i];
+    for (const auto& entry : request.batch_series)
+     cursor[Series::shard_for(entry.id)] += entry.payload_count * 24;
+    size_t next = 0;
+    for (auto& offset : cursor) {
+     const size_t bytes = offset;
+     offset = next;
+     next += bytes;
     }
     for (auto& entry : request.batch_series) {
      auto& offset = cursor[Series::shard_for(entry.id)];
@@ -134,7 +138,6 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
  if(weight>max_group_points && !request.error && !fits_ordinary_batch(*this,weight,request.batch_series.size())){
   type=4;
   std::vector<BatchSeries>().swap(request.batch_series);
-  std::vector<uint32_t>().swap(request.shard_offsets);
   std::vector<uint8_t>().swap(request.payload);
   request.request_memory.release(weight*request_point_bytes);
  }
@@ -326,6 +329,13 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
   auto generation_pressure=[&](){return background_maintenance&&reserved_points&&(frozen.size()>=max_frozen_generations||pending_bytes()>max_pending_flush_bytes);};
   auto pressure_mask=[&](){return generation_backpressure_mask(reserved_points&&frozen.size()>=max_frozen_generations,false,frozen.size(),max_frozen_generations,reserved_points?pending_bytes():0,max_pending_flush_bytes,file_pressure());};
   auto max_window_files=[&](){size_t maximum=0;for(auto window:affected_windows){size_t n=window_files(window);maximum=std::max(maximum,n);}return maximum;};
+  size_t range_count = 0;
+  for (const auto& item : prepared) {
+   if (item.type != 1) continue;
+   const auto& request = *item.request;
+   // A short, interleaved payload can have one disjoint run per point.
+   range_count += request.interleaved() ? request.point_count : request.batch_series.size();
+  }
   bool ids_sorted = false;
   bool waited_for_watermark=false;
  retry_pipeline_pressure:
@@ -334,6 +344,7 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
   if(!background_maintenance&&reserved_points&&pending_bytes()>max_pending_flush_bytes)fail("pending flush byte limit exceeded; checkpoint before retry");
   if(single_sync_pipeline&&predecessor&&predecessor->remaining&&reserved_points){
    size_t staging=0;auto add_estimate=[&](size_t n){if(n>std::numeric_limits<size_t>::max()-staging)staging=std::numeric_limits<size_t>::max();else staging+=n;};
+   add_estimate(range_count * range_bytes);
    const size_t per_point=install_point_bytes+memory_point_charge+48;
    if(reserved_points>std::numeric_limits<size_t>::max()/per_point)staging=std::numeric_limits<size_t>::max();else add_estimate(reserved_points*per_point);
    if(pending_high.size()>std::numeric_limits<size_t>::max()/(memory_series_charge+WatermarkCache::entry_charge))staging=std::numeric_limits<size_t>::max();else add_estimate(pending_high.size()*(memory_series_charge+WatermarkCache::entry_charge));
@@ -377,12 +388,14 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
       series->points.load(std::memory_order_relaxed) + reserved_points >= freeze_limit;
   std::shared_ptr<Series> next_active;if(freeze_after_commit||(single_sync_pipeline&&background_maintenance&&reserved_points)){next_active=std::make_shared<Series>(budget,memory);frozen.reserve(frozen.size()+1);}
   auto memory_prepare_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+  std::array<size_t, series_shards> shard_points{};
   if(!prepared.empty()){
-   if(reserved_points>(std::numeric_limits<size_t>::max()-4096)/install_point_bytes)fail("install memory estimate overflow");
+   // Both counts are bounded by the ordinary group or single-frame point limit.
    auto reserve_install_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-   install_memory.acquire(memory,reserved_points*install_point_bytes+(reserved_points?4096:0));
+   install_memory.acquire(memory, reserved_points * install_point_bytes +
+                          range_count * range_bytes + (reserved_points ? 4096 : 0));
    if(write_profiling)record_write_stage(&WriteProfileMetrics::install_budget_reserve,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-reserve_install_start).count()));
-   std::array<size_t,series_shards> shard_points{},shard_series{};
+   std::array<size_t,series_shards> shard_series{}, shard_ranges{};
    std::array<size_t,series_shards> positions{};
    for (uint64_t id : watermark_ids) ++positions[Series::shard_for(id)];
    size_t total = 0;
@@ -402,12 +415,11 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
    }
    for (const auto& item : prepared) {
     if (item.type != 1) continue;
-    const auto& offsets = item.request->shard_offsets;
-    if (offsets.empty()) {
-     for (const auto& entry : item.request->batch_series)
-      shard_points[Series::shard_for(entry.id)] += entry.payload_count;
-    } else {
-     for (size_t i = 0; i < series_shards; ++i) shard_points[i] += offsets[i+1] - offsets[i];
+    const auto& request = *item.request;
+    for (const auto& entry : request.batch_series) {
+     const size_t shard = Series::shard_for(entry.id);
+     shard_points[shard] += entry.payload_count;
+     shard_ranges[shard] += request.interleaved() ? entry.payload_count : 1;
     }
    }
    auto reserve_storage_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
@@ -421,26 +433,29 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
    auto reserve_wal_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
    if(!direct_wal){if(wal_bytes>std::numeric_limits<size_t>::max()/2)fail("WAL memory estimate overflow");wal_memory.acquire(memory,wal_bytes*2);wal.reserve(wal_bytes);}
    if(write_profiling)record_write_stage(&WriteProfileMetrics::wal_buffer_reserve,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-reserve_wal_start).count()));
-   for (size_t shard = 0; shard < series_shards; ++shard) install_shards[shard].reserve(shard_points[shard]);
+   for (size_t shard = 0; shard < series_shards; ++shard)
+    install_shards[shard].reserve(shard_ranges[shard]);
    auto shard_copy_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
    for (const auto& item : prepared) {
     if (item.type != 1) continue;
-    const auto& offsets = item.request->shard_offsets;
-    auto append = [&](size_t shard, const uint8_t* p) {
-     auto tb = get64(p+8), vb = get64(p+16);
-     int64_t t;
-     double v;
-     std::memcpy(&t, &tb, 8);
-     std::memcpy(&v, &vb, 8);
-     install_shards[shard].push_back({get64(p), {t, v, item.version}});
-    };
-    if (offsets.empty()) {
-     for (size_t off = 0; off < item.payload.size(); off += 24)
-      append(Series::shard_for(get64(item.payload.data()+off)), item.payload.data()+off);
+    const auto& request = *item.request;
+    const auto* data = item.payload.data();
+    if (request.interleaved()) {
+     // Small, interleaved payloads keep their original input order.
+     for (size_t begin = 0; begin < request.point_count;) {
+      const auto id = get64(data + begin * 24);
+      size_t end = begin + 1;
+      while (end < request.point_count && get64(data + end * 24) == id) ++end;
+      install_shards[Series::shard_for(id)].push_back({data + begin * 24, end - begin, item.version});
+      begin = end;
+     }
     } else {
-     for (size_t shard = 0; shard < series_shards; ++shard)
-      for (size_t i = offsets[shard]; i < offsets[shard+1]; ++i)
-       append(shard, item.payload.data()+i*24);
+     for (const auto& entry : request.batch_series) {
+      // The writer advanced each grouped cursor to the end of its run.
+      const size_t begin = request.grouped_payload ? entry.payload_cursor - 24 * entry.payload_count : 0;
+      install_shards[Series::shard_for(entry.id)].push_back(
+          {data + begin, entry.payload_count, item.version});
+     }
     }
    }
    if(write_profiling)record_write_stage(&WriteProfileMetrics::shard_partition_copy,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-shard_copy_start).count()));
@@ -494,7 +509,7 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
     std::array<uint64_t,series_shards> shard_elapsed{};
     auto install_shard=[&](size_t shard){
      auto shard_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-     series->install_shard(shard, install_shards[shard], storage_memory[shard],
+     series->install_shard(shard, install_shards[shard], shard_points[shard], storage_memory[shard],
                            write_profiling ? &install_counts[shard] : nullptr);
      if(write_profiling)shard_elapsed[shard]=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-shard_start).count());fault("install_after_shard");
     };
