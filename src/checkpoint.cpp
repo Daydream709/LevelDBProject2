@@ -479,12 +479,13 @@ class WalRotation {
  // A retained WAL can include committed versions covered by the manifest.
  // Bound the extra replay scan. Rotate when the suffix is small or the
  // retained file would exceed this limit.
- static constexpr off_t retention_limit=256*1024*1024;
+ static constexpr off_t retention_limit = 1024 * 1024 * 1024;
  static constexpr off_t minimum_suffix=1024*1024;
  off_t retained_end_=0;
  uint64_t generation_;
  std::string temporary_;
  int fd_=-1;
+ int retired_=-1;
 
  off_t wal_size() const {
   struct stat st;
@@ -513,7 +514,15 @@ class WalRotation {
  public:
  WalRotation(State& s,Version version,off_t wal_cut):
   state_(s),version_(version),copied_end_(wal_cut),generation_(s.wal_generation),temporary_(s.directory+"/WAL.tmp"){}
- ~WalRotation(){if(fd_>=0){::close(fd_);::unlink(temporary_.c_str());}}
+ ~WalRotation() {
+  // The new WAL has already replaced this unlinked inode. Its last
+  // close can reclaim many pages, so keep it outside both commit locks.
+  if (retired_ >= 0) ::close(retired_);
+  if (fd_ >= 0) {
+   ::close(fd_);
+   ::unlink(temporary_.c_str());
+  }
+ }
  void prepare(){
   off_t stable_end;
   {
@@ -537,6 +546,10 @@ class WalRotation {
    fault("wal_keep_before_sync");
    if(fsync_once(state_.fd)<0)sysfail("sync retained WAL");
    fault("wal_keep_after_sync");
+   // MANIFEST covers this prefix. Drop clean pages before the next
+   // generation competes for cache space. The tail can still be copied.
+   if (copied_end_ >= 32 * 1024 * 1024)
+    ::posix_fadvise(state_.fd, 0, copied_end_, POSIX_FADV_DONTNEED);
    return;
   }
   // flush_mu pins the descriptor. Later commits can only append past this boundary.
@@ -567,7 +580,10 @@ class WalRotation {
   auto path=state_.directory+"/WAL";
   if(::rename(temporary_.c_str(),path.c_str())<0)sysfail("install rotated WAL");
   fault("wal_rotate_after_rename");sync_directory(state_.directory);fault("wal_rotate_after_dirsync");
-  int previous=state_.fd;state_.fd=fd_;fd_=-1;++state_.wal_generation;::close(previous);
+  retired_ = state_.fd;
+  state_.fd = fd_;
+  fd_ = -1;
+  ++state_.wal_generation;
  }
 };
 

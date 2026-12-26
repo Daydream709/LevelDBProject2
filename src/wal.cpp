@@ -482,7 +482,7 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
       series->points.load(std::memory_order_relaxed) + reserved_points >= freeze_limit;
 #if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
   // Start writing large asynchronous frames back while the generation fills.
-  const bool start_writeback = background_maintenance && !requests[0]->sync && reserved_points > max_group_points;
+  const bool start_writeback = background_maintenance && !requests[0]->sync && reserved_points > max_group_points / 2;
 #endif
   std::shared_ptr<Series> next_active;if(freeze_after_commit||(single_sync_pipeline&&background_maintenance&&reserved_points)){next_active=std::make_shared<Series>(budget,memory);frozen.reserve(frozen.size()+1);}
   auto memory_prepare_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
