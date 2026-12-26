@@ -147,6 +147,54 @@ void check_dense_flush(const fs::path& dir, Options options, size_t count,
  assert(!cursor->next(point));
 }
 
+// A snapshot can pin an entire generation across the directory switch.
+// Pause before the WAL switch to check both read views during reclamation.
+void check_reclamation(const fs::path& dir, bool pin) {
+ Options options;
+ options.background_maintenance = false;
+ auto db = DB::open(dir.string(), options);
+ constexpr int count = 100000;
+ std::vector<Point> points;
+ for (int i = 0; i < count; ++i) points.push_back({7, i, double(i)});
+ assert(db->write_batch(points) == 1);
+ auto old = pin ? db->scan({7}, 0, count + 2) : nullptr;
+ {
+  Pause frozen("EARLY_FLUSH"), copied("WAL_PRECOPY");
+  std::thread checkpoint([&] { db->checkpoint(); });
+  frozen.wait();
+  assert(db->put({7, count, count}) == 2);
+  frozen.release();
+  copied.wait();
+  assert(db->metrics().frozen_points == 0);
+  auto current = db->scan({7}, 0, count + 2);
+  assert(db->put({7, count + 1, count + 1}) == 3);
+  copied.release();
+  checkpoint.join();
+  Point p;
+  for (int i = 0; i <= count; ++i)
+   assert(current->next(p) && p.timestamp == i && p.value == i);
+  assert(!current->next(p));
+  current->close();
+ }
+ if (old) {
+  assert(db->metrics().buffered_points == count + 2);
+  Point p;
+  for (int i = 0; i < count; ++i)
+   assert(old->next(p) && p.timestamp == i && p.value == i);
+  assert(!old->next(p));
+  old->close();
+ }
+ assert(db->metrics().buffered_points == 2);
+ db.reset();
+ db = DB::open(dir.string(), options);
+ assert(db->recovery_stats().replayed_transactions == 2);
+ auto scan = db->scan({7}, 0, count + 2);
+ Point p;
+ for (int i = 0; i < count + 2; ++i)
+  assert(scan->next(p) && p.timestamp == i && p.value == i);
+ assert(!scan->next(p));
+}
+
 void check_prefix(const fs::path& dir,bool pipeline,bool appended) {
  Options opts;
  opts.single_sync_pipeline=pipeline;
@@ -211,6 +259,8 @@ int main() {
  check_dense_flush(base/"dense",smaller,150000,8,6);
  // At the ordinary batch limit, nine full batches fit in half the buffer.
  check_dense_flush(base/"overlap",Options{},160000,9,8);
+ check_reclamation(base/"pinned", true);
+ check_reclamation(base/"released", false);
  for(bool pipeline : {false,true})for(bool appended : {false,true})
   check_prefix(base/(std::to_string(pipeline)+"-"+std::to_string(appended)),pipeline,appended);
  for(bool pipeline : {false,true})for(bool failure : {false,true})

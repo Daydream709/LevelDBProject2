@@ -472,6 +472,32 @@ void remove_obsolete_segments(const std::string& directory,const std::vector<Seg
  if(removed){sync_directory(directory);fault("segment_gc_after_dirsync");}
 }
 
+// The directory switch prevents new readers from acquiring these generations.
+// Keep point credits until checkpoint exit, and keep pinned snapshots intact.
+class FrozenReclaimer {
+ std::thread worker_;
+ public:
+ explicit FrozenReclaimer(const std::vector<std::shared_ptr<Series>>& frozen) {
+  if (frozen.empty() || frozen.front()->points.load(std::memory_order_relaxed) < 65536) return;
+  try {
+   worker_ = std::thread([&frozen] {
+    for (const auto& generation : frozen) {
+     if (generation.use_count() != 1) continue;
+     for (auto& shard : generation->shards) {
+      std::lock_guard<std::mutex> lock(shard.mu);
+      decltype(shard.data)().swap(shard.data);
+     }
+    }
+   });
+  } catch (const std::system_error&) {
+   // A failed thread launch leaves the maps for normal destruction.
+  }
+ }
+ ~FrozenReclaimer() {
+  if (worker_.joinable()) worker_.join();
+ }
+};
+
 class WalRotation {
  State& state_;
  Version version_;
@@ -965,14 +991,36 @@ void DB::checkpoint(){
       s.compaction_trigger_files,has_cutoff,cutoff);
   if(!adopted.empty())fault("bulk_before_adopt");
   profile_call(s,false,ManifestPublish,[&]{publish_manifest(s,"checkpoint",version,has_cutoff,cutoff,next_id,replacement,new_high_count,manifest_attempted);});
+  // A durable MANIFEST and the existing WAL already cover this prefix.
+  // Readers can switch to the new view while later commits append their tail.
+  {
+   std::lock_guard<std::mutex> lock(s.mu);
+   if (s.failed) fail("WAL failed before directory publication; reopen required");
+   if (s.frozen.size() < frozen.size() ||
+       !std::equal(frozen.begin(), frozen.end(), s.frozen.begin()))
+    fail("checkpoint frozen generation prefix changed; reopen required");
+   s.pending_ingests.erase(s.pending_ingests.begin(), s.pending_ingests.begin() + adopted.size());
+   fault("checkpoint_before_frozen_remove");
+   MaintenanceSpan install(s, false, MetadataInstall);
+   s.directory_view = std::move(next_view);
+   s.checkpoint_version = version;
+   s.checkpoint_has_cutoff = has_cutoff;
+   s.checkpoint_cutoff = cutoff;
+   s.checkpoint_high_count = new_high_count;
+   int old_watermark_fd = s.watermark_fd;
+   s.watermark_fd = new_watermark_fd;
+   new_watermark_fd = -1;
+   if (old_watermark_fd >= 0) ::close(old_watermark_fd);
+   s.high->mark_persisted(high_snapshot.entries);
+   s.frozen.erase(s.frozen.begin(), s.frozen.begin() + frozen.size());
+   fault("checkpoint_after_frozen_remove");
+   if (!adopted.empty()) fault("bulk_after_adopt");
+  }
+  FrozenReclaimer reclaim(frozen);
   WalRotation rotation(s,version,wal_cut);
   rotation.prepare();
   {
    std::unique_lock<std::mutex> lock(s.mu);PipelineCheckpointBarrier barrier(s);s.commit_cv.wait(lock,[&]{return s.commits_pending==0||s.failed;});std::lock_guard<std::mutex> wal_lock(s.wal_mu);if(s.failed)fail("WAL failed during flush; reopen required");
-   if(s.frozen.size()<frozen.size()||!std::equal(frozen.begin(),frozen.end(),s.frozen.begin()))fail("checkpoint frozen generation prefix changed; reopen required");
-   s.pending_ingests.erase(s.pending_ingests.begin(),s.pending_ingests.begin()+adopted.size());
-   fault("checkpoint_before_frozen_remove");MaintenanceSpan install(s,false,MetadataInstall);s.directory_view=std::move(next_view);s.checkpoint_version=version;s.checkpoint_has_cutoff=has_cutoff;s.checkpoint_cutoff=cutoff;s.checkpoint_high_count=new_high_count;int old_watermark_fd=s.watermark_fd;s.watermark_fd=new_watermark_fd;new_watermark_fd=-1;if(old_watermark_fd>=0)::close(old_watermark_fd);s.high->mark_persisted(high_snapshot.entries);s.frozen.erase(s.frozen.begin(),s.frozen.begin()+frozen.size());fault("checkpoint_after_frozen_remove");
-   if(!adopted.empty())fault("bulk_after_adopt");
    try {
     profile_call(s,false,WalRotate,[&]{rotation.finish();});
    } catch(...) {
