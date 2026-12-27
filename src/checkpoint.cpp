@@ -915,6 +915,7 @@ void DB::checkpoint(){
  {
   MaintenanceSpan freeze(s,false,FreezePrepare);std::unique_lock<std::mutex> lock(s.mu);PipelineCheckpointBarrier barrier(s);s.commit_cv.wait(lock,[&]{return s.commits_pending==0||s.failed;});if(s.failed)fail("engine poisoned; reopen required");if(s.version==0||s.checkpoint_version==s.version)return;
   fault("checkpoint_before_freeze");high_snapshot=s.high->snapshot(s.version);
+  s.flush_started = operation_start;
   adopted=s.pending_ingests;
   auto new_active=std::make_shared<Series>(s.budget,s.memory);frozen=s.frozen;bool freeze_active=s.series->points.load(std::memory_order_relaxed)!=0;if(freeze_active)frozen.push_back(s.series);
   struct stat wal_stat;if(fstat(s.fd,&wal_stat)<0)sysfail("stat WAL at checkpoint");wal_cut=s.recovery_wal_cut>=0?s.recovery_wal_cut:wal_stat.st_size;if(wal_cut>wal_stat.st_size)fail("invalid WAL recovery checkpoint boundary");version=s.version;old_checkpoint_version=s.checkpoint_version;old_high_count=s.checkpoint_high_count;has_cutoff=s.has_cutoff;cutoff=s.cutoff;

@@ -127,8 +127,56 @@ constexpr size_t memory_high_charge=64;
 // the payload until all shard workers have returned, including on failure.
 struct InstallRange {
  const uint8_t* data;
- size_t count;
+ uint32_t count;
+ bool compact;
  Version version;
+
+ InstallRange(const uint8_t* start, size_t n, Version ver, bool grouped = false)
+     : data(start), count(uint32_t(n)), compact(grouped), version(ver) {}
+
+ static size_t compact_bytes(size_t n, bool regular) {
+  return regular ? 32 + n * 8 : 16 + n * 16;
+ }
+
+ // Type 5 stores a series ID once. A regular run has a first timestamp
+ // and an unsigned step instead of a timestamp beside each value.
+ template<class F> void visit(F append) const {
+  if (compact && get32(data + 12)) {
+   uint64_t time = get64(data + 16);
+   const uint64_t step = get64(data + 24);
+   for (uint32_t i = 0; i < count; ++i, time += step) {
+    Item item;
+    std::memcpy(&item.t, &time, 8);
+    const auto* value = data + 32 + i * 8;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    std::memcpy(&item.v, value, 8);
+#else
+    const auto bits = get64(value);
+    std::memcpy(&item.v, &bits, 8);
+#endif
+    item.version = version;
+    append(item);
+   }
+   return;
+  }
+  const size_t stride = compact ? 16 : 24;
+  const uint8_t* pairs = data + (compact ? 16 : 8);
+  for (uint32_t i = 0; i < count; ++i) {
+   Item item;
+   const auto* pair = pairs + i * stride;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+   std::memcpy(&item.t, pair, 8);
+   std::memcpy(&item.v, pair + 8, 8);
+#else
+   const auto time_bits = get64(pair);
+   const auto value_bits = get64(pair + 8);
+   std::memcpy(&item.t, &time_bits, 8);
+   std::memcpy(&item.v, &value_bits, 8);
+#endif
+   item.version = version;
+   append(item);
+  }
+ }
 };
 
 struct Series {
@@ -199,20 +247,7 @@ struct Series {
     const size_t grown = capacity <= values.max_size() / 2 ? capacity * 2 : capacity;
     values.reserve(std::max({needed, grown, size_t{2}}));
    }
-   for (size_t i = 0; i < count; ++i, data += 24) {
-    Item item;
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    std::memcpy(&item.t, data + 8, 8);
-    std::memcpy(&item.v, data + 16, 8);
-#else
-    const auto time_bits = get64(data + 8);
-    const auto value_bits = get64(data + 16);
-    std::memcpy(&item.t, &time_bits, 8);
-    std::memcpy(&item.v, &value_bits, 8);
-#endif
-    item.version = range.version;
-    values.push_back(item);
-   }
+   range.visit([&](const Item& item) { values.push_back(item); });
    installed.points += count;
    installed.bytes += count * memory_point_charge;
    if (counts) {

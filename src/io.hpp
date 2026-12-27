@@ -24,6 +24,7 @@ void pause_submit_release_for_test();
 void pause_shard_publish_for_test();
 void sync_directory(const std::filesystem::path&);
 void ensure_directory(const std::filesystem::path&);
-bool root_exists(const std::string&, int64_t time_window_ticks, bool* bulk = nullptr);
-void install_root(const std::string&, int64_t time_window_ticks, bool bulk = false);
+enum class RootFormat : uint8_t { Ordinary = '4', Bulk = '5', Compact = '6' };
+bool root_exists(const std::string&, int64_t time_window_ticks, RootFormat& format);
+void install_root(const std::string&, int64_t time_window_ticks, RootFormat format = RootFormat::Ordinary);
 } // namespace tsdb::internal

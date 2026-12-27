@@ -91,8 +91,12 @@ changes or log record. Empty batches and repeated cutoffs return the version at
 their position in the order without a WAL record. Each accepted transaction
 gets a distinct contiguous version and an individual TDB3 WAL frame. Its
 20-byte header contains the format identifier, payload length, version and
-record type. A write carries 24 bytes per point and an expiration carries
-one 8-byte cutoff.
+record type. Type 1 carries 24 bytes per point. For multi-series batches
+of at least 1,024 points, the writer uses type 5 when grouping by series and
+representing regular timestamps by a start and step saves space. A single
+large ordinary request can append its header and payload with `writev`.
+Shard installation consumes the same payload. An expiration carries one
+8-byte cutoff. See [WAL layout and identity upgrades](CHECKPOINT.md).
 `Version` is an unsigned 64-bit value. If the current version is already
 `UINT64_MAX`, a new write or new expiration fails with `commit version
 exhausted` before WAL append; an empty batch still returns the current version.

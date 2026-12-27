@@ -64,6 +64,7 @@ foreach(test_name IN ITEMS
   test
   gorilla_test
   format_identity_test
+  compact_wal_test
   compressed_database_test
   model_test
   checkpoint_test

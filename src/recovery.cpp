@@ -5,6 +5,74 @@
 namespace tsdb {
 using namespace internal;
 namespace {
+// Validate the entire frame before reserving watermarks. A partial checkpoint
+// can retry this operation without having installed a prefix of the batch.
+void replay_compact(DB::State& state, Version version, const std::vector<uint8_t>& payload) {
+ const size_t points = get32(payload.data());
+ const size_t runs = get32(payload.data() + 4);
+ if (!points || points > max_wal_batch_points || !runs || runs > points ||
+     runs > (payload.size() - 8) / 32 || version != state.version + 1)
+  fail("invalid compact WAL batch");
+ if (points > state.budget->maximum) fail("WAL batch exceeds configured buffer point limit");
+ if (runs > state.high->capacity()) fail("WAL batch exceeds watermark cache capacity");
+ if (state.budget->points.load(std::memory_order_relaxed) > state.budget->maximum - points)
+  throw ReplayCheckpointNeeded{};
+
+ MemoryCharge workspace;
+ workspace.acquire(state.memory, runs * sizeof(uint64_t));
+ std::vector<uint64_t> ids;
+ ids.reserve(runs);
+ size_t remaining = points, added = 0, offset = 8;
+ for (size_t i = 0; i < runs; ++i) {
+  if (payload.size() - offset < 16) fail("short compact WAL run");
+  const auto* data = payload.data() + offset;
+  const auto id = get64(data);
+  const auto count = get32(data + 8), regular = get32(data + 12);
+  if (!count || count > remaining || regular > 1) fail("invalid compact WAL run");
+  const size_t bytes = InstallRange::compact_bytes(count, regular);
+  if (bytes > payload.size() - offset) fail("short compact WAL payload");
+  if (regular) {
+   const auto first = get64(data + 16), step = get64(data + 24);
+   if (count < 3 || !step || step > (uint64_t(INT64_MAX) - first) / (count - 1))
+    fail("invalid compact WAL stride");
+  }
+  int64_t last = 0;
+  bool known = state.lookup_high(id, last);
+  if (!known) ++added;
+  InstallRange(data, count, version, true).visit([&](const Item& item) {
+   if ((state.has_cutoff && item.t < state.cutoff) || (known && item.t <= last))
+    fail("invalid ordering in WAL");
+   last = item.t;
+   known = true;
+  });
+  ids.push_back(id);
+  remaining -= count;
+  offset += bytes;
+ }
+ if (remaining || offset != payload.size()) fail("invalid compact WAL length");
+ std::sort(ids.begin(), ids.end());
+ if (std::adjacent_find(ids.begin(), ids.end()) != ids.end()) fail("duplicate compact WAL series");
+ if (added > state.max_series - state.historical_series) fail("series limit exceeded during WAL replay");
+ if (!state.high->reserve_batch(ids)) throw ReplayCheckpointNeeded{};
+
+ offset = 8;
+ for (size_t i = 0; i < runs; ++i) {
+  const auto* data = payload.data() + offset;
+  const auto id = get64(data);
+  const auto count = get32(data + 8);
+  int64_t last = 0;
+  InstallRange(data, count, version, true).visit([&](const Item& item) {
+   state.series->append(id, item);
+   last = item.t;
+  });
+  state.high->publish_reserved(id, last, version);
+  offset += InstallRange::compact_bytes(count, get32(data + 12));
+ }
+ state.high->abort_reservations(ids);
+ state.historical_series += added;
+ state.version = version;
+}
+
 bool numbered_file(std::string_view name,std::string_view prefix,uint64_t& id) {
  if(name.substr(0,prefix.size())!=prefix)return false;
  name.remove_prefix(prefix.size());
@@ -84,7 +152,7 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
  s->single_sync_pipeline=options.single_sync_pipeline;
  s->max_active_queries=options.max_active_queries;s->max_query_series=options.max_query_series;s->max_active_query_series=options.max_active_query_series;s->max_active_query_heads=options.max_active_query_heads;s->max_series=options.max_series;
  auto lock=dir+"/LOCK"; s->lock_fd=::open(lock.c_str(),O_CREAT|O_RDWR|O_CLOEXEC,0644); if(s->lock_fd<0) sysfail("open lock"); if(flock(s->lock_fd,LOCK_EX|LOCK_NB)<0) sysfail("database locked");
- bool established=root_exists(dir,s->time_window_ticks,&s->bulk_identity);
+ bool established=root_exists(dir,s->time_window_ticks,s->root_format);
  check_database_files(dir,established);
  auto path=dir+"/WAL"; s->fd=::open(path.c_str(),O_RDWR|O_APPEND|O_CLOEXEC|(established?0:O_CREAT),0644); if(s->fd<0) sysfail(established?"open required WAL":"open WAL");
  sync_directory(dir);
@@ -129,8 +197,10 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
      // boundary below.
      if(!first||len!=8||!ver||ver>checkpoint_version)fail("WAL base marker requires matching checkpoint");
    }else{
-     if(type!=1&&type!=2&&type!=4)fail("unsupported WAL type");
-     if(type==4&&!bulk_marker&&(!s->bulk_identity||len<40||len>bulk_inline_limit))fail("invalid bulk WAL frame");
+     if(type!=1&&type!=2&&type!=4&&type!=5)fail("unsupported WAL type");
+     if(type==4&&!bulk_marker&&(s->root_format<RootFormat::Bulk||len<40||len>bulk_inline_limit))fail("invalid bulk WAL frame");
+     if(type==5&&(s->root_format<RootFormat::Compact||len<40||len%8||len>24*max_wal_batch_points))
+      fail("invalid compact WAL frame");
      if(type==1&&(!len||len%24||len/24>max_wal_batch_points))fail("invalid WAL batch");
      if(type==2&&len!=8)fail("invalid WAL expiration");
      if(wal_last==std::numeric_limits<Version>::max()||ver!=wal_last+1)fail("WAL version discontinuity");
@@ -154,6 +224,7 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
    }else if(ver>checkpoint_version){
       auto apply=[&]{
        if(type==4)s->replay_bulk(ver,payload);
+       else if(type==5)replay_compact(*s,ver,payload);
        else s->apply(uint8_t(type),ver,payload.data(),len);
       };
       try{apply();}
@@ -166,6 +237,7 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
        try{apply();}catch(const ReplayCheckpointNeeded&){fail("WAL replay transaction exceeds configured memory limits");}
       }
       ++s->recovery.replayed_transactions;if(type==1)s->recovery.replayed_points+=len/24;
+      if(type==5)s->recovery.replayed_points+=get32(payload.data());
    }
    wal_last=ver;
    first=false;

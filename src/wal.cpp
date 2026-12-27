@@ -64,6 +64,9 @@ class BatchIndex {
   } else {
    auto& entry = entries[slot - 1];
    if (point.timestamp <= entry.last) fail("timestamp order or expiration violation");
+   const uint64_t delta = uint64_t(point.timestamp) - uint64_t(entry.last);
+   if (entry.payload_count == 1) entry.step = delta;
+   else if (delta != entry.step) entry.step = 0;
    entry.last = point.timestamp;
    ++entry.payload_count;
   }
@@ -74,7 +77,8 @@ class BatchIndex {
 // A full ID check and unique first period are required before grouping
 // columns independently. The final period may be incomplete.
 size_t batch_period(const Point* points, size_t count, std::vector<BatchSeries>& entries) {
- const size_t stride = interleaved_stride(points, count, count, true);
+ uint64_t common_step = 0;
+ const size_t stride = interleaved_stride(points, count, count, true, &common_step);
  if (!stride) return 0;
  BatchIndex index(entries, stride);
  for (size_t i = 0; i < stride; ++i) {
@@ -89,8 +93,56 @@ size_t batch_period(const Point* points, size_t count, std::vector<BatchSeries>&
   auto& entry = entries[i];
   entry.payload_count = rows + (i < extra);
   entry.last = points[i + (entry.payload_count - 1) * stride].timestamp;
+  entry.step = common_step;
  }
  return stride;
+}
+
+size_t run_bytes(const BatchSeries& entry, bool compact) {
+ return compact ? InstallRange::compact_bytes(entry.payload_count, entry.step != 0)
+                : entry.payload_count * 24;
+}
+
+// The frame prefix stores point and run counts. Choose the representation
+// before allocating the payload so even a high-cardinality batch fits.
+bool prepare_runs(DB::State::Request& request) {
+ size_t bytes = 8;
+ for (auto& entry : request.batch_series) {
+  if (entry.payload_count < 3) entry.step = 0;
+  bytes += run_bytes(entry, true);
+ }
+ const bool compact = bytes < request.point_count * 24;
+ std::array<size_t, series_shards> cursor{};
+ for (const auto& entry : request.batch_series)
+  cursor[Series::shard_for(entry.id)] += run_bytes(entry, compact);
+ size_t next = compact ? 8 : 0;
+ for (auto& offset : cursor) {
+  const size_t length = offset;
+  offset = next;
+  next += length;
+ }
+ request.payload.resize(next);
+ if (compact) {
+  put32(request.payload.data(), uint32_t(request.point_count));
+  put32(request.payload.data() + 4, uint32_t(request.batch_series.size()));
+ }
+ for (auto& entry : request.batch_series) {
+  auto& offset = cursor[Series::shard_for(entry.id)];
+  entry.payload_cursor = offset;
+  offset += run_bytes(entry, compact);
+  if (!compact) continue;
+  auto* header = request.payload.data() + entry.payload_cursor;
+  put64(header, entry.id);
+  put32(header + 8, uint32_t(entry.payload_count));
+  put32(header + 12, entry.step != 0);
+  entry.payload_cursor += 16;
+  if (entry.step) {
+   put64(header + 16, uint64_t(entry.first));
+   put64(header + 24, entry.step);
+   entry.payload_cursor += 16;
+  }
+ }
+ return compact;
 }
 
 void encode_payload_point(uint8_t* out, const Point& point) {
@@ -187,25 +239,28 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
     }
     if(write_profiling)record_write_stage(&WriteProfileMetrics::request_group_and_validate,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-group_start).count()));
     request.grouped_payload = true;
-    std::array<size_t, series_shards> cursor{};
-    for (const auto& entry : request.batch_series)
-     cursor[Series::shard_for(entry.id)] += entry.payload_count * 24;
-    size_t next = 0;
-    for (auto& offset : cursor) {
-     const size_t bytes = offset;
-     offset = next;
-     next += bytes;
-    }
-    for (auto& entry : request.batch_series) {
-     auto& offset = cursor[Series::shard_for(entry.id)];
-     entry.payload_cursor = offset;
-     offset += 24 * entry.payload_count;
-    }
-    request.payload.resize(weight*24);
     auto encode_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+    request.compact = prepare_runs(request);
     auto encode_point = [&](const Point& point, BatchSeries& entry) {
-     encode_payload_point(request.payload.data() + entry.payload_cursor, point);
-     entry.payload_cursor += 24;
+     auto* out = request.payload.data() + entry.payload_cursor;
+     if (!request.compact) {
+      encode_payload_point(out, point);
+      entry.payload_cursor += 24;
+      return;
+     }
+     if (!entry.step) {
+      put64(out, uint64_t(point.timestamp));
+      out += 8;
+      entry.payload_cursor += 8;
+     }
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+     std::memcpy(out, &point.value, 8);
+#else
+     uint64_t bits;
+     std::memcpy(&bits, &point.value, 8);
+     put64(out, bits);
+#endif
+     entry.payload_cursor += 8;
     };
     if (stride) {
      constexpr size_t columns = 16;
@@ -313,6 +368,42 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
 #endif
  return request.result;
 }
+// Spread the wait for an overlapping flush across the available batch slots.
+// The first flush is the calibration sample. Slow writers pass immediately.
+void DB::State::pace_compact_write(std::unique_lock<std::mutex>& lock, const Request& head,
+                                   WriteTraceGroup* trace) {
+ if (!head.compact || head.sync || head.error || single_sync_pipeline ||
+     !checkpoint_running || frozen.empty() || !completed_flushes) return;
+ const auto used = series->points.load(std::memory_order_relaxed);
+ const auto pinned = budget->points.load(std::memory_order_relaxed) - used;
+ const auto available = budget->maximum - pinned;
+ if (!used || head.point_count > available || used > available - head.point_count) return;
+ const auto slots = available / head.point_count;
+ const double progress = double(used) / (slots * head.point_count);
+ const auto average_us = std::min<uint64_t>(250000, flush_microseconds / completed_flushes);
+ const auto deadline = flush_started + std::chrono::microseconds(uint64_t(average_us * progress * 1.1));
+ const auto start = std::chrono::steady_clock::now();
+ if (deadline <= start) return;
+ // Limit a single delay to one batch interval or 3 ms on a stalled SSD.
+ const auto cap = std::chrono::microseconds(std::min<uint64_t>(3000, average_us / slots));
+ ++write_backpressure_events;
+ maintenance_cv.wait_until(lock, std::min(deadline, start + cap), [&] {
+  return frozen.empty() || failed || write_shutdown;
+ });
+ if (write_shutdown) fail("database is closing");
+ if (failed) fail("engine poisoned; reopen required");
+ if (write_profiling) {
+  BackpressureEvent event;
+  event.start_us = std::chrono::duration_cast<std::chrono::microseconds>(start.time_since_epoch()).count();
+  event.duration_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+  event.reasons = CheckpointRunning;
+  event.buffered_points = used + pinned;
+  record_backpressure(event);
+  record_write_stage(&WriteProfileMetrics::backpressure_wait, event.duration_us);
+  if (trace) trace->backpressure_us += event.duration_us;
+ }
+}
+
 void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<CommitCompletion> predecessor,WriteTraceGroup* trace) noexcept {
  CommitGroup group;
  auto& prepared=group.prepared;auto& wal=group.wal;auto& watermark_ids=group.watermark_ids;auto& pending_high=group.pending_high;
@@ -324,6 +415,7 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
   wait_checkpoint_barrier();
   for(size_t i=0;i<count;++i){++queue_requests;queue_wait_microseconds+=requests[i]->wait_us;max_queue_wait_microseconds=std::max(max_queue_wait_microseconds,requests[i]->wait_us);}
   if(failed)fail("engine poisoned; reopen required");
+  pace_compact_write(lock, *requests[0], trace);
   prepared.reserve(count);
   size_t series_upper = 0;
   for (size_t i = 0; i < count; ++i) series_upper += requests[i]->batch_series.size();
@@ -394,7 +486,7 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
    }
   }
   if(write_profiling)record_write_stage(&WriteProfileMetrics::validation_and_grouping,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-validation_start).count()));
-  const bool direct_wal=prepared.size()==1&&prepared.front().type==1&&prepared.front().request->point_count>=1024&&prepared.front().request->batch_series.size()==1;
+  const bool direct_wal=prepared.size()==1&&prepared.front().type==1&&prepared.front().request->point_count>=1024;
   if(trace)trace->validation_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-validation_start).count());
   // Account all active and pending generations by the same resident charges
   // used by MemoryBudget, plus this group's points, newly created series,
@@ -421,7 +513,24 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
    add(additions.size()*memory_series_charge);
    return bytes;
   };
-  std::unordered_set<int64_t> affected_windows;for(const auto& item:prepared)if(item.type==1)for(size_t offset=0;offset<item.payload.size();offset+=24){int64_t timestamp;uint64_t bits=get64(item.payload.data()+offset+8);std::memcpy(&timestamp,&bits,8);affected_windows.insert(window_id(timestamp,time_window_ticks));}
+  std::unordered_set<int64_t> affected_windows;
+  bool compact_wal = false;
+  for (const auto& item : prepared) {
+   if (item.type != 1) continue;
+   const auto& request = *item.request;
+   compact_wal |= request.compact;
+   if (!background_maintenance) continue;
+   for (const auto& entry : request.batch_series) {
+    const auto first = window_id(entry.first, time_window_ticks);
+    affected_windows.insert(first);
+    if (first != window_id(entry.last, time_window_ticks)) {
+     // The original input remains valid until this request completes.
+     for (size_t i = 0; i < request.point_count; ++i)
+      affected_windows.insert(window_id(request.points[i].timestamp, time_window_ticks));
+     break;
+    }
+   }
+  }
   auto file_pressure=[&](){if(!background_maintenance)return false;for(auto window:affected_windows){size_t files=window_files(window);if(files>=compaction_backpressure_files)return true;}return false;};
   auto generation_pressure=[&](){return background_maintenance&&reserved_points&&(frozen.size()>=max_frozen_generations||pending_bytes()>max_pending_flush_bytes);};
   auto pressure_mask=[&](){return generation_backpressure_mask(reserved_points&&frozen.size()>=max_frozen_generations,false,frozen.size(),max_frozen_generations,reserved_points?pending_bytes():0,max_pending_flush_bytes,file_pressure());};
@@ -550,9 +659,9 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
     } else {
      for (const auto& entry : request.batch_series) {
       // The writer advanced each grouped cursor to the end of its run.
-      const size_t begin = request.grouped_payload ? entry.payload_cursor - 24 * entry.payload_count : 0;
+      const size_t begin = request.grouped_payload ? entry.payload_cursor - run_bytes(entry, request.compact) : 0;
       install_shards[Series::shard_for(entry.id)].push_back(
-          {data + begin, entry.payload_count, item.version});
+          {data + begin, entry.payload_count, item.version, request.compact});
      }
     }
    }
@@ -565,13 +674,13 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
   if(direct_wal){
    auto& item=prepared.front();
    auto& header=group.wal_header;
-   encode_wal_header(header.data(),uint32_t(item.payload.size()),item.version,item.type);
+   encode_wal_header(header.data(),uint32_t(item.payload.size()),item.version,item.frame_type());
    group.wal_vectors[0]={header.data(),header.size()};
    group.wal_vectors[1]={item.payload.data(),item.payload.size()};
   }else for(const auto& item:prepared){
    const size_t begin=wal.size();
    wal.resize(begin+wal_header_bytes);
-   encode_wal_header(wal.data()+begin,uint32_t(item.payload.size()),item.version,item.type);
+   encode_wal_header(wal.data()+begin,uint32_t(item.payload.size()),item.version,item.frame_type());
    wal.insert(wal.end(),item.payload.begin(),item.payload.end());
   }
   if(write_profiling)record_write_stage(&WriteProfileMetrics::wal_encode,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-wal_encode_start).count()));
@@ -583,6 +692,10 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
    try {
     auto wal_lock_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};std::unique_lock<std::mutex> wal_lock(wal_mu);if(write_profiling)record_write_stage(&WriteProfileMetrics::wal_lock_wait,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-wal_lock_start).count()));
     if(single_sync_pipeline&&group.wal_generation!=wal_generation)fail("WAL generation changed while commit was pending");
+    if (compact_wal && root_format < RootFormat::Compact) {
+     install_root(directory, time_window_ticks, RootFormat::Compact);
+     root_format = RootFormat::Compact;
+    }
     append_wal_group(fd,group,direct_wal,wal_write_attempted,wal_write_elapsed);
 #if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
     // A hint only. Rotation still synchronizes the committed WAL prefix and tail.

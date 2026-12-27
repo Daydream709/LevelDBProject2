@@ -152,16 +152,20 @@ struct SegmentDirectory {
 // check that the first row is unique before consuming independent columns.
 // Streaming chunks validate timestamps against their open tails instead.
 inline size_t interleaved_stride(const Point* points, size_t count, size_t limit,
-                                 bool check_timestamps) {
+                                 bool check_timestamps, uint64_t* common_step = nullptr) {
  limit = std::min(limit, count / 2);
  size_t stride = 1;
  while (stride <= limit && points[stride].series_id != points[0].series_id) ++stride;
  if (stride > limit) return 0;
+ uint64_t step = uint64_t(points[stride].timestamp) - uint64_t(points[0].timestamp);
  for (size_t i = stride; i < count; ++i) {
   if (points[i].series_id != points[i - stride].series_id) return 0;
   if (check_timestamps && points[i].timestamp <= points[i - stride].timestamp)
    fail("timestamp order or expiration violation");
+  if (common_step && uint64_t(points[i].timestamp) - uint64_t(points[i - stride].timestamp) != step)
+   step = 0;
  }
+ if (common_step) *common_step = step;
  return stride;
 }
 
@@ -178,7 +182,12 @@ struct BulkInput {
  }
 };
 
-struct BatchSeries {uint64_t id;int64_t first,last;size_t payload_count=0,payload_cursor=0;};
+struct BatchSeries {
+ uint64_t id;
+ int64_t first, last;
+ size_t payload_count = 0, payload_cursor = 0;
+ uint64_t step = 0;
+};
 constexpr size_t bulk_inline_limit = 512 * 1024;
 struct Ingest {
  Version version = 0;
@@ -209,7 +218,8 @@ inline uint32_t generation_backpressure_mask(bool freeze,bool checkpoint,size_t 
 }
 struct DB::State {
  size_t bulk_workspace_bytes=0, bulk_merge_fan_in=0, bulk_output_buffer_bytes=0;
- bool bulk_identity=false;
+ std::chrono::steady_clock::time_point flush_started{};
+ RootFormat root_format = RootFormat::Ordinary;
  BulkMetrics bulk;
  std::vector<IngestRef> pending_ingests;
  std::vector<WindowRef> query_windows(int64_t first,int64_t last) const;
@@ -264,7 +274,7 @@ struct DB::State {
   } release_signal;
   uint8_t type;const Point* points;size_t point_count;int64_t cutoff;bool sync;Version result=0;std::exception_ptr error;bool done=false,ready=false;
   std::chrono::steady_clock::time_point enqueued,ready_at;uint64_t wait_us=0,prepare_us=0,ready_wait_us=0,profile_id=0,profile_group_id=0; bool profile_sampled=false;
-  bool grouped_payload = false;
+  bool grouped_payload = false, compact = false;
   bool interleaved() const { return !grouped_payload && batch_series.size() > 1; }
   std::vector<uint8_t> payload;std::vector<BatchSeries> batch_series;MemoryCharge request_memory;
   Request(State* owner,uint8_t t,const Point* p,size_t n,int64_t c,bool s):release_signal(owner),type(t),points(p),point_count(n),cutoff(c),sync(s),enqueued(std::chrono::steady_clock::now()){}
@@ -303,7 +313,13 @@ struct DB::State {
   }
  };
  struct CommitGroup {
-  struct Prepared {Request* request;uint8_t type;Version version;std::vector<uint8_t> payload;};
+  struct Prepared {
+   Request* request;
+   uint8_t type;
+   Version version;
+   std::vector<uint8_t> payload;
+   uint32_t frame_type() const { return request->compact ? 5 : type; }
+  };
   std::vector<Prepared> prepared;
   std::vector<uint8_t> wal;
   std::vector<uint64_t> watermark_ids;
@@ -346,6 +362,7 @@ struct DB::State {
  std::mutex queue_mu;std::condition_variable queue_cv;std::deque<Request*> queue;size_t queued_points=0;uint32_t group_commit_wait_us=0;size_t queue_active=0,active_submitters=0;bool single_sync_pipeline=false,pipeline_admission_ready=false,write_admission_closed=false,test_group_pause_used=false,test_submit_release_pause_used=false;std::shared_ptr<CommitCompletion> pipeline_followup_completion;
  void shutdown_writes();
  Version submit(uint8_t type,const Point* points,size_t point_count,int64_t cutoff,bool sync,PointSource* source=nullptr);
+ void pace_compact_write(std::unique_lock<std::mutex>& lock, const Request& head, WriteTraceGroup* trace);
  void process_group(Request** requests,size_t count,std::shared_ptr<CommitCompletion> predecessor,WriteTraceGroup* trace) noexcept;
  void append_wal_group(int wal_fd,CommitGroup& group,bool direct,bool& attempted,uint64_t& elapsed);
  void sync_wal_group(int wal_fd,size_t group_size,bool& attempted,uint64_t& elapsed);

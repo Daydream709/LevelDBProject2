@@ -279,9 +279,9 @@ Version DB::State::commit_bulk(BulkInput& source,bool sync,uint64_t wait_us) {
  start=Clock::now();
  tx.reserve();
  lock.unlock();
- if(!bulk_identity){
-  install_root(directory,time_window_ticks,true);
-  bulk_identity=true;
+ if(root_format<RootFormat::Bulk){
+  install_root(directory,time_window_ticks,RootFormat::Bulk);
+  root_format=RootFormat::Bulk;
  }
  tx.encode(group);
  const auto prepare_time=elapsed_us(start);
@@ -353,7 +353,7 @@ Version DB::State::commit_bulk(BulkInput& source,bool sync,uint64_t wait_us) {
 
 void DB::State::replay_bulk(Version ver,const std::vector<uint8_t>& payload) {
  const auto* p=payload.data();
- if(!bulk_identity||ver!=version+1||payload.size()<prefix_bytes||get32(p)!=1||
+ if(root_format<RootFormat::Bulk||ver!=version+1||payload.size()<prefix_bytes||get32(p)!=1||
     get32(p+4)>1||get64(p+8)!=ver)fail("invalid bulk reference");
  const uint64_t points=get64(p+16),files=get64(p+24),series_count=get64(p+32);
  if(!points||!files||files>points||!series_count||series_count>max_series||

@@ -10,7 +10,7 @@ cmake --build build -j2
 cmake -E chdir build ctest --output-on-failure
 ```
 
-需要故障注入的 CTest 用例链接独立的 `tsdb_fault` 构建。当前引擎可打开 `TSDBROOT4` 和 `TSDBROOT5`。第一次准备写入大事务引用时会将库升级到 `TSDBROOT5`，升级后旧版引擎拒绝打开。更早格式需用对应旧版导出后重新导入。
+需要故障注入的 CTest 用例链接独立的 `tsdb_fault` 构建。当前引擎可打开 `TSDBROOT4`、`TSDBROOT5` 和 `TSDBROOT6`。大事务引用帧要求至少 ROOT5，普通事务紧凑帧要求 ROOT6。首次使用时引擎先原子升级库身份。升级后，降级到只支持较早身份的版本需导出后重新导入。
 
 ## 存储和写入语义
 
