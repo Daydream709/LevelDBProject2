@@ -351,8 +351,10 @@ size_t Segment::decode_payload(const SegmentBlock& block,std::array<Item,block_p
 }
 
 uint64_t Segment::lower_bound(const SegmentEntry& entry,int64_t timestamp,std::array<Item,block_points>& scratch,size_t& count,SegmentBlockCache* cache,std::shared_ptr<DecodedBlock>* cached,uint64_t* requests,uint64_t* bytes,bool defer_whole_block,bool sparse) const {
- uint64_t lo=0,hi=entry.block_count;
- bool whole=false;
+ // Admission validated the first block against entry.low. A covered
+ // series needs no block-index search to find its first point.
+ bool whole = timestamp <= entry.low;
+ uint64_t lo = 0, hi = whole ? 0 : entry.block_count;
  while(lo<hi){
   uint64_t middle=lo+(hi-lo)/2;
   const auto block=read_block_index(entry.first_block+middle,sparse);

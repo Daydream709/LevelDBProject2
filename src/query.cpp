@@ -185,6 +185,7 @@ class ScanImpl final:public ScanCursor {
  }
  // Refill only: callers have already exhausted the current decoded range.
  bool stream_large_scan=false;
+ bool compact_aggregate_heads=false;
  Item read_disk(DiskStream& stream,uint64_t point){
   if constexpr(AggregateOrder&&Counting){
    stream.summarized=0;
@@ -209,8 +210,11 @@ class ScanImpl final:public ScanCursor {
   stream.cached.reset();uint64_t local_block=point/Segment::block_points;
   SegmentBlockKey key{stream.segment->file_id,stream.entry.first_block+local_block};
   stream.cached=s->segment_block_cache.find(key);size_t count=0;
+  const bool short_head = compact_aggregate_heads && !point && stream.entry.count < Segment::block_points;
+  auto candidate = std::move(reusable);
+  if (!stream.cached && !candidate && !short_head) candidate = s->segment_block_cache.create(key);
   if(stream.cached)count=stream.cached->count;
-  else if(auto candidate=reusable?std::move(reusable):s->segment_block_cache.create(key)){
+  else if(candidate){
    candidate->count=stream.segment->read_block(stream.entry,local_block,candidate->items,nullptr,nullptr,nullptr,true,stream.sparse_index);
    // Keep block zero shared for early close and repeated prefix reads.
    stream.private_block=stream_large_scan && local_block!=0 && stream.entry.count/Segment::block_points>=3;
@@ -1013,6 +1017,12 @@ class ScanImpl final:public ScanCursor {
    auto& window=windows[window_pos++];
    segments.insert(segments.end(),window->files.begin(),window->files.end());
    if(!speculative)window.reset();
+  }
+  if constexpr (AggregateOrder) {
+   // Wide aggregates can pin more leading blocks than the shared cache
+   // holds. Charge short streams only for the items they actually use.
+   const size_t capacity = s->segment_block_cache.capacity_blocks();
+   compact_aggregate_heads = !sorted.empty() && files > capacity / sorted.size();
   }
   const auto first_window=window_id(start,s->time_window_ticks);
   const auto last_window=window_id(int64_t(__int128(end)-1),s->time_window_ticks);

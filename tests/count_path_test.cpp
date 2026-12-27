@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <unistd.h>
@@ -32,8 +33,44 @@ static void check(DB& db,const std::vector<uint64_t>& ids,int64_t start,int64_t 
  for(auto& kv:expected){auto& a=kv.second;if(op==Operation::Avg)a.value/=double(a.count);assert(agg->next(got));assert(got.series_id==a.series_id&&got.bucket_start==a.bucket_start&&got.bucket_end==a.bucket_end&&got.count==a.count);if(op==Operation::Count)assert(bits(got.value)==bits(a.value));else {if(std::isnan(a.value))assert(std::isnan(got.value));else assert(bits(got.value)==bits(a.value));}}
  assert(!agg->next(got));assert(db.metrics().active_queries==0&&db.metrics().active_query_heads==0);
 }
+// The same cardinality can justify different index widths. A wide aggregate
+// must retain the first value even when the cache holds only one decoded head.
+static void short_blocks(const std::filesystem::path& path) {
+ Options options;
+ options.background_maintenance = false;
+ options.segment_block_cache_bytes = 8192;
+ options.time_window_ticks = 1000;
+ auto db = DB::open(path.string(), options);
+ std::vector<uint64_t> ids;
+ std::vector<Point> points;
+ for (uint64_t id = 1; id <= 48; ++id) {
+  ids.push_back(id);
+  for (int i = 0; i < 48; ++i) {
+   const uint64_t raw = 0x3ff0000000000000ULL |
+       (((id * 48 + i) * 0x9e3779b97f4a7c15ULL) & 0xfffffffffffffULL);
+   double value;
+   std::memcpy(&value, &raw, sizeof value);
+   points.push_back({id, -1000 + 10 * i, i ? value : -0.0});
+  }
+ }
+ db->write_batch(points);
+ db->checkpoint();
+ db.reset();
+ std::ifstream file(path / "SEG7-1", std::ios::binary);
+ file.seekg(112);
+ assert(file.get() == 64);
+ db = DB::open(path.string(), options);
+ for (auto op : {Operation::Count, Operation::Sum, Operation::Min, Operation::Max, Operation::Avg}) {
+  check(*db, ids, -1000, 0, 1000, op, false);
+  check(*db, ids, -999, -546, 110, op, false);
+ }
+ check(*db, ids, -1000, 0, 1000, Operation::Count, true);
+ check(*db, ids, -1000, 0, 1000, Operation::Count, false);
+}
+
 int main(){
  auto root=std::filesystem::temp_directory_path()/("tsdb-count-path-"+std::to_string(getpid()));
+ short_blocks(root / "short");
  for(size_t cache:{size_t(0),size_t(8192),size_t(16*1024*1024)}){
   Options o;o.background_maintenance=false;o.segment_block_cache_bytes=cache;o.time_window_ticks=1000;
   auto db=DB::open((root/std::to_string(cache)).string(),o);

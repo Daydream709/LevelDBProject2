@@ -225,7 +225,10 @@ class SegmentWriter {
   off_t block_offset=::lseek(fd_,0,SEEK_CUR);if(block_offset<0)sysfail("locate segment block index");
   // One index stride per file keeps row lookup constant time. Sparse L0
   // segments would otherwise spend 32 extra bytes on even a single point.
-  const size_t row_bytes=point_count_/blocks_.size()>=64?Segment::summary_row:Segment::base_row;
+  const bool tail = !bulk_ && !compaction_ &&
+      body_bytes_ / blocks_.size() >= 8 * (Segment::summary_row - Segment::base_row);
+  const size_t row_bytes = point_count_ / blocks_.size() >= 64 || tail
+      ? Segment::summary_row : Segment::base_row;
   for(const auto& entry:blocks_){
    static_assert(Segment::base_row==32 && Segment::summary_row==64);
    auto row=index_row(row_bytes,SegmentBlockIndex,2);
