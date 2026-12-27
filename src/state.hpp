@@ -174,6 +174,7 @@ inline size_t interleaved_stride(const Point* points, size_t count, size_t limit
 struct BulkInput {
  PointSpan span;
  PointSource* stream;
+ size_t checked_stride = 0; // Valid only for the complete borrowed span.
  PointSpan next_chunk() {
   if (stream) return stream->next_chunk();
   auto chunk = span;
@@ -221,6 +222,7 @@ struct DB::State {
  std::chrono::steady_clock::time_point flush_started{};
  RootFormat root_format = RootFormat::Ordinary;
  BulkMetrics bulk;
+ Version adopting_through = 0;
  std::vector<IngestRef> pending_ingests;
  std::vector<WindowRef> query_windows(int64_t first,int64_t last) const;
  size_t window_files(int64_t id) const {
@@ -228,7 +230,12 @@ struct DB::State {
   for(const auto& ingest:pending_ingests)count+=ingest->directory->count(id);
   return count;
  }
- Version commit_bulk(BulkInput&,bool sync,uint64_t wait_us);
+ // Only a replayable queue head can build at a tentative version.
+ struct BulkTurn {
+  Version predecessor = 0;
+  bool eligible = false;
+ };
+ Version commit_bulk(BulkInput&, bool sync, uint64_t wait_us, BulkTurn&);
  void replay_bulk(Version version,const std::vector<uint8_t>& payload);
  std::mutex mu; std::mutex flush_mu,checkpoint_mu,compaction_mu,wal_mu,wal_sync_mu; std::condition_variable background_cv,compaction_cv,commit_cv,maintenance_cv;
  std::mutex query_mu;size_t active_queries=0,active_query_series=0,active_query_heads=0,max_active_queries=0,max_query_series=0,max_active_query_series=0,max_active_query_heads=0;
@@ -359,6 +366,7 @@ struct DB::State {
   return false;
  }
  uint64_t profile_next_request=0,profile_next_group=0;
+ Version bulk_handoff = 0; // Under queue_mu, zero closes admission to the builder.
  std::mutex queue_mu;std::condition_variable queue_cv;std::deque<Request*> queue;size_t queued_points=0;uint32_t group_commit_wait_us=0;size_t queue_active=0,active_submitters=0;bool single_sync_pipeline=false,pipeline_admission_ready=false,write_admission_closed=false,test_group_pause_used=false,test_submit_release_pause_used=false;std::shared_ptr<CommitCompletion> pipeline_followup_completion;
  void shutdown_writes();
  Version submit(uint8_t type,const Point* points,size_t point_count,int64_t cutoff,bool sync,PointSource* source=nullptr);

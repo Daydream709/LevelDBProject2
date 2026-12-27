@@ -1,5 +1,6 @@
 #include "bulk_build.hpp"
 #include "bulk_output.hpp"
+#include <optional>
 
 namespace tsdb {
 using namespace internal;
@@ -42,7 +43,21 @@ struct Transaction final : BulkSink {
  std::unordered_map<uint64_t,size_t> positions;
  size_t added=0;
  uint64_t bytes=0;
+ int64_t last_window = 0;
  bool pinned=false, keep=false;
+ bool defer_validation = false;
+
+ // Check each distinct series against the latest committed version. Keep
+ // the critical section bounded even for uncached, disk-backed watermarks.
+ void validate_first(uint64_t id, int64_t timestamp) {
+  std::lock_guard<std::mutex> guard(state.mu);
+  int64_t prior = 0;
+  const bool known = state.lookup_high(id, prior);
+  if ((state.has_cutoff && timestamp < state.cutoff) || (known && timestamp <= prior))
+   fail("timestamp order or expiration violation");
+  if (!known && ++added > state.max_series - state.historical_series)
+   fail("series limit exceeded");
+ }
  explicit Transaction(DB::State& s,Version v):state(s),output(bulk_output(s)) {
   ingest->version=v;
   ingest->charge.acquire(s.memory,512);
@@ -60,14 +75,7 @@ struct Transaction final : BulkSink {
  }
  void first(uint64_t id,int64_t timestamp) override {
   if(rows.size()==state.max_series)fail("series limit exceeded");
-  {
-   std::lock_guard<std::mutex> guard(state.mu);
-   int64_t prior=0;
-   bool known=state.lookup_high(id,prior);
-   if((state.has_cutoff&&timestamp<state.cutoff)||(known&&timestamp<=prior))
-    fail("timestamp order or expiration violation");
-   if(!known&&++added>state.max_series-state.historical_series)fail("series limit exceeded");
-  }
+  if (!defer_validation) validate_first(id, timestamp);
   // Includes hash nodes/buckets, the growing row vector and reservation IDs.
   staging.reserve_more(state.memory,128);
   positions.emplace(id,rows.size());
@@ -77,6 +85,7 @@ struct Transaction final : BulkSink {
   rows[positions.at(id)].last=timestamp;
  }
  void block(int64_t window,uint64_t id,const SegmentBlock& meta,const uint8_t* data) override {
+  last_window = window;
   output->block(window,id,meta,data);
  }
  void prepare() {
@@ -238,23 +247,69 @@ std::vector<WindowRef> DB::State::query_windows(int64_t first,int64_t last) cons
  return windows;
 }
 
-Version DB::State::commit_bulk(BulkInput& source,bool sync,uint64_t wait_us) {
+Version DB::State::commit_bulk(BulkInput& source, bool sync, uint64_t wait_us, BulkTurn& turn) {
  Version next;
  {
   std::lock_guard<std::mutex> lock(mu);
   if(failed||write_shutdown)fail("database unavailable for bulk commit");
   if(version==UINT64_MAX)fail("commit version exhausted");
-  next=version+1;
+  next = (turn.predecessor ? turn.predecessor : version) + 1;
   ++queue_requests;
   queue_wait_microseconds+=wait_us;
   max_queue_wait_microseconds=std::max(max_queue_wait_microseconds,wait_us);
  }
- // The FIFO owner is exclusive. Checkpoints and readers can still progress.
- Transaction tx(*this,next);
- auto start=Clock::now();
- auto stats=build_bulk(*this,source,next,tx);
- if(!stats.points)return next-1;
- tx.ingest->points=stats.points;
+ auto start = Clock::now();
+ std::optional<Transaction> building;
+ BulkBuildStats stats;
+ bool overlap = false;
+ for (;;) {
+  auto& tx = building.emplace(*this, next);
+  tx.defer_validation = turn.predecessor != 0;
+  // Only replayable spans receive a predecessor. Keep the original input
+  // intact until its tentative version is confirmed.
+  BulkInput input = source;
+  stats = build_bulk(*this, input, next, tx);
+  if (!stats.points) return next - 1;
+  tx.ingest->points = stats.points;
+  if (!turn.eligible) break;
+
+  const Version expected = turn.predecessor;
+  if (expected) {
+   std::unique_lock<std::mutex> lock(queue_mu);
+   queue_cv.wait(lock, [&] { return queue_active == 1; });
+   turn.predecessor = 0;
+   lock.unlock();
+   {
+    std::lock_guard<std::mutex> guard(mu);
+    if (failed || write_shutdown) fail("database unavailable for bulk commit");
+    if (version != expected) {
+     // No WAL frame was committed. The next emplace discards the private
+     // files, then rebuilds once at the first available version.
+     next = version + 1;
+     continue;
+    }
+   }
+   for (const auto& row : tx.rows) tx.validate_first(row.id, row.first);
+  }
+  std::lock_guard<std::mutex> guard(mu);
+  // A split transaction can straddle a window already under pressure.
+  // Keep those boundaries serial even when the last window is empty.
+  const auto files = window_files(tx.last_window);
+  overlap = tx.output->files.empty() && files <= compaction_trigger_files &&
+            (!compaction_running || files < compaction_trigger_files / 2);
+  break;
+ }
+ auto& tx = *building;
+ // All shared encoder jobs have drained. Leave room for a builder
+ // and both transactions' publication state before waking the queue head.
+ if (overlap && next != UINT64_MAX) {
+  const auto available = memory->maximum - memory->used.load(std::memory_order_relaxed);
+  if (available >= bulk_workspace_bytes && available - bulk_workspace_bytes >= bulk_workspace_bytes / 2) {
+   std::lock_guard<std::mutex> guard(queue_mu);
+   bulk_handoff = next;
+   queue_cv.notify_all();
+  }
+ }
  tx.prepare();
  auto build_time=elapsed_us(start);
  CommitGroup group;
@@ -339,9 +394,27 @@ Version DB::State::commit_bulk(BulkInput& source,bool sync,uint64_t wait_us) {
   // Publish several ingests together so that a fast compactor can pick up
   // fuller L0 runs. Descriptors and windows under pressure are urgent.
   const size_t adoption_batch=std::min<size_t>(compaction_trigger_files,4);
-  bool due=pending_ingests.size()>=adoption_batch||!tx.ingest->descriptor.empty();
+  // The captured prefix is still visible in pending_ingests until
+  // publication. Schedule another checkpoint only for a full new cohort.
+  const bool fresh = pending_ingests.size() >= adoption_batch &&
+      pending_ingests[pending_ingests.size() - adoption_batch]->version > adopting_through;
+  bool due = fresh || !tx.ingest->descriptor.empty();
   for(const auto& w:tx.ingest->directory->windows){
-   if(window_files(w->id)>=compaction_backpressure_files){
+   const size_t visible = window_files(w->id);
+   if (visible >= compaction_backpressure_files) {
+    due = true;
+    break;
+   }
+   if (!turn.eligible || visible < compaction_trigger_files) continue;
+   auto it = directory_view->lower_bound(w->id);
+   size_t higher = 0;
+   if (it != directory_view->windows.end() && (*it)->id == w->id) {
+    for (const auto& ref : (*it)->files) higher += ref.level != 0;
+   }
+   // Start adopting at a complete group of L0 inputs. A partially
+   // compacted window may already have several higher-level files.
+   if (visible - higher >= compaction_trigger_files &&
+       directory_view->count(w->id) - higher < compaction_trigger_files) {
     due=true;
     break;
    }

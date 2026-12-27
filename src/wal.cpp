@@ -212,6 +212,13 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
  if(type==1 && point_count>max_group_points && !fits_ordinary_batch(*this,point_count,1))type=4;
  const size_t weight=type==1 ? point_count : 0;
  Request request(this,type,points,weight,cutoff,sync);
+ // Only bounded, replayable inputs can encode ahead. Streams, sync writes
+ // and transactions that may require the entire workspace are FIFO barriers.
+ constexpr size_t max_overlap_points = 6 * 1024 * 1024 / sizeof(Point);
+ BulkTurn turn;
+ turn.eligible = type == 4 && !sync && !source &&
+                 point_count >= Options::bulk_threshold_points &&
+                 point_count <= max_overlap_points && bulk_workspace_bytes >= 64 * 1024 * 1024;
  auto request_reserve_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
  request.request_memory.acquire(memory,256+weight*request_point_bytes);
  if(write_profiling)record_write_stage(&WriteProfileMetrics::request_initial_reserve,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-request_reserve_start).count()));
@@ -221,10 +228,17 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
   if(write_profiling)request.profile_id=++profile_next_request;
   queue.push_back(&request);queued_points+=weight;
  }
+ size_t checked_stride = 0;
  // Prepare caller-owned input concurrently with other writers. The request
  // already owns a FIFO queue slot and its point weight, so preparation memory
  // remains bounded by the existing queue admission limits.
  try {
+  if (turn.eligible) {
+   checked_stride = interleaved_stride(points, point_count, max_group_points, true);
+   // A partial last period leaves uneven per-series block boundaries.
+   // Keep such spans on the usual publication and checkpoint schedule.
+   turn.eligible = checked_stride && point_count % checked_stride == 0;
+  }
   if(type==1){
    request.batch_series.reserve(weight);
    bool group_payload=false;if(weight>=1024&&weight>1)for(size_t i=1;i<weight;++i)if(points[i].series_id!=points[0].series_id){group_payload=true;break;}
@@ -298,8 +312,15 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
  request.type=type;
  request.ready=true;if(write_profiling)request.ready_at=std::chrono::steady_clock::now();queue_cv.notify_all();
  while(!request.done){
-  const bool pipeline_follower=single_sync_pipeline&&queue_active==1&&pipeline_admission_ready&&request.sync&&request.type==1&&request.point_count&&!request.error;
-  if((queue_active==0||pipeline_follower)&&!queue.empty()&&queue.front()==&request&&request.ready){
+  const bool at_head = !queue.empty() && queue.front() == &request && request.ready;
+  const bool pipeline_follower = at_head && single_sync_pipeline && queue_active == 1 &&
+      pipeline_admission_ready && request.sync && request.type == 1 && request.point_count && !request.error;
+  const bool bulk_follower = at_head && queue_active == 1 && turn.eligible && bulk_handoff && !request.error;
+  if (at_head && (queue_active == 0 || pipeline_follower || bulk_follower)) {
+   if (bulk_follower) {
+    turn.predecessor = bulk_handoff;
+    bulk_handoff = 0;
+   }
    auto predecessor=single_sync_pipeline?std::move(pipeline_followup_completion):std::shared_ptr<CommitCompletion>{};
    ++queue_active;pipeline_admission_ready=false;std::array<Request*,64> selected{};size_t count=0,points_in_group=0,group_charge=0,group_series_upper=0;
    auto collect_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
@@ -348,12 +369,17 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
    if(write_profiling){trace_id=++profile_next_group;trace_sampled=(trace_id%16)==1;for(size_t i=0;i<count;++i){selected[i]->profile_group_id=trace_id;selected[i]->profile_sampled=trace_sampled;}if(trace_sampled)trace_start=std::chrono::steady_clock::now();}
    WriteTraceGroup event;
    lock.unlock();
-   if(request.type==4){
-    BulkInput batch{{points,point_count},source};
-    try {request.result=commit_bulk(batch,request.sync,request.wait_us);}
-    catch(...) {request.error=std::current_exception();}
-   }else process_group(selected.data(),count,std::move(predecessor),trace_sampled?&event:nullptr);
+   if (request.type == 4) {
+    if (!request.error) {
+     BulkInput batch{{points, point_count}, source, checked_stride};
+     try { request.result = commit_bulk(batch, request.sync, request.wait_us, turn); }
+     catch (...) { request.error = std::current_exception(); }
+    }
+   } else process_group(selected.data(),count,std::move(predecessor),trace_sampled?&event:nullptr);
    lock.lock();
+   // A builder that failed before validation still completes in FIFO order.
+   if (turn.predecessor) queue_cv.wait(lock, [&] { return queue_active == 1; });
+   if (turn.eligible) bulk_handoff = 0;
    if(trace_sampled){event.id=trace_id;event.requests=count;event.points=points_in_group;event.elapsed_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-trace_start).count());for(size_t i=0;i<count;++i)event.failures+=bool(selected[i]->error);std::lock_guard<std::mutex> profile_lock(write_profile_mu);try{if(write_profile.trace_groups.size()<WriteProfileMetrics::trace_capacity)write_profile.trace_groups.push_back(event);else ++write_profile.trace_groups_dropped;}catch(const std::bad_alloc&){++write_profile.trace_groups_dropped;}}
    for(size_t i=0;i<count;++i)selected[i]->done=true;
    --queue_active;if(!queue_active){pipeline_admission_ready=false;if(single_sync_pipeline)pipeline_followup_completion=selected[0]->release_signal.completion;}queue_cv.notify_all();

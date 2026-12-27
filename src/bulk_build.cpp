@@ -495,8 +495,9 @@ class Builder {
    sink_.last(id, input[column + (rows - 1) * stride].timestamp);
   }
  }
- bool transpose(const Point* input, size_t count, bool complete = false) {
-  const size_t stride = interleaved_stride(input, count, input_points_, complete);
+ bool transpose(const Point* input, size_t count, bool complete = false, size_t checked = 0) {
+  const size_t stride = checked && checked <= input_points_
+      ? checked : interleaved_stride(input, count, input_points_, complete);
   if (!stride) return false;
   // The full fallback index is already budgeted. For a complete batch
   // allocate only the small table needed to check the first period.
@@ -598,7 +599,7 @@ class Builder {
    if (!chunk.data || chunk.size > std::numeric_limits<size_t>::max() / sizeof(Point) ||
        chunk.size > std::numeric_limits<uint64_t>::max() - stats_.points)
     fail("invalid bulk input span");
-   if (source.stream || jobs_.empty() || !transpose(chunk.data, chunk.size, true)) {
+   if (source.stream || jobs_.empty() || !transpose(chunk.data, chunk.size, true, source.checked_stride)) {
     if (rows_.empty()) prepare_buckets();
     process(chunk.data, chunk.size);
    }

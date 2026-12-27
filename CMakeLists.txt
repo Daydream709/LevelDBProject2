@@ -124,7 +124,7 @@ foreach(fault_test IN ITEMS bulk_commit_test three_generations_test three_genera
 endforeach()
 
 target_include_directories(tsdb_pipeline_pressure_test PRIVATE src)
-foreach(bulk_test IN ITEMS bulk_fd bulk_fault bulk_api)
+foreach(bulk_test IN ITEMS bulk_fd bulk_fault bulk_api bulk_handoff_test)
   add_executable(tsdb_${bulk_test} tests/${bulk_test}.cpp)
   target_compile_definitions(tsdb_${bulk_test} PRIVATE TSDB_FAULT_INJECTION)
   target_compile_options(tsdb_${bulk_test} PRIVATE -UNDEBUG)

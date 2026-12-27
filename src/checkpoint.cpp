@@ -619,7 +619,7 @@ class WalRotation {
 struct Running {
  State& state;
  explicit Running(State& s):state(s){std::lock_guard<std::mutex> lock(state.mu);state.checkpoint_running=true;}
- ~Running(){std::lock_guard<std::mutex> lock(state.mu);state.checkpoint_running=false;state.maintenance_cv.notify_all();state.background_cv.notify_all();}
+ ~Running(){std::lock_guard<std::mutex> lock(state.mu);state.adopting_through=0;state.checkpoint_running=false;state.maintenance_cv.notify_all();state.background_cv.notify_all();}
 };
 // Construct and destroy while holding State::mu. A checkpoint is serialized
 // by flush_mu, so at most one such admission barrier can exist.
@@ -688,23 +688,20 @@ bool compact_once(State& s){
     }
     while(first<files.size()&&files[first].level==level)++first;
    }
-   // When the producer runs ahead of compaction, the smallest L0
-   // files may come from distant transactions. Prefer an adjacent group
-   // of full fan-in when it fits the same input budget.
-   if (source_level == 0 && candidates.size() == 8 && files.size() > 8 && files[8].level == 0) {
-    std::partial_sort(files.begin(), files.begin() + 8, files.end(), [](const auto& a, const auto& b) {
-     if (a.level != b.level) return a.level < b.level;
-     return a.segment->file_id < b.segment->file_id;
+   if (!source_level && candidates.size() >= 2 &&
+       std::all_of(files.begin(), files.end(), [](const auto& ref) {
+        return ref.level || ref.segment->min_version == ref.segment->max_version;
+       })) {
+    const size_t limit = candidates.size();
+    std::partial_sort(files.begin(), files.begin() + limit, files.end(), [](const auto& a, const auto& b) {
+     return std::tie(a.level, a.segment->min_timestamp, a.segment->min_version, a.segment->file_id) <
+            std::tie(b.level, b.segment->min_timestamp, b.segment->min_version, b.segment->file_id);
     });
     size_t remaining = s.compaction_max_input_bytes;
     size_t count = 0;
-    while (count < 8) {
-     const auto& segment = *files[count].segment;
-     if (segment.min_version != segment.max_version || segment.file_bytes > remaining) break;
-     remaining -= segment.file_bytes;
-     ++count;
-    }
-    if (count == 8) candidates.assign(files.begin(), files.begin() + 8);
+    while (count < limit && files[count].segment->file_bytes <= remaining)
+     remaining -= files[count++].segment->file_bytes;
+    if (count == limit) candidates.assign(files.begin(), files.begin() + limit);
    }
    if(candidates.empty()){
     candidates.assign(files.begin(),files.begin()+2);
@@ -920,6 +917,7 @@ void DB::checkpoint(){
   fault("checkpoint_before_freeze");high_snapshot=s.high->snapshot(s.version);
   s.flush_started = operation_start;
   adopted=s.pending_ingests;
+  s.adopting_through = s.version;
   auto new_active=std::make_shared<Series>(s.budget,s.memory);frozen=s.frozen;bool freeze_active=s.series->points.load(std::memory_order_relaxed)!=0;if(freeze_active)frozen.push_back(s.series);
   struct stat wal_stat;if(fstat(s.fd,&wal_stat)<0)sysfail("stat WAL at checkpoint");wal_cut=s.recovery_wal_cut>=0?s.recovery_wal_cut:wal_stat.st_size;if(wal_cut>wal_stat.st_size)fail("invalid WAL recovery checkpoint boundary");version=s.version;old_checkpoint_version=s.checkpoint_version;old_high_count=s.checkpoint_high_count;has_cutoff=s.has_cutoff;cutoff=s.cutoff;
   s.frozen=frozen;if(freeze_active)s.profile_freeze(s.series);s.series=std::move(new_active);fault("checkpoint_after_freeze");

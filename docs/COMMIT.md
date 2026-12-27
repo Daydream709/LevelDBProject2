@@ -4,11 +4,19 @@
 
 All Put, WriteBatch and ExpireBefore calls enter one FIFO coordinator.
 An explicit `PointSource` or a batch of at least 160,001 points occupies a single
-FIFO slot and acts as a barrier, including in pipeline mode. The caller reads
-the stream at the head of the queue, builds immutable segments under a separate
-workspace budget, then appends one type 4 frame. A synchronous call waits for
+FIFO slot. The caller builds immutable segments under a separate workspace
+budget and appends one type 4 frame. A synchronous call waits for
 WAL sync before publishing its version, watermarks and pending segment directory.
 An empty stream returns the current version. See [CHECKPOINT.md](CHECKPOINT.md).
+
+Two consecutive asynchronous bulk requests can overlap the first request's
+file synchronization and the second request's private build. Both inputs must
+be replayable, complete interleaved spans of at most 6 MiB. The second builder
+waits for the first request to leave the queue before checking its starting
+timestamps against the committed watermarks. If the first request aborted
+before WAL append, the second discards its tentative files and rebuilds at the
+available version. A fatal WAL error stops both requests. Streamed inputs,
+synchronous calls, ordinary groups and expiration retain FIFO barriers.
 
 Recovery also reads the earlier 8-byte type 4 prepare marker. The manifest
 determines whether that version committed. An uncovered marker is discarded
