@@ -1672,7 +1672,9 @@ bool ScanCursor::next_batch(ScanBatch& batch){
 std::unique_ptr<ScanCursor> DB::scan(const std::vector<uint64_t>& ids,int64_t start,int64_t end) {if(start>end) fail("invalid range");auto ticket=std::make_shared<QueryLease>(state_,ids.size());return std::make_unique<ScanImpl<false>>(state_,std::move(ticket),ids,start,end);}
 std::unique_ptr<AggregateCursor> DB::aggregate(const std::vector<uint64_t>& ids,int64_t start,int64_t end,int64_t window,Operation op) {if(start>end)fail("invalid range");if(window<=0) fail("invalid window");if(op<Operation::Count||op>Operation::Avg) fail("invalid aggregation");
 #ifdef TSDB_QUERY_ISOLATED
-if(op!=Operation::Count&&query_runs_eligible(window))return query_aggregate_isolated(state_,ids,start,end,window,op);
+ // Keep COUNT, MIN and MAX on the summary-aware path.
+ if ((op == Operation::Sum || op == Operation::Avg) && query_runs_eligible(window))
+  return query_aggregate_isolated(state_,ids,start,end,window,op);
 #endif
  auto ticket=std::make_shared<QueryLease>(state_,ids.size());
  if(op==Operation::Count&&window==1){
