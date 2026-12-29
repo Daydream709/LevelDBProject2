@@ -123,6 +123,7 @@ int main() {
     }
     options = Options{};
     options.background_maintenance = false;
+    options.time_window_ticks = 1000000;  // Exercise fixed-width identity upgrades 4 → 5 → 6.
     {
         // A single frame can mix nonperiodic, singleton and regular runs.
         // The regular run spans the signed epoch with the largest valid step.

@@ -205,6 +205,10 @@ void configure(Options& options, const std::string& arg) {
     auto key = arg.substr(0, pos);
     const size_t value = std::stoull(arg.substr(pos + 1));
     if (key == "segment") options.segment_target_bytes = value * mib;
+    else if (key == "window_ticks") {
+        require(value <= INT64_MAX, "storage window exceeds int64 ticks");
+        options.time_window_ticks = static_cast<int64_t>(value);
+    }
 #ifndef LEGACY
     else if (key == "workspace") options.bulk_workspace_bytes = value * mib;
     else if (key == "fan") options.bulk_merge_fan_in = value;
@@ -235,7 +239,9 @@ int main(int argc, char** argv) try {
     WriteOptions writes{std::stoi(argv[6]) != 0};
     Options options;
     options.max_memory_bytes = 384 * mib;
+#ifdef LEGACY_FIXED_WINDOWS
     options.time_window_ticks = 3600000000000LL;
+#endif
     options.write_profiling = std::stoi(argv[7]) != 0;
     size_t chunk = input_chunk_points;
     for (int i = 8; i < argc; ++i) {

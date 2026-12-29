@@ -1,6 +1,6 @@
 # Project2 单机时序数据库
 
-这是一个 C++17 单机时序数据库，按固定时间窗口组织不可变 segment。普通写入先进入全局 WAL 和活动代，由后台 flush 将冻结代刷成按 `(series_id, timestamp)` 排序的列式块。大事务直接生成同格式的压缩段，通过 WAL 引用一次发布。后台 compaction 负责有界整理和过期清理。
+这是一个 C++17 单机时序数据库，按自适应或固定时间窗口组织不可变 segment。普通写入先进入全局 WAL 和活动代，由后台 flush 将冻结代刷成按 `(series_id, timestamp)` 排序的列式块。大事务直接生成同格式的压缩段，通过 WAL 引用一次发布。后台 compaction 负责有界整理和过期清理。
 
 ## 构建和测试
 
@@ -10,7 +10,7 @@ cmake --build build -j2
 cmake -E chdir build ctest --output-on-failure
 ```
 
-需要故障注入的 CTest 用例链接独立的 `tsdb_fault` 构建。当前引擎可打开 `TSDBROOT4`、`TSDBROOT5` 和 `TSDBROOT6`。大事务引用帧要求至少 ROOT5，普通事务紧凑帧要求 ROOT6。首次使用时引擎先原子升级库身份。升级后，降级到只支持较早身份的版本需导出后重新导入。
+需要故障注入的 CTest 用例链接独立的 `tsdb_fault` 构建。新建自动选窗库使用 `TSDBROOT7`。固定窗口库支持 `TSDBROOT4`、`TSDBROOT5` 和 `TSDBROOT6`，大事务引用帧要求至少 ROOT5，普通事务紧凑帧要求 ROOT6。首次使用相应帧时引擎先原子升级库身份。升级后，降级到只支持较早身份的版本需导出后重新导入。
 
 ## 存储和写入语义
 
@@ -19,7 +19,7 @@ cmake -E chdir build ctest --output-on-failure
 - `write_batch(PointSource&, WriteOptions)` 始终走大事务路径，每次 `next_chunk()` 提供的内存须有效到下次调用，空块表示结束，抛出异常会中止整笔事务。一个非空流只分配一个版本。后续写入和过期操作按 FIFO 等待，查询可继续读取已提交版本。
 - 大事务先同步段文件和目录，再追加 `TDB3` 引用帧。进程强制退出后，恢复按版本回放完整事务，确认日志覆盖 checkpoint 后才截断不完整的末帧。故障模型涵盖进程退出、短写和 I/O 失败，排除介质损坏和断电导致的撕裂写。
 - 同一序列时间戳必须严格递增；batch 在验证和发布时保持原子。跨窗口 batch 仍作为一个事务提交，查询只会看见完整事务。
-- `Options::time_window_ticks` 默认 `1,000,000`，单位是调用方使用的整数时间戳单位。负时间使用向下取整，窗口为 `[start,end)`。创建库时宽度写入 `IDENTITY`；所有重开配置都必须匹配。
+- `Options::time_window_ticks` 默认 `0`。新库按同序列采样间隔、近期活跃序列和落盘块密度自动选窗。显式正值指定固定宽度，单位与时间戳相同。重开时传 `0` 继承库内策略，显式正值必须与原固定宽度一致。用 `db->metrics().window_width_ticks` 查看当前目标宽度。查询的聚合桶由调用方独立指定。
 - Segment 使用独立递增文件 ID，可由一个事务版本生成多个文件。TSG7 文件每块最多 256 点，分离时间戳、原始 double 位模式和版本列。时间窗口目录支持按需扫描，密集段的块索引可直接回答完整块的 COUNT、MIN 和 MAX。flush 默认目标 16 MiB。
 - MANIFEST 以原子替换发布 checkpoint 版本、cutoff、时间窗口、文件范围和高水位索引计数；对应版本的 `WATERMARK-*` 文件保存各序列历史最高时间戳。WAL 只有在覆盖目标版本的所有窗口数据发布后才旋转。`checkpoint()` 等待该全局持久化屏障，但不等待后台 compaction。
 - 查询固定版本、cutoff 和文件视图，按窗口、序列和块裁剪后合并内存代与不可变文件。游标可跨 manifest 替换继续读取旧文件视图。

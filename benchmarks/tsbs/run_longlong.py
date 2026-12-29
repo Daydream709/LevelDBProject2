@@ -133,6 +133,8 @@ def execute(args, output):
         runner.save_summary()
         runner.summary["database_path"] = str(db)
         adapter = pathlib.Path(args.adapter).resolve()
+        window_ticks = getattr(args, "time_window_ticks", 0)
+        window_env = {"TSDB_BENCH_TIME_WINDOW_TICKS": window_ticks}
         for stage in ("import", "running"):
             if stage == "running" and args.until == "import":
                 break
@@ -155,8 +157,9 @@ def execute(args, output):
             profiling = getattr(args, "write_profiling", False)
             reuse_workers = getattr(args, "reuse_install_workers", "true") == "true"
             runner.run_case(stage, {"points": count, "sync": sync, "target_rate": rate,
+                                    "time_window_ticks": window_ticks,
                                     "group_commit_wait_us": wait_us, "single_sync_pipeline": pipeline, "write_profiling": profiling, "reuse_install_workers": reuse_workers}, command,
-                            env={"TSDB_GROUP_COMMIT_WAIT_US": wait_us,
+                            env={**window_env, "TSDB_GROUP_COMMIT_WAIT_US": wait_us,
                                  "TSDB_SINGLE_SYNC_PIPELINE": 1 if pipeline else 0,
                                  "TSDB_WRITE_PROFILING": 1 if profiling else 0,
                                  "TSDB_REUSE_INSTALL_WORKERS": 1 if reuse_workers else 0})
@@ -165,6 +168,8 @@ def execute(args, output):
                 raise RuntimeError(f"{stage} completed point count mismatch")
             log = (output / "cases" / (stage + "_rep1") / "stdout.log").read_text()
             metrics = json.loads(log.strip().splitlines()[-1])
+            if metrics.get("time_window_ticks", 0) != window_ticks:
+                raise RuntimeError("adapter storage window configuration mismatch")
             if metrics.get("single_sync_pipeline") is not pipeline or metrics.get("group_commit_wait_us") != wait_us or metrics.get("write_profiling") is not profiling or metrics.get("sync") is not sync or metrics.get("reuse_install_workers") is not reuse_workers:
                 raise RuntimeError("adapter group commit configuration mismatch")
             stats.update(metrics)
@@ -180,7 +185,8 @@ def execute(args, output):
             query = json.loads((prepared / f"query-{args.query_set}.json").read_text())
             runner.run_case("query", {}, [adapter, "longlong-query-binary", prepared / "initial.bin", prepared / "running.bin", db,
                             ",".join(map(str, query["series_ids"])), query["start_ns"], query["end_ns_exclusive"],
-                            query["points_per_series"], config["resource_budget"]["engine_memory_mib"], samples])
+                            query["points_per_series"], config["resource_budget"]["engine_memory_mib"], samples],
+                            env=window_env)
             runner.summary["query"] = query_summary(samples)
         runner.summary["status"] = "passed"
         runner.save_summary()
@@ -211,6 +217,8 @@ def main():
     p.add_argument("--seconds", type=float, default=7200)
     p.add_argument("--writers", type=int, choices=(1, 4, 8), default=4)
     p.add_argument("--batch", type=int, default=4096)
+    p.add_argument("--time-window-ticks", type=int, default=0,
+                   help="storage window width in nanoseconds (0: automatic)")
     p.add_argument("--sync", choices=("true", "false"), default="false")
     p.add_argument("--group-commit-wait-us", type=int, default=500,
                    help="maximum synchronous group collection time in microseconds (default: 500; 0: adaptive)")
@@ -223,6 +231,8 @@ def main():
     p.add_argument("--profile", choices=("long", "longlong"), default="longlong", help=argparse.SUPPRESS)
     p.add_argument("--import-points", type=int, help=argparse.SUPPRESS)
     args = p.parse_args()
+    if not 0 <= args.time_window_ticks < 2**63:
+        p.error("storage window must fit a nonnegative int64")
     if args.db_root is None and args.profile == "long":
         args.db_root = "/mnt/nvme0n1p1/tyj"
     if args.estimated_db_bytes is None:

@@ -14,7 +14,8 @@ static void write(const fs::path& path,const std::vector<uint8_t>& bytes){std::o
 static bool rejected(const fs::path& path){try{auto db=DB::open(path.string());return false;}catch(const std::exception&){return true;}}
 int main(){
  auto root=fs::temp_directory_path()/("tsdb-format-identity-"+std::to_string(getpid()));fs::remove_all(root);
- auto old=root/"old";{auto db=DB::open(old.string());db->put({1,1,1},WriteOptions{true});db->checkpoint();}
+ Options fixed;fixed.time_window_ticks=1000000;
+ auto old=root/"old";{auto db=DB::open(old.string(),fixed);db->put({1,1,1},WriteOptions{true});db->checkpoint();}
  auto identity=read(old/"IDENTITY");
  assert(identity.size()==21&&std::string(identity.begin(),identity.begin()+9)=="TSDBROOT4");
  auto wal=read(old/"WAL"), manifest=read(old/"MANIFEST"), segment=read(old/"SEG7-1"), watermark=read(old/"WATERMARK-1");
@@ -29,7 +30,7 @@ int main(){
   assert(read(old/"IDENTITY")==identity&&read(old/"WATERMARK-1")==watermark);
   assert(read(old/"WAL")==wal&&read(old/"MANIFEST")==manifest&&read(old/"SEG7-1")==segment);
  }
- auto legacy_manifest=root/"legacy-manifest";{auto db=DB::open(legacy_manifest.string());db->put({1,1,1},WriteOptions{true});db->checkpoint();}
+ auto legacy_manifest=root/"legacy-manifest";{auto db=DB::open(legacy_manifest.string(),fixed);db->put({1,1,1},WriteOptions{true});db->checkpoint();}
  auto old_manifest=read(legacy_manifest/"MANIFEST");
  internal::put32(old_manifest.data(),0x34464e4d);
  internal::put32(old_manifest.data()+4,2);

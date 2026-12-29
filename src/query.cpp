@@ -70,6 +70,7 @@ class ScanImpl final:public ScanCursor {
  std::shared_ptr<QueryLease> lease;std::shared_ptr<DB::State> s;std::vector<std::shared_ptr<Series>> memory;std::vector<SegmentRef> segments;std::deque<DiskStream> disk_streams;
  std::vector<uint64_t> sorted;
  std::vector<WindowRef> windows;
+ LayoutRef layout;
  MemoryCharge pinned_windows;
  size_t window_pos=0;
  int64_t finish_time=0;
@@ -1171,9 +1172,20 @@ class ScanImpl final:public ScanCursor {
    std::lock_guard<std::mutex> lock(s->mu);if(s->checkpoint_running)++s->queries_started_during_checkpoint;if(s->compaction_running)++s->queries_started_during_compaction;view=s->version;memory=s->frozen;memory.push_back(s->series);
    if(s->has_cutoff&&s->cutoff>start)start=s->cutoff;
    if(start>=end)return;
-   const auto first=window_id(start,s->time_window_ticks);
-   const auto last=window_id(int64_t(__int128(end)-1),s->time_window_ticks);
-   windows=s->query_windows(first,last);
+   // Later partitions must use the same boundaries as the captured files,
+   // even when a commit changes cadence or expires a partition.
+   layout=s->layout;
+   const WindowView bounds{s->time_window_ticks,layout.get()};
+   const auto first=bounds.key(start);
+   windows=s->query_windows(first,bounds.key(end-1));
+   if(layout && s->has_cutoff && first<s->cutoff){
+    // A wider new partition can reuse the start of an expired partition.
+    // Until checkpoint removes the old files, other obsolete starts inside
+    // that partition would move a lazy cursor back below the cutoff.
+    windows.erase(std::remove_if(windows.begin(),windows.end(),[&](const WindowRef& w){
+     return w->id!=first && w->id<s->cutoff;
+    }),windows.end());
+   }
   }
 #if defined(TSDB_FAST_QUERY_READS) && defined(TSDB_PARALLEL_DECODE)
   // Do not start extra decode threads for a snapshot with unflushed data.
@@ -1248,10 +1260,11 @@ class ScanImpl final:public ScanCursor {
   open_range(start,first_open,limit,false);
  }
  bool open_range(int64_t start,bool first_open,size_t limit,bool speculative){
+  const WindowView bounds{s->time_window_ticks,layout.get()};
   end=finish_time;
   if(limit<windows.size()){
    // Include gaps with only in-memory points before the next disk partition.
-   end=int64_t(__int128(windows[limit]->id)*s->time_window_ticks);
+   end=bounds.start(windows[limit]->id);
   }
   size_t files=0;
   for(size_t i=window_pos;i<limit;++i)files+=windows[i]->files.size();
@@ -1268,8 +1281,8 @@ class ScanImpl final:public ScanCursor {
    const size_t capacity = s->segment_block_cache.capacity_blocks();
    compact_aggregate_heads = !sorted.empty() && files > capacity / sorted.size();
   }
-  const auto first_window=window_id(start,s->time_window_ticks);
-  const auto last_window=window_id(int64_t(__int128(end)-1),s->time_window_ticks);
+  const auto first_window=bounds.key(start);
+  const auto last_window=bounds.key(end-1);
   for(size_t source=0;source<memory.size();++source){
    if(!memory[source]->points.load(std::memory_order_relaxed))continue;
    for(auto id:sorted){
@@ -1549,6 +1562,7 @@ class ScanImpl final:public ScanCursor {
 #endif
   reset_partition();
   std::vector<WindowRef>().swap(windows);
+  layout.reset();
   if(pinned_windows.bytes)pinned_windows.release(pinned_windows.bytes);
   std::vector<uint64_t>().swap(sorted);
   const auto before=s->budget->generation_releases.load(std::memory_order_acquire);

@@ -197,6 +197,7 @@ void check_reclamation(const fs::path& dir, bool pin) {
 
 void check_prefix(const fs::path& dir,bool pipeline,bool appended) {
  Options opts;
+ opts.time_window_ticks=1000000;
  opts.single_sync_pipeline=pipeline;
  auto db=DB::open(dir.string(),opts);
  const WriteOptions sync{true};

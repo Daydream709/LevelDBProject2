@@ -32,18 +32,28 @@ def fsync_dir(path):
 def validate_base(source, base_timestamps):
     manifest=(source/'MANIFEST').read_bytes()
     identity=(source/'IDENTITY').read_bytes()
-    if (len(identity)!=21 or identity[:9]!=b'TSDBROOT4' or
+    adaptive = identity[:9] == b'TSDBROOT7'
+    expected_width = 0 if adaptive else 1_000_000
+    if (len(identity)!=21 or identity[:9] not in (b'TSDBROOT4', b'TSDBROOT5', b'TSDBROOT6', b'TSDBROOT7') or
             struct.unpack_from('<I',identity,9)[0]!=1 or
-            struct.unpack_from('<Q',identity,13)[0]!=1_000_000):
+            struct.unpack_from('<Q',identity,13)[0]!=expected_width):
         raise RuntimeError('base identity is invalid or uses a different time window')
-    if len(manifest)<60 or manifest[:4]!=b'MNF5' or struct.unpack_from('<I',manifest,4)[0]!=1:
+    manifest_version = 2 if adaptive else 1
+    if len(manifest)<60 or manifest[:4]!=b'MNF5' or struct.unpack_from('<I',manifest,4)[0]!=manifest_version:
         raise RuntimeError('base manifest is invalid or unsupported')
     version=struct.unpack_from('<Q',manifest,8)[0]
     cutoff_flag=struct.unpack_from('<I',manifest,16)[0]
     window_ticks=struct.unpack_from('<q',manifest,28)[0]
     next_file_id,segment_count,high_count=struct.unpack_from('<QQQ',manifest,36)
     expected_size=60+segment_count*60
-    if window_ticks!=1_000_000 or not next_file_id or expected_size!=len(manifest):
+    if adaptive:
+        # MNF5 v2 appends the v1 estimator, a count and 24 bytes per occupied window.
+        count_offset = expected_size + 3712
+        if len(manifest) < count_offset + 8 or struct.unpack_from('<I', manifest, expected_size)[0] != 1:
+            raise RuntimeError('invalid base window estimator')
+        windows = struct.unpack_from('<Q', manifest, count_offset)[0]
+        expected_size = count_offset + 8 + 24 * windows
+    if window_ticks!=expected_width or not next_file_id or expected_size!=len(manifest):
         raise RuntimeError('base manifest dimensions or time window are invalid')
     expected=base_timestamps*10000//1000
     if version!=expected or cutoff_flag!=0:

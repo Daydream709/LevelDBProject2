@@ -35,7 +35,9 @@ struct Options {
   size_t flush_points = default_flush_points;
   size_t max_frozen_generations = 3;
   size_t max_pending_flush_bytes = 192 * 1024 * 1024;
-  int64_t time_window_ticks = 1000000;
+  // Zero learns the partition width for new databases and reads the persisted
+  // policy on reopen. A positive value explicitly requests a fixed width.
+  int64_t time_window_ticks = 0;
   size_t segment_target_bytes = 16 * 1024 * 1024;
   size_t compaction_trigger_files = 8;
   size_t compaction_backpressure_files = 17;
@@ -158,6 +160,12 @@ struct Metrics {
   size_t frozen_generations;
   uint64_t write_backpressure_events;
   size_t time_windows;
+  bool adaptive_windows = false;
+  int64_t window_width_ticks = 0;
+  uint64_t estimated_step_ticks = 0;
+  size_t active_window_series = 0;
+  uint64_t window_adjustments = 0;
+  std::string window_adjustment_reason;
   uint64_t segment_bytes_written;
   uint64_t checkpoint_segment_read_requests;
   uint64_t checkpoint_segment_read_bytes;

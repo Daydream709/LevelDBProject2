@@ -1,4 +1,6 @@
 #include "tsdb/db.hpp"
+#include "../src/window_layout.hpp"
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <csignal>
@@ -17,17 +19,41 @@ static void check_group_prefixes(const fs::path& dir,const Options& opt){
  const auto path=dir/"WAL";
  std::ifstream in(path,std::ios::binary);
  const std::string bytes{std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()};
- constexpr size_t first=20+24,frame=20+48;
- assert(bytes.size()==first+4*frame);
- for(size_t cut=first;cut<=bytes.size();++cut){
+ // A decision can extend any frame in the group. Truncate every prefix
+ // including partial decisions and verify the exact committed boundary.
+ std::vector<size_t> ends;
+ std::vector<uint64_t> intervals;
+ size_t offset=0;
+ uint64_t interval=0;
+ for(size_t i=0;i<5;++i){
+  assert(offset+20<=bytes.size());
+  const auto* header=reinterpret_cast<const uint8_t*>(bytes.data()+offset);
+  const auto length=internal::get32(header+4);
+  const auto tag=internal::get32(header+16);
+  assert((tag&~internal::WindowDecision::flag)==1);
+  const bool extended=tag&internal::WindowDecision::flag;
+  assert(length==(i?48:24)+(extended?internal::WindowDecision::bytes:0));
+  assert(offset+20+length<=bytes.size());
+  if(extended){
+   internal::WindowDecision decision;
+   decision.decode(header+20);
+   interval=decision.step;
+  }
+  offset+=20+length;
+  ends.push_back(offset);
+  intervals.push_back(interval);
+ }
+ assert(bytes.size()==ends.back()&&intervals.front()==0&&intervals.back()==1);
+ for(size_t cut=ends.front();cut<=bytes.size();++cut){
   std::ofstream file(path,std::ios::binary|std::ios::trunc);
   file.write(bytes.data(),cut);
   file.close();
   assert(file);
   auto db=DB::open(dir.string(),opt);
-  const size_t complete=(cut-first)/frame;
-  assert(fs::file_size(path)==first+complete*frame);
+  const size_t complete=std::upper_bound(ends.begin(),ends.end(),cut)-ends.begin()-1;
+  assert(fs::file_size(path)==ends[complete]);
   assert(db->write_batch({})==1+complete);
+  assert(db->metrics().estimated_step_ticks==intervals[complete]);
   auto cursor=db->scan({1,2,3,4,5},-1,3);
   Point point;
   int counts[6]={};

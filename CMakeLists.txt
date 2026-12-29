@@ -45,6 +45,7 @@ set(TSDB_CORE_SOURCES
   src/wal.cpp
   src/checkpoint.cpp
   src/segment.cpp
+  src/window_layout.cpp
   src/recovery.cpp
 )
 add_library(tsdb ${TSDB_CORE_SOURCES})
@@ -76,6 +77,7 @@ foreach(test_name IN ITEMS
   expiration_suffix_matrix_test
   checkpoint_blocks_test
   time_window_backend_test
+  adaptive_window_test
   window_snapshot_test
   query_cache_test
   write_profile_test
@@ -124,7 +126,7 @@ foreach(fault_test IN ITEMS bulk_commit_test three_generations_test three_genera
 endforeach()
 
 target_include_directories(tsdb_pipeline_pressure_test PRIVATE src)
-foreach(bulk_test IN ITEMS bulk_fd bulk_fault bulk_api bulk_handoff_test)
+foreach(bulk_test IN ITEMS bulk_fd bulk_fault bulk_api bulk_handoff_test adaptive_window_fault_test)
   add_executable(tsdb_${bulk_test} tests/${bulk_test}.cpp)
   target_compile_definitions(tsdb_${bulk_test} PRIVATE TSDB_FAULT_INJECTION)
   target_compile_options(tsdb_${bulk_test} PRIVATE -UNDEBUG)

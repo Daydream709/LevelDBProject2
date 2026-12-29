@@ -272,6 +272,8 @@ class Builder {
  DB::State& state_;
  Version version_;
  BulkSink& sink_;
+ WindowLayout* layout_;
+ WindowView view_;
  size_t available_;
  Pool tails_pool_, blocks_pool_;
  std::pmr::unordered_map<uint64_t, Tail> tails_;
@@ -396,10 +398,6 @@ class Builder {
   return operation();
  }
 
- int64_t window_end(int64_t window) const {
-  __int128 end = (__int128(window) + 1) * state_.time_window_ticks - 1;
-  return int64_t(std::min<__int128>(end, std::numeric_limits<int64_t>::max()));
- }
  template<class Row>
  void group(uint64_t id, size_t count, Row row) {
   auto [it, inserted] = grow([&] { return tails_.try_emplace(id, tails_pool_); });
@@ -407,17 +405,17 @@ class Builder {
   const auto& first = row(0);
   if (inserted) {
    sink_.first(id, first.timestamp);
-   tail.window = window_id(first.timestamp, state_.time_window_ticks);
+   tail.window = view_.key(first.timestamp);
   }
-  int64_t end = window_end(tail.window);
+  int64_t end = view_.last(tail.window);
   for (size_t i = 0; i < count; ++i) {
    const auto& p = row(i);
    if ((i || !inserted) && p.timestamp <= tail.last)
     fail("timestamp order or expiration violation");
    if (p.timestamp > end) {
     encode(id, tail, false);
-    tail.window = window_id(p.timestamp, state_.time_window_ticks);
-    end = window_end(tail.window);
+    tail.window = view_.key(p.timestamp);
+    end = view_.last(tail.window);
    }
    if (tail.items.size() == tail.items.capacity()) {
     size_t n = std::min(Segment::block_points, std::max(tail.items.size() * 2,
@@ -437,7 +435,7 @@ class Builder {
    index = (index + 1) & (table_.size() - 1);
   return index;
  }
- void bucket(const Point* input, size_t count) {
+ void bucket(const Point* input, size_t count, WindowEstimator* sample = nullptr) {
   size_t distinct = 0;
   for (size_t i = 0; i < count; ++i) {
    const uint64_t id = input[i].series_id;
@@ -461,9 +459,32 @@ class Builder {
   for (size_t i = 0; i < distinct; ++i) {
    auto& entry = table_[order_[i]];
    auto* indices = rows_.data() + entry.cursor - entry.count;
-   group(entry.id, entry.count, [&](size_t row) -> const Point& { return input[indices[row]]; });
+   if (sample) {
+    sample->observe(entry.id, input[indices[0]].timestamp,
+                    input[indices[entry.count - 1]].timestamp, entry.count);
+   } else {
+    group(entry.id, entry.count, [&](size_t row) -> const Point& { return input[indices[row]]; });
+   }
    entry.count = 0;
   }
+ }
+ void sample(const Point* input, size_t count, size_t checked) {
+  const WindowDecision previous(layout_->estimate);
+  // For a verified interleaved span only the first and last rows are needed.
+  // Other inputs are sampled in the same bounded workspace used by process().
+  const auto n = checked ? count : std::min(input_points_, count);
+  const auto stride = checked ? checked : interleaved_stride(input, n, n, false);
+  if (stride) {
+   for (size_t i = 0; i < stride; ++i) {
+    const size_t rows = 1 + (n - 1 - i) / stride;
+    layout_->estimate.observe(input[i].series_id, input[i].timestamp,
+                              input[i + (rows - 1) * stride].timestamp, rows);
+   }
+  } else {
+   prepare_buckets();
+   bucket(input, n, &layout_->estimate);
+  }
+  layout_->decide(count, previous);
  }
  // For a complete borrowed batch the final partial block of each
  // series is already known. Workers can gather columns while encoding.
@@ -475,8 +496,8 @@ class Builder {
    size_t row = 0;
    while (row < rows) {
     const Point* first = input + column + row * stride;
-    const int64_t window = window_id(first->timestamp, state_.time_window_ticks);
-    const int64_t end = window_end(window);
+    const int64_t window = view_.key(first->timestamp);
+    const int64_t end = view_.last(window);
     size_t n = std::min(rows - row, Segment::block_points);
     if (first[(n - 1) * stride].timestamp > end) {
      n = 1;
@@ -586,25 +607,52 @@ class Builder {
   output.flush();
  }
  public:
- Builder(DB::State& state, Version version, BulkSink& sink, size_t bytes)
-     : state_(state), version_(version), sink_(sink), available_(bytes),
+ Builder(DB::State& state, Version version, BulkSink& sink, WindowLayout* layout, size_t bytes)
+     : state_(state), version_(version), sink_(sink), layout_(layout),
+       view_{state.time_window_ticks, layout}, available_(bytes),
        tails_pool_(available_, 64 * 1024), blocks_pool_(available_, 0),
        tails_(&tails_pool_), blocks_(&blocks_pool_) {}
 
  BulkBuildStats consume(BulkInput& source) {
   prepare();
-  for (;;) {
+  auto read = [&] {
    auto chunk = source.next_chunk();
-   if (!chunk.size) break;
-   if (!chunk.data || chunk.size > std::numeric_limits<size_t>::max() / sizeof(Point) ||
-       chunk.size > std::numeric_limits<uint64_t>::max() - stats_.points)
+   if ((chunk.size && !chunk.data) || chunk.size > std::numeric_limits<size_t>::max() / sizeof(Point))
     fail("invalid bulk input span");
+   return chunk;
+  };
+  auto chunk = read();
+  if (layout_ && source.stream && chunk.size && chunk.size < input_points_) {
+   // A source may invalidate every prior span on next_chunk(). Retain a
+   // bounded prefix across tiny chunks, charging it to the builder pool.
+   std::pmr::vector<Point> prefix(&tails_pool_);
+   prefix.reserve(input_points_);
+   while (chunk.size && prefix.size() < input_points_) {
+    const size_t n = std::min(input_points_ - prefix.size(), chunk.size);
+    prefix.insert(prefix.end(), chunk.data, chunk.data + n);
+    chunk = n == chunk.size ? read() : PointSpan{chunk.data + n, chunk.size - n};
+   }
+   sample(prefix.data(), prefix.size(), 0);
+   if (rows_.empty()) prepare_buckets();
+   process(prefix.data(), prefix.size());
+   stats_.points = prefix.size();
+  }
+  while (chunk.size) {
+   if (chunk.size > std::numeric_limits<uint64_t>::max() - stats_.points)
+    fail("invalid bulk input span");
+   if (!stats_.points && layout_) {
+    const auto count = source.stream ? std::min(input_points_, chunk.size) : chunk.size;
+    sample(chunk.data, count, source.checked_stride);
+   }
    if (source.stream || jobs_.empty() || !transpose(chunk.data, chunk.size, true, source.checked_stride)) {
-    if (rows_.empty()) prepare_buckets();
+    if (rows_.empty() || table_.size() < input_points_ * 2) prepare_buckets();
     process(chunk.data, chunk.size);
    }
    stats_.points += chunk.size;
+   chunk = read();
   }
+  if (layout_ && source.stream && stats_.points > input_points_)
+   layout_->estimate.account_stream_tail(stats_.points - input_points_);
   finish();
   return stats_;
  }
@@ -612,7 +660,8 @@ class Builder {
 
 } // namespace
 
-BulkBuildStats build_bulk(DB::State& state, BulkInput& source, Version version, BulkSink& sink) {
+BulkBuildStats build_bulk(DB::State& state, BulkInput& source, Version version, BulkSink& sink,
+                          WindowLayout* layout) {
  // Leave room for the writer and publication metadata. Shrink the builder
  // under pressure from concurrent queries before evicting the shared cache.
  if (state.bulk_workspace_bytes < 13 * mib) fail("insufficient bulk workspace");
@@ -623,7 +672,7 @@ BulkBuildStats build_bulk(DB::State& state, BulkInput& source, Version version, 
  if (!charge.bytes) charge.acquire(state.memory, bytes);
  try {
   // Two sequential output buffers plus per-block encoding/decoding scratch.
-  return Builder(state, version, sink, bytes - 256 * 1024).consume(source);
+  return Builder(state, version, sink, layout, bytes - 256 * 1024).consume(source);
  } catch (const Full&) {
   fail("bulk series index exceeds memory budget");
  }

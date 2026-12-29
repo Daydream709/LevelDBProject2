@@ -23,6 +23,12 @@ determines whether that version committed. An uncovered marker is discarded
 only at the end of the WAL. New type 4 frames carry a segment reference
 descriptor of at least 40 bytes and support replay beyond the checkpoint.
 
+Adaptive databases publish their partition layout with the commit version.
+An overlapping writer starts from its predecessor's private layout and checks
+both the version and layout before handoff. The WAL carries partition decisions
+for ordinary writes and the estimator state for bulk transactions. See the
+[layout and recovery protocol](CHECKPOINT.md) for the on-disk representation.
+
 For ordinary requests, the head caller selects a ready FIFO prefix with the
 same sync setting, up to 64 requests and 65,536 points per group.
 `Options::group_commit=false` limits each group to one request. Batches of

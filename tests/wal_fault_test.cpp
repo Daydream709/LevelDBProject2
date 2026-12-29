@@ -29,6 +29,7 @@ static void write_prefix(const fs::path& path,const std::string& bytes,size_t le
 }
 static void truncation_test(const fs::path& dir){
  Options options;
+ options.time_window_ticks=1000000;
  options.background_maintenance=false;
  options.single_sync_pipeline=std::getenv("TSDB_TEST_PIPELINE")!=nullptr;
  const auto path=dir/"WAL";
@@ -81,7 +82,10 @@ static void direct_batch_test(const fs::path& dir){
  for(int i=0;i<1024;++i)batch.push_back({1,i,double(i)});
  const auto path=dir/"WAL";
  {
-  auto db=open_db(dir.string());
+  Options options;
+  options.time_window_ticks=1000000;
+  options.single_sync_pipeline=std::getenv("TSDB_TEST_PIPELINE")!=nullptr;
+  auto db=DB::open(dir.string(),options);
   assert(db->write_batch(batch,WriteOptions{true})==1);
  }
  const auto bytes=wal_bytes(path);

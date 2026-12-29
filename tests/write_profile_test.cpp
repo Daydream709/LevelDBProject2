@@ -22,7 +22,9 @@ int main() {
   fs::remove_all(root);fs::create_directories(root);
   Options options;options.background_maintenance=false;options.write_profiling=true;
   {
-    auto db=DB::open((root/"profiled").string(),options);
+    Options fixed=options;
+    fixed.time_window_ticks=1000000;  // Check exact per-file write counts in a single partition.
+    auto db=DB::open((root/"profiled").string(),fixed);
     std::vector<Point> initial{{0,0,1.0},{1,0,2.0},{2,0,3.0},{3,0,4.0}};
     assert(db->write_batch(initial, tsdb::WriteOptions{true})==1);
     std::array<std::thread,4> writers;

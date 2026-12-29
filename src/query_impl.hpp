@@ -193,7 +193,10 @@ class ScanImpl final:public ScanCursor {
    std::lock_guard<std::mutex> lock(s->mu);if(s->checkpoint_running)++s->queries_started_during_checkpoint;if(s->compaction_running)++s->queries_started_during_compaction;view=s->version;memory=s->frozen;memory.push_back(s->series);
    if(s->has_cutoff&&s->cutoff>start)start=s->cutoff;
    if(start>=end)return;
-   first_window=window_id(start,s->time_window_ticks);last_window=window_id(int64_t(__int128(end)-1),s->time_window_ticks);
+   // This cursor captures all disk streams before releasing the snapshot lock.
+   const WindowView bounds{s->time_window_ticks,s->layout.get()};
+   first_window=bounds.key(start);
+   last_window=bounds.key(end-1);
    auto windows=s->query_windows(first_window,last_window);
    size_t files=0;
    for(const auto& window:windows)files+=window->files.size();

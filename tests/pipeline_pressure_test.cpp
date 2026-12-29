@@ -62,9 +62,11 @@ int main(){
   for(int fd:notify)close(fd);for(int fd:resume)close(fd);if(ea)std::rethrow_exception(ea);
   assert(va==1&&shutdown_done&&count(*db)==1);db.reset();db=DB::open(dir.string(),options);assert(count(*db)==1);db.reset();
  }
- {
-  auto dir=base/"staging-budget";Options options;options.single_sync_pipeline=true;options.background_maintenance=false;
-  options.max_memory_bytes=60000;options.max_buffer_points=512;options.flush_points=512;
+ // The adaptive pipeline also retains the committed and two prepared layouts.
+ for(bool adaptive : {false,true}){
+  auto dir=base/(adaptive?"adaptive-staging-budget":"staging-budget");Options options;options.single_sync_pipeline=true;options.background_maintenance=false;
+  if(!adaptive)options.time_window_ticks=1000000;
+  options.max_memory_bytes=adaptive?72000:60000;options.max_buffer_points=512;options.flush_points=512;
   auto db=DB::open(dir.string(),options);int notify[2],resume[2],release_notify[2],release_resume[2];assert(pipe(notify)==0&&pipe(resume)==0&&pipe(release_notify)==0&&pipe(release_resume)==0);
   auto n=std::to_string(notify[1]),r=std::to_string(resume[0]);setenv("TSDB_TEST_WAL_SYNC_NOTIFY_FD",n.c_str(),1);setenv("TSDB_TEST_WAL_SYNC_RESUME_FD",r.c_str(),1);
   auto rn=std::to_string(release_notify[1]),rr=std::to_string(release_resume[0]);setenv("TSDB_TEST_SUBMIT_RELEASE_NOTIFY_FD",rn.c_str(),1);setenv("TSDB_TEST_SUBMIT_RELEASE_RESUME_FD",rr.c_str(),1);
@@ -82,9 +84,10 @@ int main(){
   if(ea)std::rethrow_exception(ea);if(eb)std::rethrow_exception(eb);assert(!returned_before_predecessor&&!returned_while_retained&&va==1&&vb==2);
   db.reset();db=DB::open(dir.string(),options);assert(count(*db)==200);db.reset();
  }
- {
-  auto dir=base/"completed-predecessor-budget";Options options;options.single_sync_pipeline=true;options.background_maintenance=false;
-  options.max_memory_bytes=60000;options.max_buffer_points=512;options.flush_points=512;
+ for(bool adaptive : {false,true}){
+  auto dir=base/(adaptive?"adaptive-completed-predecessor-budget":"completed-predecessor-budget");Options options;options.single_sync_pipeline=true;options.background_maintenance=false;
+  if(!adaptive)options.time_window_ticks=1000000;
+  options.max_memory_bytes=adaptive?72000:60000;options.max_buffer_points=512;options.flush_points=512;
   auto db=DB::open(dir.string(),options);int notify[2],resume[2],release_notify[2],release_resume[2];assert(pipe(notify)==0&&pipe(resume)==0&&pipe(release_notify)==0&&pipe(release_resume)==0);
   auto n=std::to_string(notify[1]),r=std::to_string(resume[0]),rn=std::to_string(release_notify[1]),rr=std::to_string(release_resume[0]);
   setenv("TSDB_TEST_WAL_SYNC_NOTIFY_FD",n.c_str(),1);setenv("TSDB_TEST_WAL_SYNC_RESUME_FD",r.c_str(),1);setenv("TSDB_TEST_SUBMIT_RELEASE_NOTIFY_FD",rn.c_str(),1);setenv("TSDB_TEST_SUBMIT_RELEASE_RESUME_FD",rr.c_str(),1);

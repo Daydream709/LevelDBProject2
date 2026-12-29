@@ -35,7 +35,7 @@ class SegmentWriter {
  struct SeriesBuild {uint64_t id=0,count=0,first_block=0;int64_t low=0,high=0;uint32_t block_count=0;};
  std::array<uint64_t,3> write_calls_{},write_bytes_{};
  size_t buffered_block_bytes_=0;
- State& state_;int fd_=-1;uint64_t id_=0;int64_t window_=0;std::string tmp_,final_;uint32_t level_=0;bool compaction_=false,renamed_=false,completed_=false;
+ State& state_;int fd_=-1;uint64_t id_=0;int64_t window_=0,width_=0;std::string tmp_,final_;uint32_t level_=0;bool compaction_=false,renamed_=false,completed_=false;
  std::vector<SeriesBuild> series_;std::vector<SegmentBlock> blocks_;std::array<Item,Segment::block_points> pending_{};std::vector<uint8_t> block_buffer_;size_t pending_count_=0;uint64_t body_bytes_=0,point_count_=0,compaction_writeback_offset_=0;Version min_version_=std::numeric_limits<Version>::max(),max_version_=0;int64_t min_timestamp_=std::numeric_limits<int64_t>::max(),max_timestamp_=std::numeric_limits<int64_t>::min();size_t target_bytes_=0;MemoryCharge workspace_;
  bool bulk_=false;
  // The encoded index strides differ from the padded in-memory entries.
@@ -109,7 +109,7 @@ class SegmentWriter {
   auto& series=series_.back();series.count+=pending_count_;series.high=pending_[pending_count_-1].t;++series.block_count;point_count_+=pending_count_;pending_count_=0;
  }
  public:
- SegmentWriter(State& state,int64_t window,uint32_t level,bool compaction,size_t target_bytes,bool bulk=false):state_(state),window_(window),level_(level),compaction_(compaction),target_bytes_(target_bytes),bulk_(bulk){
+ SegmentWriter(State& state,int64_t window,int64_t width,uint32_t level,bool compaction,size_t target_bytes,bool bulk=false):state_(state),window_(window),width_(width),level_(level),compaction_(compaction),target_bytes_(target_bytes),bulk_(bulk){
   const size_t capacity=bulk?state.bulk_output_buffer_bytes:Segment::max_block_bytes;
   workspace_.acquire(state_.memory,65536+capacity);
   block_buffer_.resize(capacity);
@@ -129,7 +129,7 @@ class SegmentWriter {
  }
  void append(uint64_t series_id,const Item& item){
   if(item.version==0)fail("invalid segment item version");
-  if(window_id(item.t,state_.time_window_ticks)!=window_)fail("segment writer received a point outside its time window");
+  if(!in_window(item.t,window_,width_,!state_.time_window_ticks))fail("segment writer received a point outside its time window");
   if(series_.empty()||series_.back().id!=series_id){
    flush_block();if(!series_.empty()&&series_.back().id>=series_id)fail("segment writer series order violation");
    reserve_index_slot(series_);
@@ -165,8 +165,8 @@ class SegmentWriter {
   if (pending_count_) flush_block();
   if(!minimum_version||minimum_version>block.max_version)fail("invalid encoded block version");
   if(!block.count||block.count>Segment::block_points||block.payload>Segment::max_block_bytes-4||
-     block.first>block.last||!block.max_version||window_id(block.first,state_.time_window_ticks)!=window_||
-     window_id(block.last,state_.time_window_ticks)!=window_)fail("invalid encoded segment block");
+     block.first>block.last||!block.max_version||!in_window(block.first,window_,width_,!state_.time_window_ticks)||
+     !in_window(block.last,window_,width_,!state_.time_window_ticks))fail("invalid encoded segment block");
   if(series_.empty()||series_.back().id!=id){
    if(!series_.empty()&&id<=series_.back().id)fail("unordered encoded series");
    reserve_index_slot(series_);
@@ -247,10 +247,10 @@ class SegmentWriter {
   flush_index(SegmentBlockIndex,2);
   end=::lseek(fd_,0,SEEK_CUR);if(end<0)sysfail("locate segment end");
   header.reserve(segment_header_bytes);
-  u32(header,segment_magic);u32(header,1);u64(header,id_);put_i64(header,window_);
+  u32(header,segment_magic);u32(header,state_.time_window_ticks?1:2);u64(header,id_);put_i64(header,window_);
   u64(header,min_version_);u64(header,max_version_);u64(header,series_.size());u64(header,point_count_);
   u64(header,uint64_t(series_offset));u64(header,uint64_t(block_offset));u64(header,blocks_.size());u64(header,uint64_t(end));
-  put_i64(header,state_.time_window_ticks);put_i64(header,min_timestamp_);put_i64(header,max_timestamp_);u32(header,uint32_t(row_bytes));
+  put_i64(header,width_);put_i64(header,min_timestamp_);put_i64(header,max_timestamp_);u32(header,uint32_t(row_bytes));
   if(header.size()!=segment_header_bytes)fail("invalid segment header encoding");
   checkpoint_pwrite(state_,fd_,header.data(),header.size(),0,SegmentHeader); }
   fault(compaction_?"compaction_before_segment_sync":"checkpoint_before_segment_sync");profile_call(state_,compaction_,FileSync,[&]{if(fsync_once(fd_)<0)sysfail("sync segment");});
@@ -267,10 +267,11 @@ class SegmentWriter {
 
 class BulkWriter final : public BulkOutput {
  State& state_;
+ WindowView view_;
  std::unique_ptr<SegmentWriter> writer_;
  int64_t window_=0;
  public:
- explicit BulkWriter(State& s):state_(s){}
+ explicit BulkWriter(State& s, WindowView view):state_(s),view_(view){}
  void finish() override {
   if(!writer_)return;
   charge.reserve_more(state_.memory,2*sizeof(SegmentRef));
@@ -282,7 +283,7 @@ class BulkWriter final : public BulkOutput {
   if(writer_&&(window!=window_||writer_->should_roll()))finish();
   if(!writer_){
    window_=window;
-   writer_=std::make_unique<SegmentWriter>(state_,window,0,false,state_.segment_target_bytes,true);
+   writer_=std::make_unique<SegmentWriter>(state_,window,view_.width(window),0,false,state_.segment_target_bytes,true);
   }
   writer_->append_encoded(id,meta,data,meta.max_version);
  }
@@ -394,7 +395,7 @@ class CompactionBlocks {
 };
 
 template<class Emit>
-void encode_frozen(State& state,std::vector<FlushCursor>& heap,bool has_cutoff,int64_t cutoff,
+void encode_frozen(State& state,WindowView view,std::vector<FlushCursor>& heap,bool has_cutoff,int64_t cutoff,
                    uint64_t& expired,Emit emit) {
  std::vector<FlushBlock> jobs(flush_job_count);
  size_t queued=0;
@@ -426,9 +427,9 @@ void encode_frozen(State& state,std::vector<FlushCursor>& heap,bool has_cutoff,i
    cursor.pos=size_t(end-items.begin());
   }
   size_t last=items.size();
-  if(cursor.pos<last && window_id(items.back().t,state.time_window_ticks)!=cursor.window){
+  if(cursor.pos<last && view.key(items.back().t)!=cursor.window){
    auto end=std::partition_point(items.begin()+cursor.pos,items.end(),[&](const Item& item){
-    return window_id(item.t,state.time_window_ticks)==cursor.window;
+    return view.key(item.t)==cursor.window;
    });
    last=size_t(end-items.begin());
   }
@@ -449,7 +450,7 @@ void encode_frozen(State& state,std::vector<FlushCursor>& heap,bool has_cutoff,i
    cursor.pos+=count;
   }
   if(cursor.pos<items.size()){
-   cursor.window=window_id(items[cursor.pos].t,state.time_window_ticks);
+   cursor.window=view.key(items[cursor.pos].t);
    heap.push_back(cursor);
    std::push_heap(heap.begin(),heap.end(),greater);
   }
@@ -458,12 +459,12 @@ void encode_frozen(State& state,std::vector<FlushCursor>& heap,bool has_cutoff,i
  write_previous();
 }
 
-void publish_manifest(State& s,const std::string& phase,Version version,bool has_cutoff,int64_t cutoff,uint64_t next_id,const std::vector<SegmentRef>& refs,size_t high_count,bool& rename_attempted){
+void publish_manifest(State& s,const std::string& phase,Version version,bool has_cutoff,int64_t cutoff,uint64_t next_id,const std::vector<SegmentRef>& refs,size_t high_count,const LayoutRef& layout,bool& rename_attempted){
  constexpr size_t bytes_per_segment=manifest_segment_bytes+sizeof(const SegmentRef*);
- size_t estimate=4096+manifest_header_bytes;
+ size_t estimate=4096+manifest_header_bytes+(layout?layout->encoded_size():0);
  if(refs.size()>(std::numeric_limits<size_t>::max()-estimate)/bytes_per_segment)fail("manifest memory estimate overflow");
  estimate+=refs.size()*bytes_per_segment;
- MemoryCharge memory;memory.acquire(s.memory,estimate);auto data=encode_manifest(version,has_cutoff,cutoff,s.time_window_ticks,next_id,refs,high_count);
+ MemoryCharge memory;memory.acquire(s.memory,estimate);auto data=encode_manifest(version,has_cutoff,cutoff,s.time_window_ticks,next_id,refs,high_count,layout);
  auto tmp=s.directory+"/MANIFEST.tmp",path=s.directory+"/MANIFEST";int fd=::open(tmp.c_str(),O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC,0644);if(fd<0)sysfail("create manifest");
  try{checkpoint_write(s,fd,data.data(),data.size(),ManifestFile);fault((phase+"_before_manifest_sync").c_str());if(fsync_once(fd)<0)sysfail("sync manifest");fault((phase+"_after_manifest_sync").c_str());if(::close(fd)<0){fd=-1;sysfail("close manifest");}fd=-1;fault((phase+"_before_manifest_rename").c_str());rename_attempted=true;if(::rename(tmp.c_str(),path.c_str())<0)sysfail("publish manifest");fault((phase+"_after_manifest_rename").c_str());sync_directory(s.directory);fault((phase+"_after_manifest_dirsync").c_str());}
  catch(...){if(fd>=0)::close(fd);throw;}
@@ -757,8 +758,12 @@ bool compact_once(State& s){
       })) {
    blocks.prepare();
   }
+  // A cadence transition can trim an unoccupied tail of an older file.
+  // Use the widest input header. The manifest defines the effective end.
+  int64_t width = 0;
+  for (const auto& input : inputs) width = std::max(width, input.segment->time_window_ticks);
   auto ensure_writer = [&] {
-   if (!writer) writer = std::make_unique<SegmentWriter>(s, selected_window, output_level, true, output_target);
+   if (!writer) writer = std::make_unique<SegmentWriter>(s, selected_window, width, output_level, true, output_target);
   };
   auto roll = [&] {
    // Keep at least one fewer output than inputs, even if the estimate
@@ -889,7 +894,7 @@ bool compact_once(State& s){
    });
    auto next=std::make_shared<SegmentDirectory>(replacement,previous.get(),s.memory,
        s.compaction_trigger_files,s.checkpoint_has_cutoff,s.checkpoint_cutoff);
-   profile_call(s,true,ManifestPublish,[&]{publish_manifest(s,"compaction",s.checkpoint_version,s.checkpoint_has_cutoff,s.checkpoint_cutoff,next_id,replacement,s.checkpoint_high_count,manifest_attempted);});
+   profile_call(s,true,ManifestPublish,[&]{publish_manifest(s,"compaction",s.checkpoint_version,s.checkpoint_has_cutoff,s.checkpoint_cutoff,next_id,replacement,s.checkpoint_high_count,s.checkpoint_layout,manifest_attempted);});
    {
     std::lock_guard<std::mutex> lock(s.mu);if(s.failed)fail("engine poisoned during compaction publication");
     if(s.directory_view!=previous)fail("compaction input set changed during publication");
@@ -911,11 +916,13 @@ void DB::checkpoint(){
  std::unique_lock<std::mutex> publication_lock(s.checkpoint_mu);
  uint64_t lock_wait_us=0;if(s.write_profiling){lock_wait_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-lock_start).count());s.record_checkpoint_timing(&MaintenanceProfile::checkpoint_lock_wait,lock_wait_us);}
  MemoryCharge workspace;Running running(s);auto operation_start=std::chrono::steady_clock::now();CheckpointCapture capture;CaptureScope capture_scope(s.write_profiling?&capture:nullptr);
+ LayoutRef layout;
  Version version=0,old_checkpoint_version=0;size_t old_high_count=0,new_high_count=0;bool has_cutoff=false;int64_t cutoff=0;off_t wal_cut=0;std::vector<std::shared_ptr<Series>> frozen;std::shared_ptr<const SegmentDirectory> previous_view;WatermarkCache::Snapshot high_snapshot;
  {
   MaintenanceSpan freeze(s,false,FreezePrepare);std::unique_lock<std::mutex> lock(s.mu);PipelineCheckpointBarrier barrier(s);s.commit_cv.wait(lock,[&]{return s.commits_pending==0||s.failed;});if(s.failed)fail("engine poisoned; reopen required");if(s.version==0||s.checkpoint_version==s.version)return;
   fault("checkpoint_before_freeze");high_snapshot=s.high->snapshot(s.version);
   s.flush_started = operation_start;
+  layout=s.layout;
   adopted=s.pending_ingests;
   s.adopting_through = s.version;
   auto new_active=std::make_shared<Series>(s.budget,s.memory);frozen=s.frozen;bool freeze_active=s.series->points.load(std::memory_order_relaxed)!=0;if(freeze_active)frozen.push_back(s.series);
@@ -923,6 +930,7 @@ void DB::checkpoint(){
   s.frozen=frozen;if(freeze_active)s.profile_freeze(s.series);s.series=std::move(new_active);fault("checkpoint_after_freeze");
  }
  publication_lock.unlock();
+ const WindowView view{s.time_window_ticks,layout.get()};
  bool manifest_attempted=false,durable_installed=false,watermark_published=false;int new_watermark_fd=-1;uint64_t write_bytes=0,expired_points=0;std::vector<SegmentRef> outputs;
  const auto watermark_path=s.directory+"/WATERMARK-"+std::to_string(version);
  try{
@@ -936,7 +944,7 @@ void DB::checkpoint(){
   workspace.reserve_more(s.memory,stream_count*128+4096);
   std::vector<std::vector<std::pair<uint64_t,const std::vector<Item>*>>> snapshots;snapshots.reserve(frozen.size());
   for(const auto& generation:frozen){auto snapshot=generation->snapshot();std::sort(snapshot.begin(),snapshot.end(),[](const auto& a,const auto& b){return a.first<b.first;});snapshots.push_back(std::move(snapshot));}
-  std::vector<FlushCursor> heap;heap.reserve(stream_count);for(const auto& generation:snapshots)for(const auto& entry:generation)if(!entry.second->empty())heap.push_back({entry.first,entry.second,0,window_id(entry.second->front().t,s.time_window_ticks)});FlushGreater greater;std::make_heap(heap.begin(),heap.end(),greater);
+  std::vector<FlushCursor> heap;heap.reserve(stream_count);for(const auto& generation:snapshots)for(const auto& entry:generation)if(!entry.second->empty())heap.push_back({entry.first,entry.second,0,view.key(entry.second->front().t)});FlushGreater greater;std::make_heap(heap.begin(),heap.end(),greater);
   fault("checkpoint_before_segment");std::unique_ptr<SegmentWriter> writer;int64_t current_window=0;bool have_writer=false;
   MemoryCharge block_workspace;
   const size_t join_bytes=frozen.size()>1 ? Segment::block_points*sizeof(Item)+32 : 0;
@@ -945,7 +953,7 @@ void DB::checkpoint(){
   if(!frozen.empty() && frozen.front()->points.load(std::memory_order_relaxed)>=65536 &&
      workspace_bytes<=(s.memory->maximum-used)/2 &&
      block_workspace.try_acquire(s.memory,workspace_bytes)){
-   encode_frozen(s,heap,has_cutoff,cutoff,expired_points,[&](const FlushBlock& block){
+   encode_frozen(s,view,heap,has_cutoff,cutoff,expired_points,[&](const FlushBlock& block){
     if(!writer || block.window!=current_window || writer->should_roll()){
      if(writer){
       auto output=writer->finish();
@@ -953,7 +961,7 @@ void DB::checkpoint(){
       outputs.push_back(std::move(output));
      }
      current_window=block.window;
-     writer=std::make_unique<SegmentWriter>(s,current_window,0,false,s.segment_target_bytes);
+     writer=std::make_unique<SegmentWriter>(s,current_window,view.width(current_window),0,false,s.segment_target_bytes);
      have_writer=true;
     }
     writer->append_encoded(block.id,block.index,block.bytes.data(),block.minimum_version);
@@ -961,11 +969,11 @@ void DB::checkpoint(){
   }else while(!heap.empty()){
    std::pop_heap(heap.begin(),heap.end(),greater);auto cursor=heap.back();heap.pop_back();
    for(;;){const Item item=(*cursor.items)[cursor.pos];int64_t current=cursor.window;
-   if(!has_cutoff||item.t>=cutoff){if(!writer||current!=current_window){if(writer){auto output=writer->finish();write_bytes+=output.segment->file_bytes;outputs.push_back(std::move(output));writer.reset();}current_window=current;writer=std::make_unique<SegmentWriter>(s,current_window,0,false,s.segment_target_bytes);have_writer=true;}
+   if(!has_cutoff||item.t>=cutoff){if(!writer||current!=current_window){if(writer){auto output=writer->finish();write_bytes+=output.segment->file_bytes;outputs.push_back(std::move(output));writer.reset();}current_window=current;writer=std::make_unique<SegmentWriter>(s,current_window,view.width(current_window),0,false,s.segment_target_bytes);have_writer=true;}
     writer->append(cursor.id,item);if(writer->should_roll()){auto output=writer->finish();write_bytes+=output.segment->file_bytes;outputs.push_back(std::move(output));writer.reset();}
    }else ++expired_points;
    ++cursor.pos;if(cursor.pos==cursor.items->size())break;
-   cursor.window=window_id((*cursor.items)[cursor.pos].t,s.time_window_ticks);
+   cursor.window=view.key((*cursor.items)[cursor.pos].t);
    if(!heap.empty()&&greater(cursor,heap.front())){heap.push_back(cursor);std::push_heap(heap.begin(),heap.end(),greater);break;}
    }
   }
@@ -992,7 +1000,7 @@ void DB::checkpoint(){
   auto next_view=std::make_shared<SegmentDirectory>(replacement,previous_view.get(),s.memory,
       s.compaction_trigger_files,has_cutoff,cutoff);
   if(!adopted.empty())fault("bulk_before_adopt");
-  profile_call(s,false,ManifestPublish,[&]{publish_manifest(s,"checkpoint",version,has_cutoff,cutoff,next_id,replacement,new_high_count,manifest_attempted);});
+  profile_call(s,false,ManifestPublish,[&]{publish_manifest(s,"checkpoint",version,has_cutoff,cutoff,next_id,replacement,new_high_count,layout,manifest_attempted);});
   // A durable MANIFEST and the existing WAL already cover this prefix.
   // Readers can switch to the new view while later commits append their tail.
   {
@@ -1005,6 +1013,7 @@ void DB::checkpoint(){
    fault("checkpoint_before_frozen_remove");
    MaintenanceSpan install(s, false, MetadataInstall);
    s.directory_view = std::move(next_view);
+   s.checkpoint_layout = layout;
    s.checkpoint_version = version;
    s.checkpoint_has_cutoff = has_cutoff;
    s.checkpoint_cutoff = cutoff;
@@ -1054,8 +1063,8 @@ void DB::checkpoint(){
   if(new_watermark_fd>=0)::close(new_watermark_fd);std::string cleanup_error;if(!manifest_attempted){cleanup_error=discard_unpublished_outputs(s.directory,outputs);if(watermark_published){if(::unlink(watermark_path.c_str())<0&&errno!=ENOENT)cleanup_error+="; cannot remove unpublished watermark";else try{sync_directory(s.directory);}catch(...){cleanup_error+="; cannot sync watermark cleanup";}}}std::lock_guard<std::mutex> lock(s.mu);if(manifest_attempted&&!durable_installed)s.failed=true;if(!cleanup_error.empty()&&s.background_error.empty())s.background_error=std::string("checkpoint failed: ")+cleanup_error;throw;}
 }
 
-std::unique_ptr<BulkOutput> internal::bulk_output(DB::State& s){
- return std::make_unique<BulkWriter>(s);
+std::unique_ptr<BulkOutput> internal::bulk_output(DB::State& s,WindowView view){
+ return std::make_unique<BulkWriter>(s,view);
 }
 
 void DB::compact(){

@@ -60,7 +60,8 @@ int main(){
 
  // Load a valid checkpoint at UINT64_MAX and prove new commits fail closed.
  dir=std::filesystem::temp_directory_path()/("project2-version-overflow-"+std::to_string(getpid()));std::filesystem::remove_all(dir);
- db=DB::open(dir.string());assert(db->put({42,1,42})==1);db->checkpoint();db.reset();
+ Options fixed;fixed.time_window_ticks=1000000;
+ db=DB::open(dir.string(),fixed);assert(db->put({42,1,42})==1);db->checkpoint();db.reset();
  const uint64_t version_max=std::numeric_limits<uint64_t>::max();
  auto segment=read_bytes(dir/"SEG7-1");assert(segment.size()>=116);set_le64(segment,32,version_max);write_bytes(dir/"SEG7-1",segment);
  auto watermark=read_bytes(dir/"WATERMARK-1");assert(watermark.size()==24+16);set_le64(watermark,8,version_max);write_bytes(dir/("WATERMARK-"+std::to_string(version_max)),watermark);std::filesystem::remove(dir/"WATERMARK-1");
