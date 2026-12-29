@@ -186,8 +186,14 @@ std::pair<uint64_t,SegmentEntry> Segment::read_series_index(uint64_t row,IndexPa
  static_assert(series_entry_bytes==sparse_series_bytes);
  const uint8_t section=cursor && cursor->sparse?sparse_series_section:0;
  uint8_t data[series_entry_bytes];
- if(page_cache)page_cache->read(*this,file_id,section,series_offset,series_count*series_entry_bytes,row*series_entry_bytes,data,sizeof data,cursor);
- else if(read_at(*this,data,sizeof data,off_t(series_offset+row*series_entry_bytes))!=sizeof data)fail("truncated segment series index");
+ if(page_cache && !(cursor && cursor->pack_probe)){
+  page_cache->read(*this,file_id,section,series_offset,series_count*series_entry_bytes,
+                   row*series_entry_bytes,data,sizeof data,cursor);
+ }else{
+  if(read_at(*this,data,sizeof data,off_t(series_offset+row*series_entry_bytes))!=sizeof data)
+   fail("truncated segment series index");
+  if(page_cache)page_cache->record_run_read();
+ }
  uint64_t id=get64(data),count=get64(data+24),first=get64(data+32);uint32_t blocks=get32(data+40);int64_t low=signed64(data+8),high=signed64(data+16);
  if(!count||low>high||first>block_count||blocks!=count/block_points+(count%block_points?1:0)||blocks>block_count-first||tsdb::internal::window_id(low,time_window_ticks)!=window_id||tsdb::internal::window_id(high,time_window_ticks)!=window_id)fail("invalid segment series index entry");
  return {id,SegmentEntry{count,first,blocks,low,high}};
@@ -280,9 +286,14 @@ size_t Segment::read_run_block(const SegmentEntry& e,uint64_t local,
  if(!local || row<run.first || row-run.first>=run.rows){
   const size_t rows=std::min<uint64_t>(e.block_count-local,run.data.size()/width);
   const auto length=rows*width;
-  if(read_at(*this,run.data.data(),length,off_t(block_offset+row*width))!=length)
-   fail("truncated segment block run");
-  if(page_cache)page_cache->record_run_read();
+  if(!page_cache || !page_cache->copy_run(file_id,row,0,run.data.data(),length)){
+   if(read_at(*this,run.data.data(),length,off_t(block_offset+row*width))!=length)
+    fail("truncated segment block run");
+   if(page_cache){
+    page_cache->record_run_read();
+    page_cache->publish_run(file_id,row,run.data.data(),length);
+   }
+  }
   run.valid=0;
   run.first=row;
   run.rows=rows;

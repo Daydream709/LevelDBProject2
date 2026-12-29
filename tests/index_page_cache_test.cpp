@@ -1,5 +1,6 @@
 #include "../src/index_page_cache.hpp"
 #include <cassert>
+#include <vector>
 #include <fcntl.h>
 #include <thread>
 #include <unistd.h>
@@ -10,6 +11,29 @@ int main(){
  std::array<uint8_t,9000> input{};for(size_t i=0;i<input.size();++i)input[i]=uint8_t(i%251);
  assert(write(fd,input.data(),input.size())==ssize_t(input.size()));
  auto budget=std::make_shared<MemoryBudget>();budget->maximum=65536;
+ {
+  IndexPageCache cache;cache.configure(budget,32768);
+  std::array<uint8_t,64> result{};
+  cache.publish_run(9,0,input.data(),1024);
+  cache.publish_run(9,16,input.data()+1024,64);
+  assert(cache.copy_run(9,0,960,result.data(),result.size()));
+  assert(std::equal(result.begin(),result.end(),input.begin()+960));
+  assert(!cache.copy_run(10,0,0,result.data(),result.size()));
+  assert(!cache.copy_run(9,0,SIZE_MAX,result.data(),result.size()));
+  assert(!cache.copy_run(9,16,1,result.data(),result.size()));
+  assert(cache.copy_run(9,16,0,result.data(),result.size()));
+  assert(std::equal(result.begin(),result.end(),input.begin()+1024));
+  // Same file and row, different cache section.
+  std::vector<uint64_t> ids{7,13};
+  SegmentEntry entries[2]={{1,0,1,4,4},{2,1,1,5,6}},found[2]{};
+  cache.publish_pack(9,ids,entries);
+  assert(cache.find_pack(9,ids,found)&&found[1].count==2);
+  assert(cache.copy_run(9,0,0,result.data(),result.size()));
+  assert(!cache.find_pack(9,{7,14},found));
+  cache.reclaim(32768);
+  assert(!cache.copy_run(9,0,0,result.data(),result.size()));
+  assert(budget->used==0);
+ }
  {
   IndexPageCache cache;cache.configure(budget,5000);
   std::array<uint8_t,80> output{};cache.read(fd,9,0,0,input.size(),4070,output.data(),output.size());

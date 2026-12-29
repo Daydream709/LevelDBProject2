@@ -234,7 +234,7 @@ int main(){auto root=std::filesystem::temp_directory_path()/("tsdb-query-range-b
   auto db=DB::open((root/"index-run").string(),o);
   std::vector<uint64_t> ids;
   for(uint64_t i=0;i<8;++i)ids.push_back(1+12*i);
-  for(int w=0;w<2;++w){
+  for(int w=0;w<3;++w){
    for(int part=0;part<2;++part){
     std::vector<Point> rows;
     const int first=5123*w+(part?4353:0);
@@ -251,24 +251,44 @@ int main(){auto root=std::filesystem::temp_directory_path()/("tsdb-query-range-b
   db=DB::open((root/"index-run").string(),o);
   {
    ScanBatch b;
-   auto c=db->scan(ids,0,10246);
+   auto c=db->scan(ids,0,15369);
    size_t n=0;
    while(c->next_batch(b))b.for_each([&](const Point& p){
     assert(p.series_id==ids[n%ids.size()] && p.timestamp==int64_t(n/ids.size()));
     assert(p.value==128*p.timestamp+p.series_id);
     ++n;
    });
-   assert(n==10246*ids.size());
+   assert(n==15369*ids.size());
   }
-  for(int stop:{5123+4097,10246,10246}){
-   auto c=db->scan(ids,0,10246);
+  // One later window is already indexed. Race two scans over this
+  // mixed cache state and verify every fragment remains in time order.
+  {
+   auto seed=db->aggregate(ids,5123,10246,5123,Operation::Count);
+   AggregateResult row;
+   for(auto id:ids)assert(seed->next(row)&&row.series_id==id&&row.count==5123);
+   assert(!seed->next(row));
+   auto scan_all=[&]{
+    auto c=db->scan(ids,0,15369);
+    Point p;
+    for(int t=0;t<15369;++t)for(auto id:ids)
+     assert(c->next(p)&&p.timestamp==t&&p.series_id==id&&p.value==128*t+id);
+    assert(!c->next(p));
+   };
+   std::thread other(scan_all);
+   scan_all();
+   other.join();
+   assert(!db->metrics().active_queries && !db->metrics().active_query_heads);
+  }
+  // Warm the packed series lookup, then close around a slot and ring boundary.
+  for(int stop:{5123+4097,5123+383,5123+384,5123+385,5123+1536,15369,15369}){
+   auto c=db->scan(ids,0,15369);
    Point p;
    for(int t=0;t<stop;++t)for(auto id:ids){
     assert(c->next(p)&&p.timestamp==t&&p.series_id==id&&p.value==128*t+id);
    }
-   if(stop==10246)assert(!c->next(p));
+   if(stop==15369)assert(!c->next(p));
    c->close();
-   assert(!db->metrics().active_queries);
+   assert(!db->metrics().active_queries && !db->metrics().active_query_heads);
   }
  }
  // The last job has a partial group, and the last batch has just
@@ -326,6 +346,14 @@ int main(){auto root=std::filesystem::temp_directory_path()/("tsdb-query-range-b
   };
   check(1);
   check(2);
+  // Stop just before, at and after a tile boundary and a full ring.
+  for(size_t rows:{256u,1024u}){
+   const size_t boundary=rows*ids.size();
+   check(boundary-1);
+   check(boundary);
+   check(boundary+1);
+   batches(boundary,true);
+  }
   batches(0,false);
   batches(1,true);
   batches(2,true);
