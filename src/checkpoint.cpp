@@ -3,6 +3,7 @@
 #include "gorilla.hpp"
 #include "watermark.hpp"
 #include <new>
+#include <future>
 
 namespace tsdb {
 using namespace internal;
@@ -32,6 +33,22 @@ struct MaintenanceSpan {
 template<class F> auto profile_call(State& s,bool c,MaintenanceStage k,F&& f)->decltype(f()){MaintenanceSpan span(s,c,k);return f();}
 
 class SegmentWriter {
+#ifdef __linux__
+ uint64_t writeback_end_ = 0;
+ void start_writeback() {
+  if (bulk_ || compaction_) return;
+  // The header is patched at finish. Only hint complete ranges already
+  // passed to write_all. File and directory barriers remain mandatory.
+  const uint64_t end = (segment_header_bytes + body_bytes_) & ~uint64_t(4095);
+  if (end - writeback_end_ < 1024 * 1024) return;
+  const auto begin = std::max<uint64_t>(4096, writeback_end_);
+  if (::sync_file_range(fd_, begin, end - begin, SYNC_FILE_RANGE_WRITE) < 0) {
+   if (errno == EIO || errno == ENOSPC) sysfail("flush writeback");
+   return;
+  }
+  writeback_end_ = end;
+ }
+#endif
  struct SeriesBuild {uint64_t id=0,count=0,first_block=0;int64_t low=0,high=0;uint32_t block_count=0;};
  size_t series_limit_=writer_series_limit;
  std::array<uint64_t,3> write_calls_{},write_bytes_{};
@@ -81,6 +98,9 @@ class SegmentWriter {
    if(state_.write_profiling){++write_calls_[0];write_bytes_[0]+=buffered_block_bytes_;}
   });
   buffered_block_bytes_=0;
+#ifdef __linux__
+  start_writeback();
+#endif
   // Every block through body_bytes_ has now reached the descriptor.
   if(compaction_)reclaim_compaction_file_cache(segment_header_bytes+body_bytes_);
  }
@@ -272,6 +292,70 @@ class SegmentWriter {
   fault(compaction_?"compaction_after_segment_rename":"checkpoint_after_segment_rename");
   auto segment=written_segment(final_,id_,state_.max_series,state_.index_budget,header,uint64_t(end));
   completed_=true;return {std::move(segment),level_};
+ }
+};
+
+// The checkpoint owner serializes ordered output. At most one completed
+// writer can still be syncing. Reserve its result slot before any rename.
+class FlushOutputs {
+ State& state_;
+ std::vector<SegmentRef>& outputs_;
+ uint64_t& bytes_;
+ CheckpointCapture worker_capture_;
+ std::unique_ptr<SegmentWriter> finishing_;
+ SegmentRef result_;
+ std::future<void> pending_;
+
+ void reserve() {
+  if (outputs_.size() == outputs_.capacity())
+   outputs_.reserve(std::max<size_t>(2, outputs_.size() * 2));
+ }
+ void record(SegmentRef output) {
+  bytes_ += output.segment->file_bytes;
+  outputs_.push_back(std::move(output));
+ }
+
+ public:
+ FlushOutputs(State& state, std::vector<SegmentRef>& outputs, uint64_t& bytes)
+     : state_(state), outputs_(outputs), bytes_(bytes) {}
+ void wait() {
+  if (!finishing_) return;
+  // Move ownership first. If get() rethrows, the cleanup path may call wait() again.
+  auto finished = std::move(finishing_);
+  if (pending_.valid()) pending_.get();
+  record(std::move(result_));
+  if (checkpoint_capture) {
+   // Merge worker writes after join. Its overlapping wall time must not
+   // be added to the caller's exclusive checkpoint stages.
+   for (size_t i = 0; i < CheckpointFileTypeCount; ++i) {
+    auto& dst = checkpoint_capture->event.writes[i];
+    const auto& src = worker_capture_.event.writes[i];
+    dst.calls += src.calls;
+    dst.bytes += src.bytes;
+    for (size_t j = 0; j < dst.size_histogram.size(); ++j)
+     dst.size_histogram[j] += src.size_histogram[j];
+   }
+   worker_capture_ = {};
+  }
+ }
+ void roll(std::unique_ptr<SegmentWriter> writer) {
+  wait();
+  reserve();
+  finishing_ = std::move(writer);
+  try {
+   pending_ = start_checkpoint_io([this, writer = finishing_.get()] {
+    CaptureScope capture(state_.write_profiling ? &worker_capture_ : nullptr);
+    result_ = writer->finish();
+   });
+  } catch (...) {
+   finishing_.reset();
+   throw;
+  }
+ }
+ void finish(std::unique_ptr<SegmentWriter> writer) {
+  wait();
+  reserve();
+  record(writer->finish());
  }
 };
 
@@ -1011,19 +1095,23 @@ void checkpoint_impl(std::shared_ptr<DB::State> keep, bool background) {
   if(!frozen.empty() && frozen.front()->points.load(std::memory_order_relaxed)>=65536 &&
      workspace_bytes<=(s.memory->maximum-used)/2 &&
      block_workspace.try_acquire(s.memory,workspace_bytes)){
-   encode_frozen(s,view,heap,has_cutoff,cutoff,expired_points,[&](const FlushBlock& block){
-    if(!writer || block.window!=current_window || writer->should_roll()){
-     if(writer){
-      auto output=writer->finish();
-      write_bytes+=output.segment->file_bytes;
-      outputs.push_back(std::move(output));
+   FlushOutputs files(s, outputs, write_bytes);
+   try {
+    encode_frozen(s,view,heap,has_cutoff,cutoff,expired_points,[&](const FlushBlock& block){
+     if(!writer || block.window!=current_window || writer->should_roll()){
+      if(writer) files.roll(std::move(writer));
+      current_window=block.window;
+      writer=std::make_unique<SegmentWriter>(s,current_window,view.width(current_window),0,false,s.segment_target_bytes);
+      have_writer=true;
      }
-     current_window=block.window;
-     writer=std::make_unique<SegmentWriter>(s,current_window,view.width(current_window),0,false,s.segment_target_bytes);
-     have_writer=true;
-    }
-    writer->append_encoded(block.id,block.index,block.bytes.data(),block.minimum_version);
-   });
+     writer->append_encoded(block.id,block.index,block.bytes.data(),block.minimum_version);
+    });
+    if(writer) files.finish(std::move(writer));
+   } catch (...) {
+    // A completed rename must be visible to discard_unpublished_outputs.
+    files.wait();
+    throw;
+   }
   }else while(!heap.empty()){
    std::pop_heap(heap.begin(),heap.end(),greater);auto cursor=heap.back();heap.pop_back();
    for(;;){const Item item=(*cursor.items)[cursor.pos];int64_t current=cursor.window;
