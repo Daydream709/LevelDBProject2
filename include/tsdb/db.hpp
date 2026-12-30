@@ -49,7 +49,8 @@ struct Options {
   size_t max_active_query_heads = 1048576;
   size_t max_series = 1000000;
   size_t max_segment_index_entries = 8000000; // Deprecated; disk index entries are not capped.
-  size_t segment_block_cache_bytes = 16 * 1024 * 1024;
+  // Shared across cursors, allocated on demand and reclaimable by writers.
+  size_t segment_block_cache_bytes = 48 * 1024 * 1024;
   size_t segment_index_cache_bytes = 16 * 1024 * 1024;
   size_t high_watermark_cache_bytes = 16 * 1024 * 1024;
   bool group_commit = true;
