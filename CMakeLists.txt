@@ -81,6 +81,7 @@ foreach(test_name IN ITEMS
   window_snapshot_test
   query_cache_test
   write_profile_test
+  backpressure_accounting_test
   many_series_test
   query_mode_test
   query_budget_test
