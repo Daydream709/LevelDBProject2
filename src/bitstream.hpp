@@ -17,21 +17,39 @@ class BitWriter {
   explicit BitWriter(std::vector<uint8_t>& output) : bytes_(output) {}
   void put(uint64_t value, unsigned bits) {
     if (bits > 64) throw std::invalid_argument("bit width exceeds 64");
-    while (bits) {
-      const unsigned offset = unsigned(size_ & 7);
-      const unsigned take = std::min(bits, 8 - offset);
-      if (offset == 0) bytes_.push_back(0);
-      const unsigned shift = bits - take;
-      const uint8_t mask = uint8_t((uint16_t(1) << take) - 1);
-      const uint8_t chunk = uint8_t((value >> shift) & mask);
-      bytes_.back() |= uint8_t(chunk << (8 - offset - take));
-      size_ += take;
-      bits -= take;
+    if (!bits) return;
+    const unsigned room = 64 - used_;
+    // Left alignment discards any bits above the requested field width.
+    word_ |= (value << (64 - bits)) >> used_;
+    if (bits < room) {
+      used_ += bits;
+      return;
     }
+    emit(8);
+    used_ = bits - room;
+    word_ = used_ ? value << (64 - used_) : 0;
   }
+  size_t pending_bytes() const { return (used_ + 7) / 8; }
+  void finish() {
+    if (used_) emit(pending_bytes());
+    word_ = 0;
+    used_ = 0;
+  }
+
  private:
+  void emit(size_t count) {
+    uint64_t bytes = word_;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    bytes = __builtin_bswap64(bytes);
+#endif
+    const size_t start = bytes_.size();
+    bytes_.resize(start + count);
+    std::memcpy(bytes_.data() + start, &bytes, count);
+  }
+
   std::vector<uint8_t>& bytes_;
-  size_t size_ = 0;
+  uint64_t word_ = 0;
+  unsigned used_ = 0;
 };
 
 class BitReader {

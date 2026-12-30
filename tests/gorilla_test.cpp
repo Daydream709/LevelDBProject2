@@ -31,7 +31,32 @@ static void compare_decoders(const std::vector<uint8_t>& data, size_t count) {
   }
 }
 
+// Compare every field width and starting offset against bit-at-a-time packing.
+static void check_bit_writer() {
+  std::mt19937_64 random(8723);
+  for (unsigned offset = 0; offset < 64; ++offset) {
+    std::vector<uint8_t> actual{0xa5}, expected = actual;
+    BitWriter writer(actual);
+    size_t used = 0;
+    auto append = [&](unsigned width) {
+      const uint64_t value = random();
+      writer.put(value, width);
+      for (unsigned i = width; i > 0; --i) {
+        if (used % 8 == 0) expected.push_back(0);
+        expected.back() |= uint8_t(((value >> (i - 1)) & 1) << (7 - used % 8));
+        ++used;
+      }
+      assert(actual.size() + writer.pending_bytes() == expected.size());
+    };
+    append(offset);
+    for (unsigned width = 0; width <= 64; ++width) append(width);
+    writer.finish();
+    assert(actual == expected && !writer.pending_bytes());
+  }
+}
+
 int main() {
+  check_bit_writer();
   std::mt19937_64 random(42);
   for (size_t n=1;n<=256;++n) for (int pattern=0;pattern<20;++pattern) {
     Item input[256], output[256];

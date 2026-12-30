@@ -52,7 +52,7 @@ inline void encode_gorilla_block(const Item* items, size_t count, std::vector<ui
  if(time_ok){
   u64(out,gorilla_bits(items[0].t));u64(out,gorilla_bits(items[1].t));
   BitWriter bits(out); __int128 previous=(__int128)items[1].t-items[0].t;
-  for(size_t i=2;i<count&&out.size()-start<raw_size;++i){
+  for(size_t i=2;i<count&&out.size()-start+bits.pending_bytes()<raw_size;++i){
    __int128 delta=(__int128)items[i].t-items[i-1].t, dd=delta-previous;previous=delta;
    if(dd<std::numeric_limits<int64_t>::min()||dd>std::numeric_limits<int64_t>::max()){time_ok=false;break;}
    int64_t d=(int64_t)dd;uint64_t x;std::memcpy(&x,&d,8);
@@ -62,18 +62,20 @@ inline void encode_gorilla_block(const Item* items, size_t count, std::vector<ui
    else if(d>=-2048&&d<=2047){bits.put(14,4);bits.put(x&4095,12);}
    else {bits.put(15,4);bits.put(x,64);}
   }
+  bits.finish();
  }
  finish_column(0,&Item::t,time_ok);
  // Gorilla XOR: reuse an earlier significant-bit window where possible.
  u64(out,gorilla_bits(items[0].v)); BitWriter values(out);
  unsigned prev_leading=0,prev_trailing=0;bool have_window=false;
- for(size_t i=1;i<count&&out.size()-start<raw_size;++i){uint64_t x=gorilla_bits(items[i].v)^gorilla_bits(items[i-1].v);
+ for(size_t i=1;i<count&&out.size()-start+values.pending_bytes()<raw_size;++i){uint64_t x=gorilla_bits(items[i].v)^gorilla_bits(items[i-1].v);
   if(!x){values.put(0,1);continue;}
   unsigned leading=unsigned(__builtin_clzll(x)),trailing=unsigned(__builtin_ctzll(x));
   values.put(1,1);
   if(have_window&&leading>=prev_leading&&trailing>=prev_trailing){values.put(0,1);values.put(x>>prev_trailing,64-prev_leading-prev_trailing);}
   else {values.put(1,1);unsigned width=64-leading-trailing;values.put(leading,6);values.put(width-1,6);values.put(x>>trailing,width);prev_leading=leading;prev_trailing=trailing;have_window=true;}
  }
+ values.finish();
  finish_column(1,&Item::v);
  // Runs store an eight-byte version and one-byte run length minus one.
  for(size_t i=0;i<count&&out.size()-start<raw_size;){
