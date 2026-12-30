@@ -917,10 +917,18 @@ bool compact_once(State& s){
 }
 } // namespace
 
-void DB::checkpoint(){
+void DB::State::drain_obsolete() {
+ if (obsolete_sync.valid()) obsolete_sync.get();
+}
+
+void DB::checkpoint() { checkpoint_impl(state_, false); }
+
+void checkpoint_impl(std::shared_ptr<DB::State> keep, bool background) {
  std::vector<IngestRef> adopted;
- auto keep=state_;auto& s=*keep;auto lock_start=s.write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+ auto& s=*keep;auto lock_start=s.write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
  std::lock_guard<std::mutex> flush_lock(s.flush_mu);
+ // Public calls must account for prior cleanup even on a no-op checkpoint.
+ if (!background) s.drain_obsolete();
  std::unique_lock<std::mutex> publication_lock(s.checkpoint_mu);
  uint64_t lock_wait_us=0;if(s.write_profiling){lock_wait_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-lock_start).count());s.record_checkpoint_timing(&MaintenanceProfile::checkpoint_lock_wait,lock_wait_us);}
  MemoryCharge workspace;Running running(s);auto operation_start=std::chrono::steady_clock::now();CheckpointCapture capture;CaptureScope capture_scope(s.write_profiling?&capture:nullptr);
@@ -986,6 +994,8 @@ void DB::checkpoint(){
    }
   }
   if(writer){auto output=writer->finish();write_bytes+=output.segment->file_bytes;outputs.push_back(std::move(output));writer.reset();}if(!have_writer)fault("checkpoint_segment_data");else fault("checkpoint_segment_data"); } pause_checkpoint_for_test();
+  // Drain the prior cleanup before the next publication, outside checkpoint_mu.
+  s.drain_obsolete();
   publication_lock.lock();
   uint64_t next_id;
   {
@@ -1061,7 +1071,31 @@ void DB::checkpoint(){
   }
   if(unlinked)sync_directory(s.directory);
   if(!adopted.empty())fault("bulk_after_cleanup");
-  if(old_checkpoint_version){auto previous=s.directory+"/WATERMARK-"+std::to_string(old_checkpoint_version);if(::unlink(previous.c_str())<0&&errno!=ENOENT)sysfail("remove obsolete watermark");sync_directory(s.directory);}
+  if (old_checkpoint_version) {
+   fault("watermark_gc_before_unlink");
+   const auto previous = s.directory + "/WATERMARK-" + std::to_string(old_checkpoint_version);
+   if (::unlink(previous.c_str()) < 0 && errno != ENOENT) sysfail("remove obsolete watermark");
+   fault("watermark_gc_after_unlink");
+   auto fence = [&s] {
+    sync_directory(s.directory);
+    fault("watermark_gc_after_dirsync");
+   };
+   // A bulk handoff also retires descriptors and may trigger compaction.
+   // Keep its cleanup synchronous, including a mixed checkpoint.
+   if (background && adopted.empty() && !frozen.empty()) {
+    // Only the obsolete name remains to be fenced. If the extra worker
+    // cannot start, preserve the original synchronous cleanup contract.
+    try {
+     s.obsolete_sync = std::async(std::launch::async, fence);
+    } catch (const std::system_error&) {
+     fence();
+    } catch (const std::bad_alloc&) {
+     fence();
+    }
+   } else {
+    fence();
+   }
+  }
   schedule_compaction(s);
   if(s.write_profiling){auto end=std::chrono::steady_clock::now();uint64_t elapsed=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(end-operation_start).count());s.record_checkpoint_timing(&MaintenanceProfile::checkpoint_completed,elapsed);capture.event.start_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(lock_start.time_since_epoch()).count());capture.event.lock_wait_us=lock_wait_us;capture.event.elapsed_us=elapsed;s.record_checkpoint_event(capture.event);auto start_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(operation_start.time_since_epoch()).count());auto end_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(end.time_since_epoch()).count());for(const auto& generation:frozen)s.record_generation({generation->profiling_generation_id,generation->profiling_frozen_us,start_us,end_us,generation->points.load(std::memory_order_relaxed),generation->resident_bytes.load(std::memory_order_relaxed)});}
  }catch(...){

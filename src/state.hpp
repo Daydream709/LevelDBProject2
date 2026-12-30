@@ -12,6 +12,7 @@
 #include <array>
 #include <deque>
 #include <exception>
+#include <future>
 #include <condition_variable>
 #include <chrono>
 #include <cstdlib>
@@ -245,6 +246,8 @@ struct DB::State {
  };
  Version commit_bulk(BulkInput&, bool sync, uint64_t wait_us, BulkTurn&);
  void replay_bulk(Version version,const std::vector<uint8_t>& payload,WindowLayout* replay_layout);
+ std::future<void> obsolete_sync; // guarded by flush_mu
+ void drain_obsolete();
  std::mutex mu; std::mutex flush_mu,checkpoint_mu,compaction_mu,wal_mu,wal_sync_mu; std::condition_variable background_cv,compaction_cv,commit_cv,maintenance_cv;
  std::mutex query_mu;size_t active_queries=0,active_query_series=0,active_query_heads=0,max_active_queries=0,max_query_series=0,max_active_query_series=0,max_active_query_heads=0;
  bool background_requested=false,compaction_requested=false,background_stop=false,checkpoint_running=false,compaction_running=false,pipeline_freeze_pending=false,pipeline_checkpoint_barrier=false,write_shutdown=false;size_t commits_pending=0;uint64_t background_index_capacity_failures=0;
@@ -441,4 +444,5 @@ struct DB::State {
  }
 
 };
+void checkpoint_impl(std::shared_ptr<DB::State> keep, bool background);
 } // namespace tsdb
