@@ -266,7 +266,9 @@ class SegmentWriter {
   if(bulk_)fault("bulk_after_segment_sync");
   fault(compaction_?"compaction_before_segment_rename":"checkpoint_before_segment_rename");if(::rename(tmp_.c_str(),final_.c_str())<0)sysfail("publish segment");renamed_=true;
   if(bulk_)fault("bulk_after_segment_rename");
-  else profile_call(state_,compaction_,FileSync,[&]{sync_directory(state_.directory);});
+  // All ordinary Flush outputs share the directory sync in
+  // PreparedWatermark::publish, before MANIFEST can refer to their names.
+  else if(compaction_)profile_call(state_,true,FileSync,[&]{sync_directory(state_.directory);});
   fault(compaction_?"compaction_after_segment_rename":"checkpoint_after_segment_rename");
   auto segment=written_segment(final_,id_,state_.max_series,state_.index_budget,header,uint64_t(end));
   completed_=true;return {std::move(segment),level_};
@@ -467,15 +469,46 @@ void encode_frozen(State& state,WindowView view,std::vector<FlushCursor>& heap,b
  write_previous();
 }
 
-void publish_manifest(State& s,const std::string& phase,Version version,bool has_cutoff,int64_t cutoff,uint64_t next_id,const std::vector<SegmentRef>& refs,size_t high_count,const LayoutRef& layout,bool& rename_attempted){
- constexpr size_t bytes_per_segment=manifest_segment_bytes+sizeof(const SegmentRef*);
- size_t estimate=4096+manifest_header_bytes+(layout?layout->encoded_size():0);
- if(refs.size()>(std::numeric_limits<size_t>::max()-estimate)/bytes_per_segment)fail("manifest memory estimate overflow");
- estimate+=refs.size()*bytes_per_segment;
- MemoryCharge memory;memory.acquire(s.memory,estimate);auto data=encode_manifest(version,has_cutoff,cutoff,s.time_window_ticks,next_id,refs,high_count,layout);
- auto tmp=s.directory+"/MANIFEST.tmp",path=s.directory+"/MANIFEST";int fd=::open(tmp.c_str(),O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC,0644);if(fd<0)sysfail("create manifest");
- try{checkpoint_write(s,fd,data.data(),data.size(),ManifestFile);fault((phase+"_before_manifest_sync").c_str());if(fsync_once(fd)<0)sysfail("sync manifest");fault((phase+"_after_manifest_sync").c_str());if(::close(fd)<0){fd=-1;sysfail("close manifest");}fd=-1;fault((phase+"_before_manifest_rename").c_str());rename_attempted=true;if(::rename(tmp.c_str(),path.c_str())<0)sysfail("publish manifest");fault((phase+"_after_manifest_rename").c_str());sync_directory(s.directory);fault((phase+"_after_manifest_dirsync").c_str());}
- catch(...){if(fd>=0)::close(fd);throw;}
+void publish_manifest(State& s, const std::string& phase, Version version, bool has_cutoff,
+                      int64_t cutoff, uint64_t next_id, const std::vector<SegmentRef>& refs,
+                      size_t high_count, const LayoutRef& layout, bool& rename_attempted,
+                      std::future<void>* prerequisite = nullptr) {
+ constexpr size_t bytes_per_segment = manifest_segment_bytes + sizeof(const SegmentRef*);
+ size_t estimate = 4096 + manifest_header_bytes + (layout ? layout->encoded_size() : 0);
+ if (refs.size() > (std::numeric_limits<size_t>::max() - estimate) / bytes_per_segment)
+  fail("manifest memory estimate overflow");
+ estimate += refs.size() * bytes_per_segment;
+ MemoryCharge memory;
+ memory.acquire(s.memory, estimate);
+ auto data = encode_manifest(version,has_cutoff,cutoff,s.time_window_ticks,next_id,refs,high_count,layout);
+ auto tmp = s.directory + "/MANIFEST.tmp", path = s.directory + "/MANIFEST";
+ int fd = ::open(tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+ if (fd < 0) sysfail("create manifest");
+ try {
+  checkpoint_write(s, fd, data.data(), data.size(), ManifestFile);
+  fault((phase+"_before_manifest_sync").c_str());
+  if(fsync_once(fd)<0)sysfail("sync manifest");
+  fault((phase+"_after_manifest_sync").c_str());
+  if (::close(fd) < 0) {
+   fd = -1;
+   sysfail("close manifest");
+  }
+  fd = -1;
+  // Only the private MANIFEST.tmp may overlap the directory barrier.
+  // A failed prerequisite must leave the previous MANIFEST authoritative.
+  if (prerequisite && prerequisite->valid()) prerequisite->get();
+  fault((phase+"_before_manifest_rename").c_str());
+  rename_attempted = true;
+  if (::rename(tmp.c_str(), path.c_str()) < 0) sysfail("publish manifest");
+  fault((phase+"_after_manifest_rename").c_str());
+  sync_directory(s.directory);
+  fault((phase+"_after_manifest_dirsync").c_str());
+ } catch (...) {
+  if (fd >= 0) ::close(fd);
+  // A failed directory fence may leave a complete but unpublished manifest.
+  if (!rename_attempted) ::unlink(tmp.c_str());
+  throw;
+ }
 }
 
 void remove_obsolete_segments(const std::string& directory,const std::vector<SegmentRef>& previous,const std::vector<SegmentRef>& live){
@@ -954,6 +987,15 @@ void checkpoint_impl(std::shared_ptr<DB::State> keep, bool background) {
   if(const char* notify=std::getenv("TSDB_TEST_EARLY_FLUSH_NOTIFY_FD")){const char* resume=std::getenv("TSDB_TEST_EARLY_FLUSH_RESUME_FD");if(!resume)fail("missing early flush resume fd");char byte='x';if(::write(std::atoi(notify),&byte,1)!=1||::read(std::atoi(resume),&byte,1)!=1)fail("early flush pause failed");}
 #endif
   for(const auto& tx:adopted)tx->merge_watermarks(high_snapshot,s.memory);
+  // Declare the async result last so it joins before its inputs are
+  // destroyed, even if building a Segment throws before the explicit get.
+  PreparedWatermark watermark(watermark_path);
+  auto prepare_watermark = [&] {
+   // flush_mu pins the descriptor. Concurrent lookups use positional reads.
+   watermark.prepare(s.watermark_fd, old_high_count, version, high_snapshot.entries);
+  };
+  fault("watermark_before_launch");
+  auto preparing = start_checkpoint_io(prepare_watermark);
   { MaintenanceSpan prepare(s,false,PrepareMerge);
   size_t stream_count=0;for(const auto& generation:frozen){size_t n=generation->size();if(n>std::numeric_limits<size_t>::max()-stream_count)fail("flush stream count overflow");stream_count+=n;}
   if(stream_count>(std::numeric_limits<size_t>::max()-4096)/128)fail("flush workspace estimate overflow");
@@ -1011,14 +1053,17 @@ void checkpoint_impl(std::shared_ptr<DB::State> keep, bool background) {
    for(const auto& window:tx->directory->windows)
     old_segments.insert(old_segments.end(),window->files.begin(),window->files.end());
   std::vector<SegmentRef> replacement;replacement.reserve(old_segments.size()+outputs.size());for(const auto& ref:old_segments){if(!has_cutoff||ref.segment->max_timestamp>=cutoff)replacement.push_back(ref);else for(uint64_t i=0;i<ref.segment->series_count;++i)expired_points+=ref.segment->read_series_index(i).second.count;}replacement.insert(replacement.end(),outputs.begin(),outputs.end());std::sort(replacement.begin(),replacement.end(),[](const auto& a,const auto& b){if(a.segment->window_id!=b.segment->window_id)return a.segment->window_id<b.segment->window_id;return a.segment->file_id<b.segment->file_id;});
+  if (preparing.valid()) preparing.get();
+  std::future<void> watermark_fence;
   {
-   int old_fd = -1;if(old_checkpoint_version){auto old_path=s.directory+"/WATERMARK-"+std::to_string(old_checkpoint_version);old_fd=::open(old_path.c_str(),O_RDONLY|O_CLOEXEC);if(old_fd<0)sysfail("open previous watermark index");}
-   try{auto info=publish_watermark_index(s.directory,watermark_path,old_fd,old_high_count,version,high_snapshot.entries);new_high_count=size_t(info.count);watermark_published=true;if(old_fd>=0)::close(old_fd);}catch(...){if(old_fd>=0)::close(old_fd);throw;}}
+   new_high_count = watermark.publish(s.directory, &watermark_fence).count;
+   watermark_published = true;
+  }
   new_watermark_fd=::open(watermark_path.c_str(),O_RDONLY|O_CLOEXEC);if(new_watermark_fd<0)sysfail("open new watermark index");
   auto next_view=std::make_shared<SegmentDirectory>(replacement,previous_view.get(),s.memory,
       s.compaction_trigger_files,has_cutoff,cutoff);
   if(!adopted.empty())fault("bulk_before_adopt");
-  profile_call(s,false,ManifestPublish,[&]{publish_manifest(s,"checkpoint",version,has_cutoff,cutoff,next_id,replacement,new_high_count,layout,manifest_attempted);});
+  profile_call(s,false,ManifestPublish,[&]{publish_manifest(s,"checkpoint",version,has_cutoff,cutoff,next_id,replacement,new_high_count,layout,manifest_attempted,&watermark_fence);});
   // A durable MANIFEST and the existing WAL already cover this prefix.
   // Readers can switch to the new view while later commits append their tail.
   {
@@ -1083,15 +1128,7 @@ void checkpoint_impl(std::shared_ptr<DB::State> keep, bool background) {
    // A bulk handoff also retires descriptors and may trigger compaction.
    // Keep its cleanup synchronous, including a mixed checkpoint.
    if (background && adopted.empty() && !frozen.empty()) {
-    // Only the obsolete name remains to be fenced. If the extra worker
-    // cannot start, preserve the original synchronous cleanup contract.
-    try {
-     s.obsolete_sync = std::async(std::launch::async, fence);
-    } catch (const std::system_error&) {
-     fence();
-    } catch (const std::bad_alloc&) {
-     fence();
-    }
+    s.obsolete_sync = start_checkpoint_io(fence);
    } else {
     fence();
    }

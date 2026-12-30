@@ -276,6 +276,12 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
  cleanup_ingests(*s,live);
  cleanup_orphan_segment_files(dir,live);
  cleanup_orphan_watermarks(dir,s->checkpoint_version);
+ // A crash can leave the private manifest on either side of its file sync.
+ // Only MANIFEST participates in recovery. The directory lock is still held.
+ if (established) {
+  if (::unlink((dir + "/MANIFEST.tmp").c_str()) == 0) sync_directory(dir);
+  else if (errno != ENOENT) sysfail("remove abandoned temporary manifest");
+ }
  DB* owner=db.get();
  db->worker_=std::thread([owner]{auto state=owner->state_;for(;;){std::unique_lock<std::mutex> lock(state->mu);state->background_cv.wait(lock,[&]{return state->background_requested||state->background_stop;});if(state->background_stop)break;state->background_requested=false;lock.unlock();try{checkpoint_impl(state,true);std::lock_guard<std::mutex> guard(state->mu);if(state->background_error.rfind("checkpoint failed:",0)==0)state->background_error.clear();state->maintenance_cv.notify_all();}catch(const std::exception& e){std::lock_guard<std::mutex> guard(state->mu);state->background_error=std::string("checkpoint failed: ")+e.what();state->maintenance_cv.notify_all();}catch(...){std::lock_guard<std::mutex> guard(state->mu);state->background_error="checkpoint failed: unknown exception";state->maintenance_cv.notify_all();}}});
  db->compaction_worker_=std::thread([owner]{auto state=owner->state_;for(;;){std::unique_lock<std::mutex> lock(state->mu);state->compaction_cv.wait(lock,[&]{return state->compaction_requested||state->background_stop;});if(state->background_stop)break;state->compaction_requested=false;lock.unlock();try{owner->compact();std::lock_guard<std::mutex> guard(state->mu);if(state->background_error.rfind("compaction failed:",0)==0)state->background_error.clear();state->maintenance_cv.notify_all();}catch(const std::exception& e){std::lock_guard<std::mutex> guard(state->mu);state->background_error=std::string("compaction failed: ")+e.what();state->maintenance_cv.notify_all();}catch(...){std::lock_guard<std::mutex> guard(state->mu);state->background_error="compaction failed: unknown exception";state->maintenance_cv.notify_all();}}});

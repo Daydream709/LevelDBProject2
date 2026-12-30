@@ -79,5 +79,21 @@ int main(){
  assert(duplicate);published=open(path.c_str(),O_RDONLY);assert(published>=0);
  assert(validate_watermark_index(published,1).count==3);close(published);
  assert(unlink(path.c_str())==0);assert(rmdir(directory)==0);
+ // Merge updates on both sides of a read boundary and a partial last batch.
+ assert(lseek(x,0,SEEK_SET)==0 && lseek(y,0,SEEK_SET)==0);
+ std::vector<E> old;
+ for(uint64_t i=0;i<513;++i)old.push_back({i*2,-int64_t(i),1});
+ assert(write_watermark_index(x,-1,0,1,old).count==513);
+ std::vector<E> changes{{510,10,2},{511,11,2},{512,12,2},{1024,13,2}};
+ assert(write_watermark_index(y,x,513,2,changes).count==514);
+ assert(validate_watermark_index(y,2).count==514);
+ for (const auto& entry:changes)
+  assert(find_watermark(y,watermark_header_bytes,514,entry.id,v)&&v==entry.timestamp);
+ assert(find_watermark(y,watermark_header_bytes,514,514,v)&&v==-257);
+ assert(ftruncate(x,watermark_header_bytes+513*watermark_row_bytes-1)==0);
+ bad=false;
+ try { write_watermark_index(y,x,513,2,changes); }
+ catch(const std::runtime_error&){bad=true;}
+ assert(bad);
  close(x);close(y);
 }

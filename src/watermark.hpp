@@ -4,12 +4,16 @@
 #include "io.hpp"
 #include "memory.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <fcntl.h>
+#include <future>
+#include <system_error>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -240,6 +244,13 @@ inline std::array<uint8_t, watermark_row_bytes> encode_watermark_row(WatermarkRo
   return data;
 }
 
+inline WatermarkRow decode_watermark_row(const uint8_t* row) {
+  const uint64_t bits = get64(row + 8);
+  int64_t timestamp;
+  std::memcpy(&timestamp, &bits, sizeof(timestamp));
+  return {get64(row), timestamp};
+}
+
 inline WatermarkRow read_watermark_row(int fd, off_t start, uint64_t index) {
   const auto max_offset = uint64_t(std::numeric_limits<off_t>::max());
   if (start < 0 || uint64_t(start) > max_offset - (watermark_row_bytes - 1) ||
@@ -249,10 +260,7 @@ inline WatermarkRow read_watermark_row(int fd, off_t start, uint64_t index) {
   const auto offset = off_t(uint64_t(start) + index * watermark_row_bytes);
   if (read_at(fd, data.data(), data.size(), offset) != data.size())
     throw std::runtime_error("truncated watermark index");
-  auto bits = get64(data.data() + 8);
-  int64_t timestamp;
-  std::memcpy(&timestamp, &bits, sizeof(timestamp));
-  return {get64(data.data()), timestamp};
+  return decode_watermark_row(data.data());
 }
 
 inline bool find_watermark(int fd, off_t start, uint64_t count, uint64_t id, int64_t& timestamp) {
@@ -318,13 +326,31 @@ WatermarkIndexInfo write_watermark_index(int fd, int old_fd, uint64_t old_count,
     if (updates[i-1].id >= updates[i].id) throw std::runtime_error("watermark snapshot order error");
   std::array<uint8_t, watermark_header_bytes> placeholder{};
   write_all(fd, placeholder.data(), placeholder.size());
-  std::array<uint8_t, watermark_row_bytes * 256> buffer{};
+  // The ordered merge consumes every old row once. Read and write in 4 KiB batches.
+  constexpr size_t rows_per_batch = 256;
+  std::array<uint8_t, watermark_row_bytes * rows_per_batch> buffer{};
   size_t used = 0, next = 0;
   uint64_t pos = 0, count = 0;
+  std::array<uint8_t, watermark_row_bytes * rows_per_batch> input{};
+  auto read_next = [&]() {
+    const size_t slot = pos % rows_per_batch;
+    if (!slot) {
+      const uint64_t limit = std::numeric_limits<off_t>::max();
+      if (old_count > (limit - watermark_header_bytes) / watermark_row_bytes)
+        throw std::runtime_error("watermark index offset overflow");
+      const size_t bytes = std::min<uint64_t>(rows_per_batch, old_count - pos) * watermark_row_bytes;
+      const auto offset = off_t(watermark_header_bytes + pos * watermark_row_bytes);
+      if (read_at(old_fd, input.data(), bytes, offset) != bytes)
+        throw std::runtime_error("truncated watermark index");
+    }
+    const auto row = input.data() + slot * watermark_row_bytes;
+    ++pos;
+    return decode_watermark_row(row);
+  };
   bool have_old = false;
   WatermarkRow old{};
   while (pos < old_count || have_old || next < updates.size()) {
-    if (!have_old && pos < old_count) { old = read_watermark_row(old_fd, watermark_header_bytes, pos++); have_old = true; }
+    if (!have_old && pos < old_count) { old = read_next(); have_old = true; }
     WatermarkRow row{};
     if (!have_old || (next < updates.size() && updates[next].id < old.series_id)) {
       row = {updates[next].id, updates[next].timestamp}; ++next;
@@ -345,40 +371,87 @@ WatermarkIndexInfo write_watermark_index(int fd, int old_fd, uint64_t old_count,
   return {version, count};
 }
 
-// The caller must use a fresh final path and retain the old index until a
-// durable manifest references this file. Linking instead of renaming prevents
-// accidental replacement of an index still referenced by a manifest.
+// The caller always owns the job inputs through get(). If a worker cannot
+// start, do the same I/O inline and propagate any failure to the caller.
+template<class Task>
+std::future<void> start_checkpoint_io(const Task& task) {
+  try {
+#ifdef TSDB_FAULT_INJECTION
+    if (std::getenv("TSDB_TEST_INLINE_CHECKPOINT_IO"))
+      throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+#endif
+    return std::async(std::launch::async, task);
+  } catch (const std::system_error&) {
+  } catch (const std::bad_alloc&) {
+  }
+  task();
+  return {};
+}
+
+// Own only names created by this attempt. A failed exclusive create or link
+// must never remove another checkpoint's file. The owner joins any preparer
+// before this object, its input descriptor or the snapshot can go away.
+class PreparedWatermark {
+  const std::string path_;
+  const std::string temp_;
+  bool owned_ = false;
+  bool linked_ = false;
+  WatermarkIndexInfo info_{};
+
+ public:
+  explicit PreparedWatermark(const std::string& path) : path_(path), temp_(path+".tmp") {}
+  PreparedWatermark(const PreparedWatermark&) = delete;
+  PreparedWatermark& operator=(const PreparedWatermark&) = delete;
+  ~PreparedWatermark() {
+    if (owned_) ::unlink(temp_.c_str());
+    if (linked_) ::unlink(path_.c_str());
+  }
+
+  template<class Snapshot>
+  void prepare(int old_fd, uint64_t old_count, uint64_t version, const Snapshot& updates) {
+    int fd = ::open(temp_.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644);
+    if (fd < 0) sysfail("create watermark index");
+    owned_ = true;
+    try {
+      info_ = write_watermark_index(fd, old_fd, old_count, version, updates);
+      fault("watermark_before_sync");
+      if (fsync_once(fd) < 0) sysfail("sync watermark index");
+      fault("watermark_after_sync");
+    } catch (...) {
+      ::close(fd);
+      throw;
+    }
+    if (::close(fd) < 0) sysfail("close watermark index");
+  }
+
+  WatermarkIndexInfo publish(const std::string& directory, std::future<void>* pending = nullptr) {
+    fault("watermark_before_publish");
+    if (::link(temp_.c_str(), path_.c_str()) < 0) sysfail("publish watermark index");
+    linked_ = true;
+    fault("watermark_after_publish");
+    if (::unlink(temp_.c_str()) < 0) sysfail("unlink temporary watermark index");
+    owned_ = false;
+    // The checkpoint owner has joined all Segment writers at this point.
+    auto barrier = [directory] {
+      fault("watermark_before_dirsync");
+      sync_directory(directory);
+      fault("watermark_after_dirsync");
+    };
+    if (pending) *pending = start_checkpoint_io(barrier);
+    else barrier();
+    linked_ = false;
+    return info_;
+  }
+};
+
 template<class Snapshot>
 WatermarkIndexInfo publish_watermark_index(const std::string& directory,
                                           const std::string& final_path,
                                           int old_fd, uint64_t old_count,
                                           uint64_t version, const Snapshot& updates) {
-  const std::string temp_path = final_path + ".tmp";
-  int fd = ::open(temp_path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644);
-  if (fd < 0) sysfail("create watermark index");
-  bool linked = false;
-  try {
-    auto info = write_watermark_index(fd, old_fd, old_count, version, updates);
-    fault("watermark_before_sync");
-    if (fsync_once(fd) < 0) sysfail("sync watermark index");
-    fault("watermark_after_sync");
-    if (::close(fd) < 0) { fd = -1; sysfail("close watermark index"); }
-    fd = -1;
-    fault("watermark_before_publish");
-    if (::link(temp_path.c_str(), final_path.c_str()) < 0) sysfail("publish watermark index");
-    linked = true;
-    fault("watermark_after_publish");
-    sync_directory(directory);
-    fault("watermark_after_dirsync");
-    if (::unlink(temp_path.c_str()) < 0) sysfail("unlink temporary watermark index");
-    sync_directory(directory);
-    return info;
-  } catch (...) {
-    if (fd >= 0) ::close(fd);
-    if (linked) ::unlink(final_path.c_str());
-    ::unlink(temp_path.c_str());
-    throw;
-  }
+  PreparedWatermark file(final_path);
+  file.prepare(old_fd, old_count, version, updates);
+  return file.publish(directory);
 }
 
 } // namespace tsdb::internal

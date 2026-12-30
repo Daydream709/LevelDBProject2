@@ -51,7 +51,10 @@ int main(){auto base=fs::temp_directory_path()/("tsdb-checkpoint-fault-"+std::to
  std::vector<std::string> phases={"checkpoint_before_freeze","checkpoint_after_freeze","checkpoint_before_segment","checkpoint_segment_data","checkpoint_before_segment_sync","checkpoint_after_segment_sync","checkpoint_before_segment_rename","checkpoint_after_segment_rename","checkpoint_before_manifest_sync","checkpoint_after_manifest_sync","checkpoint_before_manifest_rename","checkpoint_after_manifest_rename","checkpoint_after_manifest_dirsync"};
  check_deferred_cleanup(base / "deferred");
  phases.insert(phases.end(), {"watermark_gc_before_unlink", "watermark_gc_after_unlink",
-                              "watermark_gc_after_dirsync"});
+                              "watermark_gc_after_dirsync", "watermark_before_launch",
+                              "watermark_before_sync", "watermark_after_sync",
+                              "watermark_before_publish", "watermark_after_publish",
+                              "watermark_before_dirsync", "watermark_after_dirsync"});
  for(bool sync:{false,true})for(int round=0;round<5;++round)for(const auto& phase:phases){
   auto dir=base/((sync?"sync-":"async-")+std::to_string(round)+phase);
   {auto db=open_profiled(dir.string());assert(db->put({1,0,1},WriteOptions{true})==1);db->checkpoint();}
