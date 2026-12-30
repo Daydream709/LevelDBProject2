@@ -147,6 +147,31 @@ void check_dense_flush(const fs::path& dir, Options options, size_t count,
  assert(!cursor->next(point));
 }
 
+void check_window_alignment(const fs::path& dir,Options options,size_t rows,size_t batches) {
+ auto db=DB::open(dir.string(),options);
+ constexpr size_t series=10000;
+ const size_t count=series*rows;
+ std::vector<Point> batch(count);
+ {
+  Pause frozen("EARLY_FLUSH");
+  for(size_t n=0;n<batches;++n){
+   for(size_t i=0;i<count;++i)
+    batch[i]={i%series,int64_t(n*rows+i/series),double(n)};
+   assert(db->write_batch(batch)==n+1);
+   if(n+1<batches)assert(db->metrics().active_points==(n+1)*count);
+  }
+  frozen.wait();
+  assert(db->metrics().frozen_points==batches*count);
+  frozen.release();
+  for(int i=0;i<5000&&!db->metrics().completed_checkpoints;++i)
+   std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  assert(db->metrics().completed_checkpoints==1);
+ }
+ db.reset();
+ db=DB::open(dir.string(),options);
+ assert(db->recovery_stats().checkpoint_version==batches);
+}
+
 // A snapshot can pin an entire generation across the directory switch.
 // Pause before the WAL switch to check both read views during reclamation.
 void check_reclamation(const fs::path& dir, bool pin) {
@@ -258,8 +283,13 @@ int main() {
  Options smaller;
  smaller.max_buffer_points=2*Options::default_flush_points;
  check_dense_flush(base/"dense",smaller,150000,8,6);
- // At the ordinary batch limit, nine full batches fit in half the buffer.
+ // The ordinary limit does not divide a half-window.
  check_dense_flush(base/"overlap",Options{},160000,9,8);
+ check_window_alignment(base/"aligned",Options{},15,12);
+ check_window_alignment(base/"aligned-small",Options{},5,36);
+ Options constrained;
+ constrained.max_pending_flush_bytes=192ULL<<20;
+ check_window_alignment(base/"limited",constrained,15,10);
  check_reclamation(base/"pinned", true);
  check_reclamation(base/"released", false);
  for(bool pipeline : {false,true})for(bool appended : {false,true})

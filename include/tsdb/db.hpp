@@ -31,10 +31,11 @@ struct Options {
   // Allow two overlapping generations. The pending flush byte limit and
   // the overall memory budget may require an earlier checkpoint.
   static constexpr size_t default_flush_points = 1048576;
-  size_t max_buffer_points = 3 * default_flush_points;
+  static constexpr size_t default_pending_flush_bytes = 224 * 1024 * 1024;
+  size_t max_buffer_points = 3600000;
   size_t flush_points = default_flush_points;
   size_t max_frozen_generations = 3;
-  size_t max_pending_flush_bytes = 192 * 1024 * 1024;
+  size_t max_pending_flush_bytes = default_pending_flush_bytes;
   // Zero learns the partition width for new databases and reads the persisted
   // policy on reopen. A positive value explicitly requests a fixed width.
   int64_t time_window_ticks = 0;

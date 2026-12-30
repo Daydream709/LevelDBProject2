@@ -164,6 +164,13 @@ public:
     int64_t feedback_key = INT64_MIN;
     uint64_t step = 0, active_series = 0, adjustments = 0;
 
+    // Two equally sized flushes can cover a nominal partition. A changed
+    // cadence or density removes that alignment until the estimate settles.
+    size_t aligned_flush_points() const {
+        return step && __uint128_t(step) * nominal_points == uint64_t(width)
+                   ? target_points / 2 : 0;
+    }
+
     // Supply each series once per transaction or sampled input prefix.
     void observe(uint64_t id, int64_t first, int64_t last, size_t count,
                  uint64_t stride = 0) {

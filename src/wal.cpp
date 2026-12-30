@@ -9,15 +9,20 @@ constexpr size_t dense_batch_points = 150000;
 constexpr size_t install_point_bytes = 48;
 constexpr size_t range_bytes = sizeof(InstallRange);
 
-// A large ordinary request commits alone. With room for two larger
-// generations, keep the target near half the buffer and align to a batch.
-// Preserve explicit targets and the denser policy for smaller buffers.
-size_t generation_target(size_t base, size_t capacity, size_t points) {
+// A request larger than half a commit group cannot share it with
+// another request of the same size. Align regular imports to complete
+// batches only when two half-window generations can coexist.
+size_t generation_target(const DB::State& state, size_t points, const WindowLayout* layout) {
+ const size_t base = state.flush_points;
+ const size_t capacity = state.budget->maximum;
  if (base != Options::default_flush_points) return base;
  if (capacity >= 3 * base) {
   const size_t target = base + base / 2;
-  if (points > max_group_points)
-   return (target / points) * points;
+  const auto aligned = layout ? layout->estimate.aligned_flush_points() : 0;
+  if (points > max_group_points / 2 && aligned && capacity >= 2 * aligned &&
+      state.max_pending_flush_bytes >= Options::default_pending_flush_bytes && aligned % points == 0)
+   return aligned;
+  if (points > max_group_points) return (target / points) * points;
   return target;
  }
  return points >= dense_batch_points ? base + base / 8 : base;
@@ -664,7 +669,7 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
   }
   watermark_reserved=true;
   if(single_sync_pipeline){group.completion=std::make_shared<CommitCompletion>();group.completion->charge.acquire(memory,sizeof(CommitCompletion)+64);group.completion->remaining=count;for(size_t i=0;i<count;++i)requests[i]->release_signal.completion=group.completion;}
-  const size_t freeze_limit = generation_target(flush_points, budget->maximum, reserved_points);
+  const size_t freeze_limit = generation_target(*this, reserved_points, group.layout.get());
   bool freeze_after_commit = background_maintenance &&
       series->points.load(std::memory_order_relaxed) + reserved_points >= freeze_limit;
 #if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
