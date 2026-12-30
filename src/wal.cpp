@@ -404,22 +404,35 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
 // The first flush is the calibration sample. Slow writers pass immediately.
 void DB::State::pace_compact_write(std::unique_lock<std::mutex>& lock, const Request& head,
                                    WriteTraceGroup* trace) {
- if (!head.compact || head.sync || head.error || single_sync_pipeline ||
-     !checkpoint_running || frozen.empty() || !completed_flushes) return;
+ if (!head.compact || head.sync || head.error || single_sync_pipeline || frozen.empty()) return;
  const auto used = series->points.load(std::memory_order_relaxed);
  const auto pinned = budget->points.load(std::memory_order_relaxed) - used;
  const auto available = budget->maximum - pinned;
- if (!used || head.point_count > available || used > available - head.point_count) return;
- const auto slots = available / head.point_count;
- const double progress = double(used) / (slots * head.point_count);
- const auto average_us = std::min<uint64_t>(250000, flush_microseconds / completed_flushes);
- const auto deadline = flush_started + std::chrono::microseconds(uint64_t(average_us * progress * 1.1));
+ if (head.point_count > available || used > available - head.point_count) return;
+
+ // If a commit passes the worker before it captures an aligned generation,
+ // checkpoint also freezes that new batch. Keep the next generation empty
+ // for a bounded handoff, then fall back to normal admission on a slow worker.
  const auto start = std::chrono::steady_clock::now();
- if (deadline <= start) return;
- // Limit a single delay to one batch interval or 3 ms on a stalled SSD.
- const auto cap = std::chrono::microseconds(std::min<uint64_t>(3000, average_us / slots));
+ auto deadline = start;
+ if (!used) {
+  if (!layout || adopting_through == version || flush_points != Options::default_flush_points) return;
+  const auto target = layout->estimate.aligned_flush_points();
+  if (!target || frozen.back()->points.load(std::memory_order_relaxed) != target) return;
+  deadline += std::chrono::microseconds(3000);
+ } else {
+  if (!checkpoint_running || !completed_flushes) return;
+  const auto slots = available / head.point_count;
+  const double progress = double(used) / (slots * head.point_count);
+  const auto average_us = std::min<uint64_t>(250000, flush_microseconds / completed_flushes);
+  const auto due = flush_started + std::chrono::microseconds(uint64_t(average_us * progress * 1.1));
+  if (due <= start) return;
+  const auto cap = std::chrono::microseconds(std::min<uint64_t>(3000, average_us / slots));
+  deadline = std::min(due, start + cap);
+ }
  ++write_backpressure_events;
- maintenance_cv.wait_until(lock, std::min(deadline, start + cap), [&] {
+ maintenance_cv.wait_until(lock, deadline, [&] {
+  if (!used && adopting_through == version) return true;
   return frozen.empty() || failed || write_shutdown;
  });
  if (write_shutdown) fail("database is closing");
