@@ -366,7 +366,7 @@ void queries(std::ostream& output, DB& db, std::ifstream& file, const Input& inp
 }
 
 void measure_queries(const fs::path& out, DB& db, std::ifstream& file, const Input& input,
-                     int reps, bool extended) {
+                     int reps, bool extended, bool duration_first = false) {
     std::ofstream log(out / "queries.csv");
     log << "shape,n,begin,end,bucket,op,rep,rows,points,hash,first_us,elapsed_us,rss_kib,"
            "created_us,ten_us,hundred_us,cache_hits,cache_misses,index_reads\n"
@@ -375,11 +375,15 @@ void measure_queries(const fs::path& out, DB& db, std::ifstream& file, const Inp
     if (input.pattern == "steady") {
         const auto n = std::min<size_t>(500, input.series);
         const auto span = std::min<int64_t>(1800, input.total / input.series - 17) * input.step;
+        const auto end = std::min(duration, 1800 * second);
+        auto short_range = [&] {
+            queries(log, db, file, input, "duration", 0, end, 360 * second, n, reps);
+        };
+        if (duration_first) short_range();
         queries(log, db, file, input, "counted", 0, span, 360 * input.step, n, reps);
         queries(log, db, file, input, "offset", 17 * input.step, span + 17 * input.step,
                 360 * input.step, n, reps);
-        const auto end = std::min(duration, 1800 * second);
-        queries(log, db, file, input, "duration", 0, end, 360 * second, n, reps);
+        if (!duration_first) short_range();
         if (extended) {
             for (size_t count : {1, 10, 100, 500}) {
                 if (count > n) continue;
@@ -424,9 +428,9 @@ double reopen(std::unique_ptr<DB>& db, const char* path, const Options& options,
 } // namespace
 
 int main(int argc, char** argv) try {
-    require(argc == 11 || argc == 12, "driver INPUT DB OUT STEP_S WINDOW_S POINTS BATCH SERIES PATTERN PROFILE [read|matrix]");
+    require(argc == 11 || argc == 12, "driver INPUT DB OUT STEP_S WINDOW_S POINTS BATCH SERIES PATTERN PROFILE [read|matrix|duration-first]");
     const std::string mode = argc == 12 ? argv[11] : "load";
-    require(mode == "load" || mode == "read" || mode == "matrix", "invalid mode");
+    require(mode == "load" || mode == "read" || mode == "matrix" || mode == "duration-first", "invalid mode");
     const fs::path out = argv[3];
     const int64_t step = std::stoll(argv[4]), width = std::stoll(argv[5]);
     require(step > 0 && step <= INT64_MAX / second && width >= 0 && width <= INT64_MAX / second,
@@ -455,7 +459,7 @@ int main(int argc, char** argv) try {
         const auto begin = Clock::now();
         std::unique_ptr<DB> reader;
         const auto wall = reopen(reader, argv[2], options, out, repeats);
-        measure_queries(out, *reader, file, input, query_repeats, mode == "matrix");
+        measure_queries(out, *reader, file, input, query_repeats, mode == "matrix", mode == "duration-first");
         const double duration = seconds(begin, Clock::now());
         const auto after = usage();
         verify(*reader, file, input, 4 * ((total / 4 - 1) / batch + 1));

@@ -7,6 +7,7 @@ python3 -B bench/adaptive-window/measure.py screen density auto --points 3600000
 python3 -B bench/adaptive-window/measure.py matrix mixed auto
 python3 -B bench/adaptive-window/measure.py formal long base:3600 auto --reference
 python3 -B bench/adaptive-window/measure.py read first auto optimized --cases 60 300 --metric counted_scan_first_us
+python3 -B bench/adaptive-window/measure.py read short auto optimized --duration-first --cases 60 300 --metric initial_duration_scan_elapsed_us
 
 Workload syntax is seconds[:batch[:series[:pattern]]]. Variants accept a fixed
 width in seconds after ':' or ':manual' for 360 samples per storage window.
@@ -172,8 +173,13 @@ def query_metrics(out, result, cfg):
     with (out / "queries.csv").open() as stream:
         groups = {}
         hashes = {}
-        for row in csv.DictReader(stream):
+        for pos, row in enumerate(csv.DictReader(stream)):
             key = row["shape"] + "_" + row["op"]
+            # Only the first query sees an empty decoded-block cache on a fresh reader.
+            if pos == 0:
+                for metric in ("first_us", "elapsed_us", "cache_misses"):
+                    if metric in row:
+                        result["initial_" + key + "_" + metric] = float(row[metric])
             if hashes.setdefault(key, row["hash"]) != row["hash"]:
                 raise ValueError("inconsistent query digest")
             if int(row["rep"]):
@@ -261,6 +267,10 @@ def read_experiment(args, case):
         raise ValueError("paired readers require the same storage format")
     manifest = out / "readers.json"
     spec = dict(configs=configs, metrics=args.metric, extended=args.extended)
+    mode = "matrix" if args.extended else "read"
+    if args.duration_first:
+        spec["duration_first"] = True
+        mode = "duration-first"
     out.mkdir(parents=True, exist_ok=True)
     if manifest.exists() and json.loads(manifest.read_text()) != spec:
         raise ValueError("use a fresh comparison name when changing readers")
@@ -278,7 +288,6 @@ def read_experiment(args, case):
             for pos, i in enumerate(order):
                 cfg = configs[i]
                 binary = OUT / "build" / cfg["variant"] / "driver"
-                mode = "matrix" if args.extended else "read"
                 for attempt in range(3):
                     suffix = f"-retry{attempt}" if attempt else ""
                     path = out / f"read-{group}-{pos}-{i}{suffix}"
@@ -361,7 +370,10 @@ def main():
         p.add_argument("--points", type=int, default=count)
         p.add_argument("--metric", nargs="+", default=["reopen_s"] if name == "read" else [])
         if name == "read":
-            p.add_argument("--extended", action="store_true")
+            queries = p.add_mutually_exclusive_group()
+            queries.add_argument("--extended", action="store_true")
+            queries.add_argument("--duration-first", action="store_true",
+                                 help="measure the half-hour Scan first on each fresh reader")
         p.set_defaults(profile=False, rounds=rounds)
         if name == "formal":
             p.add_argument("--reference", action="store_true")

@@ -283,6 +283,14 @@ class ScanImpl final:public ScanCursor {
   };
   stream.cached=s->segment_block_cache.find(key);
   if(stream.cached)return bind_block(stream,point,stream.cached->count);
+#if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN)
+  if constexpr(!AggregateOrder && !Counting){
+   // A prefix-only caller need not pay for reads of later streams.
+   if(!point && heap.round_pos==16 && heap.round_size && !team &&
+      windows.size()==1 && stream.entry.high>=end)
+    prime_first_round();
+  }
+#endif
   if(split_extrema && have_summary && summary.max_version<=view && summary.last<end &&
      uint64_t(summary.last)-uint64_t(summary.first)+1==summary.count)
    return split_block(stream,summary);
@@ -617,8 +625,8 @@ class ScanImpl final:public ScanCursor {
  bool batch_disabled=false;
 #endif
 #if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS)
- // Decode workers may publish immutable index packs. They do not acquire
- // query leases, update merge heads or publish decoded data blocks.
+ // Workers can publish complete immutable blocks and index packs.
+ // Only the reader acquires query leases and updates merge heads.
 #ifndef TSDB_BATCH_SCAN
  struct PackWork;
 #endif
@@ -626,6 +634,7 @@ class ScanImpl final:public ScanCursor {
 #ifndef TSDB_BATCH_SCAN
   ScanImpl* tiled=nullptr;
   PackWork* index_work=nullptr;
+  SegmentBlockCache* first_blocks=nullptr;
 #endif
   struct Job {DiskStream* stream;uint64_t block;};
   static constexpr size_t capacity=512;
@@ -655,6 +664,18 @@ class ScanImpl final:public ScanCursor {
 #endif
      auto& job=jobs[i];
      auto& stream=*job.stream;
+#ifndef TSDB_BATCH_SCAN
+     if(first_blocks){
+      const SegmentBlockKey key{stream.segment->file_id,stream.entry.first_block};
+      if(first_blocks->find(key))continue;
+      auto candidate=first_blocks->create(key);
+      if(!candidate)continue;
+      candidate->count=stream.segment->read_block(stream.entry,0,candidate->items,
+                                                  nullptr,nullptr,nullptr,true,stream.sparse_index);
+      first_blocks->publish(key,std::move(candidate));
+      continue;
+     }
+#endif
      auto& block=*stream.cached;
      block.count=stream.segment->read_block(stream.entry,job.block,block.items,nullptr,nullptr,nullptr,true,stream.sparse_index);
      stream.next_item=block.items.data();
@@ -724,6 +745,25 @@ class ScanImpl final:public ScanCursor {
   return false;
  }
 #ifndef TSDB_BATCH_SCAN
+ // Prefetch only confirmed matches. Leave seek, ordering and visibility
+ // checks to resolve_first, even when another reader populated the cache.
+ void prime_first_round(){
+  auto& cache=s->segment_block_cache;
+  if(heap.round_size<64 || heap.round_size>DecodeTeam::capacity ||
+     heap.round_size>cache.capacity_blocks())return;
+  if(!ensure_team())return;
+  size_t jobs=0;
+  for(size_t j=heap.round_pos+1;j<heap.round_size;++j){
+   const auto& head=heap.leaves[heap.losers[j]];
+   if(head.index!=std::numeric_limits<uint64_t>::max())continue;
+   auto& stream=*head.stream;
+   if(stream.entry.low==head.item.t)team->jobs[jobs++]={&stream,0};
+  }
+  if(!jobs)return;
+  team->first_blocks=&cache;
+  team->run(jobs);
+  team->first_blocks=nullptr;
+ }
  // Only fully dense disk partitions use this path. Each worker
  // advances one series across fragment boundaries. The reader drains the
  // ready slots in (time,id) order, without touching the heap.
