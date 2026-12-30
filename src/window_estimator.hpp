@@ -86,7 +86,12 @@ class WindowEstimator {
     }
 
     static uint64_t points_per_series(uint64_t series) {
-        return std::max(min_series_points, (target_points + series / 2) / series);
+        // With many active IDs, shrinking to 64 samples can split a short
+        // history before the first window fills. Aim for half a nominal
+        // window, limiting the extra density to five target volumes. File
+        // pressure can still halve this choice down to min_series_points.
+        const auto floor = std::min(nominal_points / 2, 5 * target_points / series);
+        return std::max({min_series_points, floor, (target_points + series / 2) / series});
     }
 
     uint64_t density() const {

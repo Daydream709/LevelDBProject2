@@ -17,6 +17,8 @@ int main(){
  std::vector<Point> points;for(uint64_t id=0;id<20000;++id)points.push_back({id,1,double(id)});
  db->write_batch(points);
  db->checkpoint();
+ // One short history should fit a wide adaptive flush at the normal budget.
+ assert(db->metrics().segment_files==1);
  assert(db->metrics().segment_index_page_reads==0);
  db.reset();
  db=DB::open(dir.string(),o);

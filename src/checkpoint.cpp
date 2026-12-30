@@ -33,6 +33,7 @@ template<class F> auto profile_call(State& s,bool c,MaintenanceStage k,F&& f)->d
 
 class SegmentWriter {
  struct SeriesBuild {uint64_t id=0,count=0,first_block=0;int64_t low=0,high=0;uint32_t block_count=0;};
+ size_t series_limit_=writer_series_limit;
  std::array<uint64_t,3> write_calls_{},write_bytes_{};
  size_t buffered_block_bytes_=0;
  State& state_;int fd_=-1;uint64_t id_=0;int64_t window_=0,width_=0;std::string tmp_,final_;uint32_t level_=0;bool compaction_=false,renamed_=false,completed_=false;
@@ -110,6 +111,13 @@ class SegmentWriter {
  }
  public:
  SegmentWriter(State& state,int64_t window,int64_t width,uint32_t level,bool compaction,size_t target_bytes,bool bulk=false):state_(state),window_(window),width_(width),level_(level),compaction_(compaction),target_bytes_(target_bytes),bulk_(bulk){
+  // On wide adaptive flushes, allow a second group of series if the
+  // one-block-per-series index fits in one percent of the engine budget.
+  // Grow both vectors on demand and charge actual capacity as usual.
+  constexpr auto wide_rows=2*writer_series_limit;
+  constexpr auto wide_bytes=wide_rows*(sizeof(SeriesBuild)+sizeof(SegmentBlock));
+  if(!bulk && !compaction && !state.time_window_ticks && state.memory->maximum/100>=wide_bytes)
+   series_limit_=wide_rows;
   const size_t capacity=bulk?state.bulk_output_buffer_bytes:Segment::max_block_bytes;
   workspace_.acquire(state_.memory,65536+capacity);
   block_buffer_.resize(capacity);
@@ -125,7 +133,7 @@ class SegmentWriter {
  bool should_roll()const{
   // Compaction sees at most max_series distinct IDs. Reaching that count
   // must not split every subsequent point of the last series.
-  return estimated_bytes()>=target_bytes_||(!compaction_&&series_.size()>=writer_series_limit);
+  return estimated_bytes()>=target_bytes_||(!compaction_&&series_.size()>=series_limit_);
  }
  void append(uint64_t series_id,const Item& item){
   if(item.version==0)fail("invalid segment item version");

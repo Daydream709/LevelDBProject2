@@ -315,6 +315,34 @@ void single_row_batches(const fs::path& path) {
   assert(!scan->next(p));
 }
 
+void short_wide_history() {
+  internal::WindowEstimator estimate;
+  int batch = 0;
+  auto observe = [&](int64_t step) {
+    const int64_t first = int64_t(batch / 4) * 6 * step;
+    for (uint64_t id = batch % 4; id < 100000; id += 4)
+      estimate.observe(id, first, first + 5 * step, 6);
+    estimate.finish(150000);
+    ++batch;
+  };
+  for (int i = 0; i < 64; ++i) observe(10);
+  const auto wide = estimate.width;
+  assert(estimate.active_series > 90000 && estimate.active_series < 110000);
+  assert(wide >= 1000 && wide <= 1800 && estimate.adjustments == 1);
+  estimate.feedback(9, 15000000, 300000, 0, 0);
+  std::vector<uint8_t> bytes;
+  estimate.encode(bytes);
+  estimate = {};
+  assert(estimate.decode(bytes.data(), bytes.size()) == bytes.size());
+  assert(estimate.width == wide);
+  estimate.feedback(8, 15000000, 300000, 0, 0);
+  for (int i = 0; i < 8; ++i) observe(10);
+  assert(estimate.width >= 640 && estimate.width < wide);
+  assert(std::string(estimate.reason()) == "file-pressure");
+  for (int i = 0; i < 8; ++i) observe(100);
+  assert(estimate.width >= 10000 && std::string(estimate.reason()) == "interval");
+}
+
 void layout_feedback() {
   internal::WindowEstimator estimate;
   int64_t t = 0;
@@ -411,6 +439,7 @@ void extremes(const fs::path& path) {
 int main() {
   const auto root = fs::temp_directory_path() / ("tsdb-adaptive-" + std::to_string(getpid()));
   assert(fs::create_directory(root));
+  short_wide_history();
   layout_feedback();
   transitions(root / "changes");
   adjacent_window_high(root / "adjacent");
