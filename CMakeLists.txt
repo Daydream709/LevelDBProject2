@@ -197,6 +197,7 @@ target_link_libraries(tsdb_make_soak_fixture PRIVATE tsdb)
 add_executable(tsdb_tsbs_adapter bench/tsbs_adapter.cpp)
 target_link_libraries(tsdb_tsbs_adapter PRIVATE tsdb)
 add_executable(tsdb_longlong_generate bench/longlong_generate.cpp)
+add_executable(tsdb_iot_generate bench/iot_generate.cpp)
 
 add_executable(tsdb_tsbs_recovery bench/tsbs_recovery.cpp)
 target_link_libraries(tsdb_tsbs_recovery PRIVATE tsdb)
