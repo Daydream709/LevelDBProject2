@@ -22,14 +22,17 @@ struct QueryLease {
   if(state->active_queries>=state->max_active_queries||state->active_query_series>state->max_active_query_series||n>state->max_active_query_series-state->active_query_series)fail("query capacity exceeded; close a cursor and retry");
   ++state->active_queries;state->active_query_series+=n;acquired=true;
  }
- void reserve_packed_heads(size_t count){
+ void reserve_heads(size_t count,size_t bytes_per_head){
   std::lock_guard<std::mutex> lock(state->query_mu);
   if(count>state->max_active_query_heads-state->active_query_heads)
    fail("query merge head capacity exceeded; close a cursor and retry");
+  if(bytes_per_head && count>(SIZE_MAX-head_bytes)/bytes_per_head)
+   fail("query head memory estimate overflow");
+  memory.reserve_more(state->memory,count*bytes_per_head);
+  head_bytes+=count*bytes_per_head;
   state->active_query_heads+=count;
   heads+=count;
  }
- void reserve_head(size_t bytes=96){std::lock_guard<std::mutex> lock(state->query_mu);if(state->active_query_heads>=state->max_active_query_heads)fail("query merge head capacity exceeded; close a cursor and retry");if(bytes>std::numeric_limits<size_t>::max()-head_bytes)fail("query head memory estimate overflow");memory.reserve_more(state->memory,bytes);head_bytes+=bytes;++state->active_query_heads;++heads;}
  void reserve_memory(size_t bytes){if(!bytes)return;std::lock_guard<std::mutex> lock(state->query_mu);if(bytes>std::numeric_limits<size_t>::max()-head_bytes)fail("query memory estimate overflow");memory.reserve_more(state->memory,bytes);head_bytes+=bytes;}
  void release_memory(size_t bytes){if(!bytes)return;std::lock_guard<std::mutex> lock(state->query_mu);memory.release(bytes);head_bytes-=bytes;}
  void release_heads(){std::lock_guard<std::mutex> lock(state->query_mu);state->active_query_heads-=heads;if(head_bytes)memory.release(head_bytes);head_bytes=0;heads=0;}
@@ -75,7 +78,7 @@ class ScanImpl final:public ScanCursor {
  size_t window_pos=0;
  int64_t finish_time=0;
  Operation operation=Operation::Count;
- Version view=0;int64_t end,aggregate_start=0,aggregate_window=0;bool closed=false,test_pause_used=false,initializing=true,have_current=false;Head current{};Greater greater;struct LoserTree {
+ Version view=0;int64_t end,aggregate_start=0,aggregate_window=0;bool closed=false,test_pause_used=false,have_current=false;Head current{};Greater greater;struct LoserTree {
   std::vector<Head> leaves;std::vector<size_t> losers;
   size_t width=1,real=0,live=0,winner=0;Greater compare;
 #ifdef TSDB_FAST_QUERY_READS
@@ -246,8 +249,12 @@ class ScanImpl final:public ScanCursor {
     stream.summarized=std::exchange(stream.count,0);
     return stream.item;
    }
+   // The series bounds are also the block bounds for a single block.
+   // If a boundary cuts it, a cached decode can bypass the index entirely.
    if(operation!=Operation::Sum&&operation!=Operation::Avg&&
-      stream.segment->block_entry_bytes==Segment::summary_row&&point%Segment::block_points==0){
+      stream.segment->block_entry_bytes==Segment::summary_row&&point%Segment::block_points==0&&
+      (stream.entry.block_count>1 || (stream.entry.high<end &&
+       (split_extrema || bucket_for(stream.entry.low)==bucket_for(stream.entry.high))))){
     summary=query_block_index(stream,point/Segment::block_points);
     have_summary=true;
     const auto& block=summary;
@@ -334,7 +341,7 @@ class ScanImpl final:public ScanCursor {
   return true;
  }
 #endif
- void add_memory(size_t index,uint64_t id,size_t point){Item candidate;if(memory.at(index)->item(id,point,candidate)&&candidate.version<=view&&candidate.t<end){if(initializing)lease->reserve_head();push({candidate,id,point,segments.size()+index,nullptr});}}
+ void add_memory(size_t index,uint64_t id,size_t point){Item candidate;if(memory.at(index)->item(id,point,candidate)&&candidate.version<=view&&candidate.t<end){lease->reserve_heads(1,96);push({candidate,id,point,segments.size()+index,nullptr});}}
  // Both initial packed lookup and ordinary activation use the same bounds.
  template<class F>
  void visit_bounded(const Segment& seg,IndexPageCursor& cursor,F accept)const{
@@ -374,7 +381,8 @@ class ScanImpl final:public ScanCursor {
          sorted.size()<=segment.series_count/ratio &&
          (sorted.back()-sorted.front())/ratio>=sorted.size()-1;
  }
- void add_disk(size_t index,uint64_t id,uint64_t point,const std::array<Item,Segment::block_points>* primed=nullptr,size_t primed_count=0,std::shared_ptr<DecodedBlock> primed_block={},const SegmentEntry* known=nullptr,bool defer_buffer=false){
+ static constexpr size_t disk_head_bytes=128+sizeof(DiskStream);
+ void add_disk(size_t index,uint64_t id,uint64_t point,const std::array<Item,Segment::block_points>* primed=nullptr,size_t primed_count=0,std::shared_ptr<DecodedBlock> primed_block={},const SegmentEntry* known=nullptr,bool defer_buffer=false,bool reserved=false){
   auto& segment=*segments.at(index).segment;SegmentEntry loaded{};const SegmentEntry* entry=known;if(!entry){if(!segment.find_disk_index(id,loaded))return;entry=&loaded;}if(point>=entry->count)return;
   if constexpr(!AggregateOrder){
   // A validated first block can prove this source has no further visible point.
@@ -382,7 +390,7 @@ class ScanImpl final:public ScanCursor {
   const Item* first=primed_block?primed_block->items.data():(primed?primed->data():nullptr);
   size_t count=primed_block?primed_block->count:primed_count,slot=size_t(point%Segment::block_points);
   if(first&&slot<count&&(point+1==entry->count||(slot+1<count&&(first[slot+1].t>=end||first[slot+1].version>view)))){
-   auto item=first[slot];if(item.version<=view&&item.t<end){lease->reserve_head();push({item,id,point,index,nullptr});}return;
+   auto item=first[slot];if(item.version<=view&&item.t<end){lease->reserve_heads(1,96);push({item,id,point,index,nullptr});}return;
   }
   }
   DiskStream stream;stream.segment=&segment;stream.entry=*entry;stream.sparse_index=sparse_lookup(segment);
@@ -403,7 +411,11 @@ class ScanImpl final:public ScanCursor {
    item=bind_block(stream,point,primed_count);
   }
   else item=read_disk(stream,point);
-  if(item.version<=view&&item.t<end){if(initializing)lease->reserve_head(128+sizeof(DiskStream));disk_streams.push_back(std::move(stream));push({item,id,point,index,&disk_streams.back()});}
+  if(item.version<=view&&item.t<end){
+   if(!reserved)lease->reserve_heads(1,disk_head_bytes);
+   disk_streams.push_back(std::move(stream));
+   push({item,id,point,index,&disk_streams.back()});
+  }
  }
  bool advance(Head& head){
   ++head.index;
@@ -1038,7 +1050,7 @@ class ScanImpl final:public ScanCursor {
   // Longer runs amortize handoffs. Leave the original layout available
   // when this optional plan does not fit the query budget.
   if(!allocate_tiles(n,Segment::block_points*3/2))return false;
-  lease->reserve_packed_heads(active);
+  lease->reserve_heads(active,0);
   fragments=std::move(data);
   fragment_charge=std::move(charge);
   for(size_t i=0;i<n;++i){
@@ -1047,7 +1059,6 @@ class ScanImpl final:public ScanCursor {
    c.stop=c.source+used[i];
    c.pos=c.count=c.block=0;
   }
-  initializing=false;
   start_tile(start);
   return true;
  }
@@ -1248,7 +1259,6 @@ class ScanImpl final:public ScanCursor {
   std::deque<DiskStream>().swap(disk_streams);
   std::vector<SegmentRef>().swap(segments);
   lease->release_heads();
-  initializing=true;
   stream_large_scan=false;
  }
 
@@ -1333,7 +1343,23 @@ class ScanImpl final:public ScanCursor {
   }
   size_t covered_blocks=0;
   [[maybe_unused]] bool eligible=true;
-  auto activate=[&](uint64_t id,size_t source,const SegmentEntry* entry){
+  auto can_defer=[&](const Segment& segment,const SegmentEntry& e){
+#if defined(TSDB_FAST_QUERY_READS) && (defined(TSDB_BATCH_SCAN) || defined(TSDB_PARALLEL_DECODE))
+   if constexpr(!AggregateOrder && !Counting){
+    // An endpoint in the range proves this stream contributes a point.
+    const auto capacity=s->segment_block_cache.capacity_blocks();
+    return segment.max_version<=view &&
+      ((first_open && sorted.size()>=8 && e.count>1 && e.low<end-1 && e.high>start &&
+        (e.count>8 || !capacity || sorted.size()<=capacity) && (e.low>=start || e.high<end)) ||
+       ((!first_open || e.low>earliest_end) && e.low>=start && e.high<end && e.block_count>1));
+   }
+#else
+   (void)segment;
+   (void)e;
+#endif
+   return false;
+  };
+  auto activate=[&](uint64_t id,size_t source,const SegmentEntry* entry,bool reserved=false){
    auto& segment=*segments[source].segment;
    const auto& e=*entry;
    // A series entry's high watermark is its last timestamp (or its historical
@@ -1350,21 +1376,14 @@ class ScanImpl final:public ScanCursor {
     covered_blocks+=e.count/Segment::block_points;
    if constexpr(AggregateOrder&&Counting){
     if(e.low>=start){
-     add_disk(source,id,0,nullptr,0,{},entry);
+     add_disk(source,id,0,nullptr,0,{},entry,false,reserved);
      return;
     }
    }
 #if defined(TSDB_FAST_QUERY_READS) && (defined(TSDB_BATCH_SCAN) || defined(TSDB_PARALLEL_DECODE))
    if constexpr(!AggregateOrder && !Counting){
-    // One endpoint inside the range proves the source contributes a point.
-    // A range contained in an index gap must not consume a merge head.
-    const auto capacity=s->segment_block_cache.capacity_blocks();
-    const bool defer_first=segment.max_version<=view &&
-      ((first_open && sorted.size()>=8 && e.count>1 && e.low<end-1 && e.high>start &&
-        (e.count>8 || !capacity || sorted.size()<=capacity) && (e.low>=start || e.high<end)) ||
-       ((!first_open || e.low>earliest_end) && e.low>=start && e.high<end && e.block_count>1));
-    if(defer_first){
-     lease->reserve_head(128+sizeof(DiskStream));
+    if(can_defer(segment,e)){
+     if(!reserved)lease->reserve_heads(1,disk_head_bytes);
      auto& stream=disk_streams.emplace_back();
      stream.segment=&segment;
      stream.entry=*entry;stream.sparse_index=sparse_lookup(segment);
@@ -1405,21 +1424,39 @@ class ScanImpl final:public ScanCursor {
 #ifdef TSDB_BATCH_INDEX
    if constexpr(!AggregateOrder && !Counting)bounded=sorted.size()>1 && seg.series_count;
 #endif
-   if(bounded){
-    // Copy out of the shared cache before opening a stream. Activation
-    // may itself need the index cache and must never hold its lock.
+   if(seg.page_cache && seg.page_cache->can_pack(sorted.size()) &&
+      (sorted.size()>=8 || (cursor.sparse && (speculative || (AggregateOrder && Counting))))){
     std::array<SegmentEntry,IndexPageCache::pack_limit> entries{};
-    const bool packed=(speculative || (AggregateOrder && Counting)) && cursor.sparse && sorted.size()<=entries.size() && seg.page_cache;
-    if(packed && seg.page_cache->find_pack(seg.file_id,sorted,entries.data())){
-     for(size_t i=0;i<sorted.size();++i)
-      if(entries[i].count)activate(sorted[i],source,&entries[i]);
-     continue;
+    if(!seg.page_cache->find_pack(seg.file_id,sorted,entries.data())){
+     if(bounded){
+      visit_bounded(seg,cursor,[&](size_t i,const SegmentEntry& e){entries[i]=e;});
+     }else{
+      for(size_t i=0;i<sorted.size();++i)
+       seg.find_disk_index_from(sorted[i],entries[i],next,cursor);
+     }
+     cursor.held.reset();
+     seg.page_cache->publish_pack(seg.file_id,sorted,entries.data());
     }
+    // Count only guaranteed disk heads. Gaps, partial visibility and
+    // single-point streams still use the normal per-result admission.
+    const bool reserve=!speculative && seg.max_version<=view;
+    if(reserve){
+     size_t count=0;
+     for(size_t i=0;i<sorted.size();++i){
+      const auto& e=entries[i];
+      if(!e.count || e.high<start || e.low>=end)continue;
+      if((AggregateOrder && Counting && e.low>=start) || can_defer(seg,e))++count;
+     }
+     if(count)lease->reserve_heads(count,disk_head_bytes);
+    }
+    for(size_t i=0;i<sorted.size();++i)
+     if(entries[i].count)activate(sorted[i],source,&entries[i],reserve);
+    continue;
+   }
+   if(bounded){
     visit_bounded(seg,cursor,[&](size_t i,const SegmentEntry& entry){
      activate(sorted[i],source,&entry);
-     if(packed)entries[i]=entry;
     });
-    if(packed)seg.page_cache->publish_pack(seg.file_id,sorted,entries.data());
     continue;
    }
    for(auto id:sorted){
@@ -1427,7 +1464,6 @@ class ScanImpl final:public ScanCursor {
     if(seg.find_disk_index_from(id,entry,next,cursor))activate(id,source,&entry);
    }
   }
-  initializing=false;
   // A speculative range is only committed if the dense path accepts it.
   const auto capacity=s->segment_block_cache.capacity_blocks();
   // Estimate without multiplying: a stream can overflow the cache across partitions.
@@ -1537,9 +1573,18 @@ class ScanImpl final:public ScanCursor {
      if(!heap.empty()&&heap.top().id==row_id)bound=std::min(bound,heap.top().item.t);
      const Item* first=stream->next_item;
      if(operation==Operation::Count){
-      const Item* boundary=std::partition_point(first,stream->block_end,[&](const Item& item){
-       return item.t<bound&&item.version<=view;
-      });
+      const Item* boundary=first;
+      const auto* stop=stream->block_end;
+      if(stream->segment->max_version>view){
+       boundary=std::partition_point(first,stop,[&](const Item& item){
+        return item.t<bound&&item.version<=view;
+       });
+      }else if(first!=stop){
+       if(stop[-1].t<bound)boundary=stop;
+       else if(stop-first>8 && first[7].t<bound)
+        boundary=std::lower_bound(first+8,stop,bound,[](const Item& item,int64_t t){return item.t<t;});
+       else while(boundary->t<bound)++boundary;
+      }
       consume(0,uint64_t(boundary-first));
       stream->next_item=boundary;
      }else if((operation==Operation::Sum || operation==Operation::Avg) && stream->segment->max_version<=view){

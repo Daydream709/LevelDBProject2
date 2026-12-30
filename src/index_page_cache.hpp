@@ -73,12 +73,20 @@ class IndexPageCache {
  public:
  // A packed series lookup belongs to one immutable file. Compare the
  // entire sorted ID list. Entries with count zero represent absent IDs.
- static constexpr size_t pack_limit=256;
+ static constexpr size_t pack_limit=512;
+ bool can_pack(size_t n)const{
+  return n && n<=pack_limit && page_overhead+n*(sizeof(uint64_t)+sizeof(SegmentEntry))<=limit_/8;
+ }
+ // Distinguish frequently interleaved dense and sparse projections. This
+ // is only a cache slot hint. Hits must still match every ID below.
+ static IndexPageKey pack_key(uint64_t file,const std::vector<uint64_t>& ids){
+  return {file,(ids.back()-ids.front()) ^ (uint64_t(ids.size())<<32),packed_series_section};
+ }
  bool find_pack(uint64_t file,const std::vector<uint64_t>& ids,SegmentEntry* entries){
   if(ids.empty() || ids.size()>pack_limit)return false;
   const size_t n=ids.size(),key=n*sizeof(uint64_t);
   std::lock_guard<std::mutex> lock(mu_);
-  auto it=pages_.find({file,0,packed_series_section});
+  auto it=pages_.find(pack_key(file,ids));
   if(it==pages_.end())return false;
   auto& page=*it->second.page;
   if(page.valid!=key+n*sizeof(SegmentEntry) || std::memcmp(page.data.get(),ids.data(),key))return false;
@@ -90,7 +98,7 @@ class IndexPageCache {
  void publish_pack(uint64_t file,const std::vector<uint64_t>& ids,const SegmentEntry* entries){
   if(ids.empty() || ids.size()>pack_limit)return;
   const size_t key=ids.size()*sizeof(uint64_t),len=key+ids.size()*sizeof(SegmentEntry);
-  publish_bytes({file,0,packed_series_section},ids.data(),key,entries,len-key);
+  publish_bytes(pack_key(file,ids),ids.data(),key,entries,len-key);
  }
  // A run is a prefix of the immutable block index starting at an absolute
  // row. Copy under the cache lock so a cursor never pins thousands of pages.
