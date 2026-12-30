@@ -286,8 +286,8 @@ class ScanImpl final:public ScanCursor {
 #if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN)
   if constexpr(!AggregateOrder && !Counting){
    // A prefix-only caller need not pay for reads of later streams.
-   if(!point && heap.round_pos==16 && heap.round_size && !team &&
-      windows.size()==1 && stream.entry.high>=end)
+   if(!point && heap.round_pos==16 && heap.round_size && !stream_large_scan &&
+      (windows.size()>1 || stream.entry.high>=end) && (!team || !team->inflight))
     prime_first_round();
   }
 #endif
@@ -1383,14 +1383,23 @@ class ScanImpl final:public ScanCursor {
   }
   size_t covered_blocks=0;
   [[maybe_unused]] bool eligible=true;
+#if defined(TSDB_FAST_QUERY_READS) && (defined(TSDB_BATCH_SCAN) || defined(TSDB_PARALLEL_DECODE))
+  const auto cache_blocks=s->segment_block_cache.capacity_blocks();
+  const bool defer_short=!cache_blocks || sorted.size()<=cache_blocks;
+  bool defer_prefix=first_open && sorted.size()>=8;
+#ifndef TSDB_BATCH_SCAN
+  // Later partitions can also start with a synchronized round of short
+  // streams. Defer them only at widths suitable for parallel first reads.
+  if(!first_open)defer_prefix=sorted.size()>=64 && sorted.size()<=DecodeTeam::capacity;
+#endif
+#endif
   auto can_defer=[&](const Segment& segment,const SegmentEntry& e){
 #if defined(TSDB_FAST_QUERY_READS) && (defined(TSDB_BATCH_SCAN) || defined(TSDB_PARALLEL_DECODE))
    if constexpr(!AggregateOrder && !Counting){
     // An endpoint in the range proves this stream contributes a point.
-    const auto capacity=s->segment_block_cache.capacity_blocks();
     return segment.max_version<=view &&
-      ((first_open && sorted.size()>=8 && e.count>1 && e.low<end-1 && e.high>start &&
-        (e.count>8 || !capacity || sorted.size()<=capacity) && (e.low>=start || e.high<end)) ||
+      ((defer_prefix && e.count>1 && e.low<end-1 && e.high>start &&
+        (e.count>8 || defer_short) && (e.low>=start || e.high<end)) ||
        ((!first_open || e.low>earliest_end) && e.low>=start && e.high<end && e.block_count>1));
    }
 #else

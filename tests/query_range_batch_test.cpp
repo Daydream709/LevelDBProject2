@@ -29,11 +29,12 @@ void verify(DB& db,const std::vector<Point>& model,int64_t start,int64_t end,int
 }
 // A clipped scan over synchronized series can warm many leading blocks at
 // once. Readers must never decode into each other's published cache entries.
-void check_short_prefix(const std::filesystem::path& path) {
+void check_short_prefix(const std::filesystem::path& path,int64_t window,int rows) {
  Options options;
  options.background_maintenance=false;
- options.time_window_ticks=10000;
+ options.time_window_ticks=window;
  options.segment_block_cache_bytes=4*1024*1024;
+ const auto end=10*rows;
  auto db=DB::open(path.string(),options);
  std::vector<Point> data;
  std::vector<uint64_t> ids;
@@ -44,13 +45,13 @@ void check_short_prefix(const std::filesystem::path& path) {
  db->write_batch(data);
  db->checkpoint();
  Point point;
- auto early=db->scan(ids,0,60);
+ auto early=db->scan(ids,0,end);
  assert(early->next(point)&&point.series_id==0&&point.timestamp==0);
  early->close();
 
  auto read=[&](ScanCursor& cursor){
   Point p;
-  for(int t=0;t<6;++t){
+  for(int t=0;t<rows;++t){
    for(auto id:ids){
     assert(cursor.next(p));
     assert(p.series_id==id&&p.timestamp==10*t&&p.value==double(id*1000+t));
@@ -58,14 +59,14 @@ void check_short_prefix(const std::filesystem::path& path) {
   }
   assert(!cursor.next(p));
  };
- auto first=db->scan(ids,0,60);
- auto second=db->scan(ids,0,60);
+ auto first=db->scan(ids,0,end);
+ auto second=db->scan(ids,0,end);
  db->expire_before(40);
  std::thread other([&]{read(*first);});
  read(*second);
  other.join();
- auto recent=db->scan(ids,0,60);
- for(int t=4;t<6;++t)
+ auto recent=db->scan(ids,0,end);
+ for(int t=4;t<rows;++t)
   for(auto id:ids)
    assert(recent->next(point)&&point.series_id==id&&point.timestamp==10*t&&point.value==double(id*1000+t));
  assert(!recent->next(point));
@@ -73,7 +74,10 @@ void check_short_prefix(const std::filesystem::path& path) {
 }
 
 int main(){auto root=std::filesystem::temp_directory_path()/("tsdb-query-range-batch-"+std::to_string(getpid()));
- check_short_prefix(root/"short-prefix");
+ check_short_prefix(root/"short-prefix",10000,6);
+ // Two complete windows and a clipped third exceed the shared cache.
+ // Race the readers through window changes after the cutoff advances.
+ check_short_prefix(root/"window-prefix",300,85);
  // The smallest ID has a gap at the lower bound. A deferred seek must
  // replay it behind the other tied sources, including an in-memory point.
  for(size_t cache:{0u, 4u*1024*1024}){
