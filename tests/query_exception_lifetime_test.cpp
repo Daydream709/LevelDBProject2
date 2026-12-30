@@ -12,6 +12,9 @@ int main(){namespace fs=std::filesystem;using namespace tsdb::internal;auto root
  // Fail decoding the second series after the first has acquired its buffer.
  const auto offset=off_t(block.offset+4);
  auto db=DB::open(root.string(),o);int fd=::open(file.c_str(),O_RDWR|O_CLOEXEC);assert(fd>=0);
+ // Recovery reads indexes privately. Prime both shared index pages before
+ // comparing retained bytes across failures. The data cache is disabled.
+ {auto c=db->scan({7},0,1);Point point;assert(c->next(point));}
  uint8_t original;assert(::pread(fd,&original,1,offset)==1);
  const uint8_t invalid_encoding=2;
  assert(::pwrite(fd,&invalid_encoding,1,offset)==1);const auto before=db->metrics();

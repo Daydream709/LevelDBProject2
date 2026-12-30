@@ -271,7 +271,7 @@ inline bool find_watermark(int fd, off_t start, uint64_t count, uint64_t id, int
 }
 
 // The on-disk binary search requires strictly increasing series IDs.
-inline WatermarkIndexInfo validate_watermark_index(int fd, uint64_t expected_version) {
+inline WatermarkIndexInfo read_watermark_header(int fd, uint64_t expected_version) {
   std::array<uint8_t, watermark_header_bytes> header{};
   if (read_at(fd, header.data(), header.size(), 0) != header.size())
     throw std::runtime_error("truncated watermark index header");
@@ -286,12 +286,24 @@ inline WatermarkIndexInfo validate_watermark_index(int fd, uint64_t expected_ver
   if (::fstat(fd, &st) < 0) sysfail("stat watermark index");
   if (st.st_size < 0 || uint64_t(st.st_size) != watermark_header_bytes + info.count * watermark_row_bytes)
     throw std::runtime_error("invalid watermark index length");
+  return info;
+}
+
+template<class ReadId>
+void validate_watermark_order(uint64_t count, ReadId read_id) {
   uint64_t previous = 0;
-  for (uint64_t i = 0; i < info.count; ++i) {
-    const auto row = read_watermark_row(fd, watermark_header_bytes, i);
-    if (i && row.series_id <= previous) throw std::runtime_error("watermark index order error");
-    previous = row.series_id;
+  for (uint64_t i = 0; i < count; ++i) {
+    const auto id = read_id(i);
+    if (i && id <= previous) throw std::runtime_error("watermark index order error");
+    previous = id;
   }
+}
+
+inline WatermarkIndexInfo validate_watermark_index(int fd, uint64_t expected_version) {
+  const auto info = read_watermark_header(fd, expected_version);
+  validate_watermark_order(info.count, [fd](uint64_t i) {
+    return read_watermark_row(fd, watermark_header_bytes, i).series_id;
+  });
   return info;
 }
 

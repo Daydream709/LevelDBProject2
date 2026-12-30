@@ -6,6 +6,7 @@ python3 -B bench/adaptive-window/measure.py screen profile base:3600 auto --prof
 python3 -B bench/adaptive-window/measure.py screen density auto --points 36000000
 python3 -B bench/adaptive-window/measure.py matrix mixed auto
 python3 -B bench/adaptive-window/measure.py formal long base:3600 auto --reference
+python3 -B bench/adaptive-window/measure.py read first auto optimized --cases 60 300 --metric counted_scan_first_us
 
 Workload syntax is seconds[:batch[:series[:pattern]]]. Variants accept a fixed
 width in seconds after ':' or ':manual' for 360 samples per storage window.
@@ -117,6 +118,13 @@ def config(spec, args, case):
                 engine_mib=384, dataset=args.dataset)
 
 
+def cpu_metrics(result, seconds):
+    result["cpu_pct"] = 25 * result["cpu_s"] / seconds
+    result["sibling_pct"] = 25 * result["sibling_busy_s"] / seconds
+    result["external_pct"] = 25 * max(0, result["core_busy_s"] - result["cpu_s"]) / seconds
+    result["disturbed"] = result["sibling_pct"] > 20 or result["external_pct"] > 8
+
+
 def validate(out, db, cfg):
     result = json.loads((out / "stdout.log").read_text())
     for key in ("step_s", "window_s", "points", "batch", "sync", "profiling"):
@@ -143,13 +151,12 @@ def validate(out, db, cfg):
         raise ValueError("two storage windows contain overlapping timestamps")
     run.save(out / "segments.json", segments)
     result["blocks"] = sum(s["blocks"] for s in segments)
+    result["series_rows"] = sum(s["series"] for s in segments)
+    result["index_bytes"] = sum(s["series"] * 44 + s["blocks"] * s["index_width"] for s in segments)
     result["points_per_block"] = result["points"] / result["blocks"]
     result["summary_percent"] = 100 * sum(s["points"] for s in segments
                                            if s["index_width"] == 64) / result["points"]
-    result["cpu_pct"] = 25 * result["cpu_s"] / result["drained_s"]
-    result["sibling_pct"] = 25 * result["sibling_busy_s"] / result["drained_s"]
-    result["external_pct"] = 25 * max(0, result["core_busy_s"] - result["cpu_s"]) / result["drained_s"]
-    result["disturbed"] = result["sibling_pct"] > 20 or result["external_pct"] > 8
+    cpu_metrics(result, result["drained_s"])
     result["load1"] = os.getloadavg()[0]
     with (out / "latency.csv").open() as stream:
         samples = sorted(float(row["latency_us"]) for row in csv.DictReader(stream))
@@ -157,6 +164,11 @@ def validate(out, db, cfg):
         raise RuntimeError("incomplete latency samples")
     for p in (50, 95, 99):
         result[f"p{p}_us"] = samples[math.ceil(len(samples) * p / 100) - 1]
+    query_metrics(out, result, cfg)
+    return result
+
+
+def query_metrics(out, result, cfg):
     with (out / "queries.csv").open() as stream:
         groups = {}
         hashes = {}
@@ -166,15 +178,18 @@ def validate(out, db, cfg):
                 raise ValueError("inconsistent query digest")
             if int(row["rep"]):
                 groups.setdefault(key, []).append(row)
-        if len(groups) != (18 if cfg["pattern"] == "steady" else 6):
+        if len(groups) < (18 if cfg["pattern"] == "steady" else 6):
             raise ValueError("missing query shape")
         for key, rows in groups.items():
-            for t in ("elapsed_us", "first_us"):
+            for t in ("elapsed_us", "first_us", "created_us", "ten_us", "hundred_us",
+                      "cache_hits", "cache_misses", "index_reads"):
+                if t not in rows[0]:
+                    continue
                 result[key + "_" + t] = stats.median(float(row[t]) for row in rows)
-    return result
+        return hashes
 
 
-def trial(out, cfg):
+def trial(out, cfg, readers=None):
     out.mkdir(parents=True, exist_ok=True)
     if (out / "config.json").exists() and json.loads((out / "config.json").read_text()) != cfg:
         raise ValueError(f"configuration changed for {out}")
@@ -195,6 +210,8 @@ def trial(out, cfg):
             print((out / "stderr.log").read_text(), flush=True)
             raise
         result = validate(out, db, cfg)
+        if readers:
+            result["readers"] = readers(db, command)
     result["db_removed"] = not db.exists()
     run.save(out / "result.json", result)
     print("verified", out.relative_to(OUT), *(f"{k}={result[k]:.3f}" for k in
@@ -217,6 +234,83 @@ def medians(records):
             if type(v) in (int, float)}
 
 
+def verdict(a, b, metric):
+    deltas, spans = [], []
+    for pos in range(0, len(a), 2):
+        measurements = [[r[metric] for r in rows[pos:pos + 2]] for rows in (a, b)]
+        deltas.append(stats.mean(measurements[0]) - stats.mean(measurements[1]))
+        spans.extend(abs(x - y) for x, y in measurements)
+    threshold = max(spans) if len(deltas) == 1 else stats.median(spans)
+    change = stats.mean(deltas)
+    outcome = "noise"
+    if min(deltas) > 0 and change > threshold:
+        outcome = "gain"
+    if max(deltas) < 0 and -change > threshold:
+        outcome = "regression"
+    baseline = stats.mean(r[metric] for r in a)
+    return dict(deltas=deltas, spans=spans, threshold=threshold, verdict=outcome,
+                improvement=change / baseline if baseline else None)
+
+
+def read_experiment(args, case):
+    out = OUT / run.label(args.name) / run.label(case.replace(":", "-"))
+    configs = [config(spec, args, case) for spec in args.variants]
+    if not args.profile and len(configs) != 2:
+        raise ValueError("formal read comparisons require two readers")
+    if any(c["window_s"] != configs[0]["window_s"] for c in configs):
+        raise ValueError("paired readers require the same storage format")
+    manifest = out / "readers.json"
+    spec = dict(configs=configs, metrics=args.metric, extended=args.extended)
+    out.mkdir(parents=True, exist_ok=True)
+    if manifest.exists() and json.loads(manifest.read_text()) != spec:
+        raise ValueError("use a fresh comparison name when changing readers")
+    run.save(manifest, spec)
+
+    def readers(db, command):
+        rows = [[] for _ in configs]
+        reference = None
+        if args.profile:
+            order = list(range(len(rows)))
+            orders = [order, order[::-1], order[1:] + order[:1]]
+        else:
+            orders = [[0, 1, 1, 0], [1, 0, 0, 1]]
+        for group, order in enumerate(orders):
+            for pos, i in enumerate(order):
+                cfg = configs[i]
+                binary = OUT / "build" / cfg["variant"] / "driver"
+                mode = "matrix" if args.extended else "read"
+                for attempt in range(3):
+                    suffix = f"-retry{attempt}" if attempt else ""
+                    path = out / f"read-{group}-{pos}-{i}{suffix}"
+                    path.mkdir(parents=True, exist_ok=True)
+                    run.save(path / "config.json", cfg)
+                    run.execute(path, [str(binary), command[1], str(db), str(path), *command[4:], mode])
+                    record = json.loads((path / "stdout.log").read_text())
+                    hashes = query_metrics(path, record, cfg)
+                    if reference is not None and reference != hashes:
+                        raise ValueError("query mismatch across readers")
+                    reference = hashes
+                    if "reader_s" in record:
+                        cpu_metrics(record, record["reader_s"])
+                    run.save(path / "result.json", record)
+                    if not record.get("disturbed"):
+                        break
+                else:
+                    raise RuntimeError(f"CPU contention on three attempts at {path}")
+                rows[i].append(record)
+                print(path.name, cfg["variant"], [round(record[m], 5) for m in args.metric], flush=True)
+            if not args.profile:
+                decisions = {m: verdict(*rows, m) for m in args.metric}
+                if all(d["verdict"] != "noise" for d in decisions.values()):
+                    break
+        return dict(variants=args.variants, medians=[medians(r) for r in rows],
+                    decisions={} if args.profile else decisions)
+
+    result = trial(out / "load", configs[-1], readers)
+    run.save(out / "summary.json", result["readers"])
+    return result["readers"]
+
+
 def experiment(args, case):
     out = OUT / run.label(args.name) / run.label(case.replace(":", "-"))
     variants = list(args.variants)
@@ -229,25 +323,15 @@ def experiment(args, case):
                 rows[j].append(measured(out / f"{i+1}-{j}", configs[j]))
         summary = {}
     else:
-        deltas, spans = [], []
         for order in ("ABBA", "BAAB"):
             for position, letter in enumerate(order):
                 j = int(letter == "B")
                 rows[j].append(measured(out / f"{order}-{position+1}{letter}", configs[j]))
-            times = [[r["drained_s"] for r in series[-2:]] for series in rows]
-            deltas.append(stats.mean(times[0]) - stats.mean(times[1]))
-            spans.extend(abs(a - b) for a, b in times)
-            if abs(deltas[0]) > max(spans):
+            summary = verdict(*rows, "drained_s")
+            if summary["verdict"] != "noise" and all(
+                    verdict(*rows, m)["verdict"] != "noise" for m in args.metric):
                 break
-        threshold = max(spans) if len(deltas) == 1 else stats.median(spans)
-        change = stats.mean(deltas)
-        verdict = "noise"
-        if min(deltas) > 0 and change > threshold:
-            verdict = "gain"
-        if max(deltas) < 0 and -change > threshold:
-            verdict = "regression"
-        summary = dict(deltas=deltas, spans=spans, threshold=threshold, verdict=verdict,
-                       improvement=change / stats.mean(r["drained_s"] for r in rows[0]))
+        summary["read_metrics"] = {m: verdict(*rows, m) for m in args.metric}
         if args.reference and configs[0]["step_s"] != 10:
             variants.append(variants[0].split(":")[0] + ":manual")
             manual = config(variants[-1], args, case)
@@ -268,18 +352,23 @@ def main():
     build_parser.add_argument("--revision")
     for name, cases, count, rounds in (("screen", STEPS, 10_000_000, 3),
                                        ("matrix", MATRIX, 10_000_000, 1),
+                                       ("read", STEPS, 200_000_000, 3),
                                        ("formal", LONG, 200_000_000, 2)):
         p = sub.add_parser(name)
         p.add_argument("name")
         p.add_argument("variants", nargs=2 if name == "formal" else "+")
         p.add_argument("--cases", nargs="+", default=cases)
         p.add_argument("--points", type=int, default=count)
+        p.add_argument("--metric", nargs="+", default=["reopen_s"] if name == "read" else [])
+        if name == "read":
+            p.add_argument("--extended", action="store_true")
         p.set_defaults(profile=False, rounds=rounds)
         if name == "formal":
             p.add_argument("--reference", action="store_true")
         else:
             p.add_argument("--profile", action="store_true")
-            p.add_argument("--rounds", type=int, default=rounds)
+            if name != "read":
+                p.add_argument("--rounds", type=int, default=rounds)
     args = parser.parse_args()
     if args.mode == "build":
         return build(args)
@@ -287,8 +376,11 @@ def main():
     with (run.OUT / "serial.lock").open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         args.dataset = prepare(args.points)
-        results = {case: experiment(args, case) for case in args.cases}
-        run.save(OUT / run.label(args.name) / "summary.json", results)
+        directory = OUT / run.label(args.name)
+        directory.mkdir(parents=True, exist_ok=True)
+        execute = read_experiment if args.mode == "read" else experiment
+        results = {case: execute(args, case) for case in args.cases}
+        run.save(directory / "summary.json", results)
 
 
 if __name__ == "__main__":

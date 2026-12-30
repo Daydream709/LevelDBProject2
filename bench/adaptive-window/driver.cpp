@@ -269,9 +269,10 @@ struct Digest {
 };
 
 struct Bucket {
-    double sum = 0, low = 0, high = 0;
+    double sum = 0, low = 0, high = 0, first = 0;
     uint64_t count = 0;
     void append(double value) {
+        if (!count) first = value;
         low = count ? std::min(low,value) : value;
         high = count ? std::max(high,value) : value;
         sum += value;
@@ -282,19 +283,20 @@ struct Bucket {
 // Construct reference answers from raw input, independently of the DB.
 void queries(std::ostream& output, DB& db, std::ifstream& file, const Input& input,
              const char* label, int64_t begin, int64_t end, int64_t bucket,
-             size_t n, int repetitions) {
+             size_t n, int repetitions, size_t stride = 1) {
     std::vector<uint64_t> series(n);
-    std::iota(series.begin(), series.end(), 10);
+    for (size_t i = 0; i < n; ++i) series[i] = 10 + i * stride;
     std::vector<Point> points;
-    std::vector<Point> row(n);
+    std::vector<Point> row((n - 1) * stride + 1);
     // Only the selected series are needed. For the hot pattern include
     // each short row in the second half of the cycle as well.
     const auto hot = input.series / 10;
     for (size_t index = 0; index < input.total;) {
         if (input.pattern == "steady" && int64_t(index / input.series) * input.step >= end) break;
         file.seekg(index * sizeof(Point));
-        input.read(file, row.data(), n, index);
-        for (auto& p : row) {
+        input.read(file, row.data(), row.size(), index);
+        for (size_t i = 0; i < n; ++i) {
+            auto& p = row[i * stride];
             if (p.timestamp >= begin && p.timestamp < end) points.push_back(p);
         }
         index += input.pattern == "hot" && (index / input.series) % 2 ? hot : input.series;
@@ -314,7 +316,7 @@ void queries(std::ostream& output, DB& db, std::ifstream& file, const Input& inp
     }
     for (const auto& [key,b] : values) {
         const auto [t,id] = key;
-        expected[1].consume(id, t, 0, b.count);
+        expected[1].consume(id, t, b.first, b.count);
         expected[2].consume(id, t, b.sum, b.count);
         expected[3].consume(id, t, b.low, b.count);
         expected[4].consume(id, t, b.high, b.count);
@@ -323,39 +325,108 @@ void queries(std::ostream& output, DB& db, std::ifstream& file, const Input& inp
     constexpr const char* names[] = {"scan","count","sum","min","max","avg"};
     for (int rep = 0; rep <= repetitions; ++rep) {
         for (int op = 0; op < 6; ++op) {
-            const auto start = Clock::now();
             Digest actual;
-            double first = 0;
+            double created = 0, first = 0, ten = 0, hundred = 0;
+            const auto before = db.metrics();
+            const auto start = Clock::now();
             if (!op) {
                 auto scan = db.scan(series, begin, end);
+                created = elapsed(start);
                 Point p;
                 while (scan->next(p)) {
                     if (!actual.rows) first = elapsed(start);
+                    if (actual.rows == 9) ten = elapsed(start);
+                    if (actual.rows == 99) hundred = elapsed(start);
                     actual.consume(p.series_id, p.timestamp, p.value);
                 }
             } else {
                 auto agg = db.aggregate(series, begin, end, bucket, Operation(op-1));
+                created = elapsed(start);
                 AggregateResult a;
                 while (agg->next(a)) {
                     if (!actual.rows) first = elapsed(start);
                     require(a.bucket_end == std::min(a.bucket_start + bucket,end),
                             "invalid bucket end");
-                    actual.consume(a.series_id, a.bucket_start, op == 1 ? 0 : a.value, a.count);
+                    actual.consume(a.series_id, a.bucket_start, a.value, a.count);
                 }
             }
             const auto total = elapsed(start);
+            const auto after = db.metrics();
             require(actual.hash == expected[op].hash && actual.rows == expected[op].rows &&
                     actual.points == expected[op].points, "query reference mismatch");
             output << label << ',' << n << ',' << begin << ',' << end << ',' << bucket
                    << ',' << names[op] << ',' << rep << ',' << actual.rows << ',' << actual.points
-                   << ',' << actual.hash << ',' << first << ',' << total << ',' << rss() << '\n';
+                   << ',' << actual.hash << ',' << first << ',' << total << ',' << rss()
+                   << ',' << created << ',' << ten << ',' << hundred
+                   << ',' << after.segment_block_cache_hits - before.segment_block_cache_hits
+                   << ',' << after.segment_block_cache_misses - before.segment_block_cache_misses
+                   << ',' << after.segment_index_page_reads - before.segment_index_page_reads << '\n';
         }
     }
+}
+
+void measure_queries(const fs::path& out, DB& db, std::ifstream& file, const Input& input,
+                     int reps, bool extended) {
+    std::ofstream log(out / "queries.csv");
+    log << "shape,n,begin,end,bucket,op,rep,rows,points,hash,first_us,elapsed_us,rss_kib,"
+           "created_us,ten_us,hundred_us,cache_hits,cache_misses,index_reads\n"
+        << std::setprecision(12);
+    const int64_t duration = int64_t(input.total / input.series) * input.step;
+    if (input.pattern == "steady") {
+        const auto n = std::min<size_t>(500, input.series);
+        const auto span = std::min<int64_t>(1800, input.total / input.series - 17) * input.step;
+        queries(log, db, file, input, "counted", 0, span, 360 * input.step, n, reps);
+        queries(log, db, file, input, "offset", 17 * input.step, span + 17 * input.step,
+                360 * input.step, n, reps);
+        const auto end = std::min(duration, 1800 * second);
+        queries(log, db, file, input, "duration", 0, end, 360 * second, n, reps);
+        if (extended) {
+            for (size_t count : {1, 10, 100, 500}) {
+                if (count > n) continue;
+                for (size_t stride : {size_t(1), input.series / count}) {
+                    const auto shape = (stride == 1 ? "dense" : "sparse") + std::to_string(count);
+                    queries(log, db, file, input, shape.c_str(), 0, end, 360 * second,
+                            count, reps, stride);
+                    if (count == 1 || input.series / count == 1) break;
+                }
+            }
+        }
+    } else {
+        const auto n = std::min<size_t>(100, input.series / 10);
+        const auto high = std::max<int64_t>(duration * 32, duration + 100000 * second);
+        queries(log, db, file, input, "irregular", -second, high, 3600 * second, n, reps);
+    }
+    log.close();
+    require(bool(log), "query log failed");
+}
+
+double reopen(std::unique_ptr<DB>& db, const char* path, const Options& options,
+              const fs::path& out, int repeats) {
+    std::ofstream log(out / "reopen.csv");
+    log << "rep,open_s,checkpoint_us,replay_us,wal_bytes,index_reads,rss_kib\n"
+        << std::setprecision(12);
+    std::vector<double> samples;
+    for (int i = 0; i < repeats; ++i) {
+        db.reset();
+        const auto begin = Clock::now();
+        db = DB::open(path, options);
+        samples.push_back(seconds(begin, Clock::now()));
+        const auto recovery = db->recovery_stats();
+        log << i << ',' << samples.back() << ',' << recovery.checkpoint_load_us << ','
+            << recovery.wal_replay_us << ',' << recovery.wal_size_bytes << ','
+            << db->metrics().segment_index_page_reads << ',' << rss() << '\n';
+    }
+    log.close();
+    require(bool(log), "reopen log failed");
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size()/2];
 }
 } // namespace
 
 int main(int argc, char** argv) try {
-    require(argc == 11, "driver INPUT DB OUT STEP_S WINDOW_S POINTS BATCH SERIES PATTERN PROFILE");
+    require(argc == 11 || argc == 12, "driver INPUT DB OUT STEP_S WINDOW_S POINTS BATCH SERIES PATTERN PROFILE [read|matrix]");
+    const std::string mode = argc == 12 ? argv[11] : "load";
+    require(mode == "load" || mode == "read" || mode == "matrix", "invalid mode");
     const fs::path out = argv[3];
     const int64_t step = std::stoll(argv[4]), width = std::stoll(argv[5]);
     require(step > 0 && step <= INT64_MAX / second && width >= 0 && width <= INT64_MAX / second,
@@ -371,11 +442,30 @@ int main(int argc, char** argv) try {
     for (int i = 12; i < 16; ++i) CPU_SET(i, &cpus);
     require(!sched_setaffinity(0, sizeof cpus, &cpus), "cpu affinity");
     std::ifstream file(argv[1], std::ios::binary);
-    require(file && !fs::exists(argv[2]), "need initial.bin and a fresh DB");
+    require(file && (mode == "load" ? !fs::exists(argv[2]) :
+            fs::exists(fs::path(argv[2]) / "MANIFEST")), "missing input or wrong DB state");
     Options options;
     options.max_memory_bytes = 384 * mib;
     options.time_window_ticks = width * second;
     options.write_profiling = std::stoi(argv[10]);
+    const int repeats = options.write_profiling ? 1 : 3;
+    const int query_repeats = options.write_profiling ? 2 : 7;
+    if (mode != "load") {
+        const auto before = usage();
+        const auto begin = Clock::now();
+        std::unique_ptr<DB> reader;
+        const auto wall = reopen(reader, argv[2], options, out, repeats);
+        measure_queries(out, *reader, file, input, query_repeats, mode == "matrix");
+        const double duration = seconds(begin, Clock::now());
+        const auto after = usage();
+        verify(*reader, file, input, 4 * ((total / 4 - 1) / batch + 1));
+        std::cout << std::setprecision(12) << "{\"reopen_s\":" << wall
+                  << ",\"reader_s\":" << duration << ",\"cpu_s\":" << after.cpu - before.cpu
+                  << ",\"core_busy_s\":" << after.core_busy - before.core_busy
+                  << ",\"sibling_busy_s\":" << after.sibling_busy - before.sibling_busy
+                  << ",\"query_peak_rss_kib\":" << rss() << "}\n";
+        return 0;
+    }
     std::ofstream trace(out / "trace.csv");
     auto db = DB::open(argv[2], options);
     const auto before = usage();
@@ -418,10 +508,7 @@ int main(int argc, char** argv) try {
     require(m.bulk.points == bulk_points && !m.wal_syncs, "unexpected bulk or sync");
     uint64_t wait_ns = m.bulk.backpressure_us * 1000;
     for (const auto& wait : ordinary_wait_ns) wait_ns += wait.load();
-    db.reset();
-    const auto reopen_begin = Clock::now();
-    db = DB::open(argv[2], options);
-    const double reopen = seconds(reopen_begin, Clock::now());
+    const double open_time = reopen(db, argv[2], options, out, repeats);
 #ifdef ADAPTIVE_METRICS
     const auto restored = db->metrics();
     require(restored.adaptive_windows == m.adaptive_windows &&
@@ -432,28 +519,10 @@ int main(int argc, char** argv) try {
             restored.window_adjustment_reason == m.window_adjustment_reason,
             "reopen window policy mismatch");
 #endif
+    measure_queries(out, *db, file, input, query_repeats, false);
     verify(*db, file, input, transactions);
-    std::ofstream query_log(out / "queries.csv");
-    query_log << "shape,n,begin,end,bucket,op,rep,rows,points,hash,first_us,elapsed_us,rss_kib\n"
-              << std::setprecision(12);
-    const int64_t duration = int64_t(total / input.series) * input.step;
-    if (input.pattern == "steady") {
-        const auto n = std::min<size_t>(500, input.series);
-        const auto span = std::min<int64_t>(1800, total / input.series - 17) * input.step;
-        const auto reps = options.write_profiling ? 1 : 3;
-        queries(query_log, *db, file, input, "counted", 0, span, 360 * input.step, n, reps);
-        queries(query_log, *db, file, input, "offset", 17 * input.step, span + 17 * input.step,
-                360 * input.step, n, reps);
-        queries(query_log, *db, file, input, "duration", 0, std::min(duration, 1800 * second),
-                360 * second, n, reps);
-    } else {
-        const auto n = std::min<size_t>(100, input.series / 10);
-        const auto high = std::max<int64_t>(duration * 32, duration + 100000 * second);
-        queries(query_log, *db, file, input, "irregular", -second, high, 3600 * second, n, 1);
-    }
-    query_log.close();
     trace.close();
-    require(query_log && trace, "workload logs failed");
+    require(bool(trace), "trace log failed");
     const auto wall = seconds(start, drained);
     std::cout << std::setprecision(12) << "{\"points\":" << points
               << ",\"transactions\":" << transactions << ",\"batch\":" << batch
@@ -496,7 +565,7 @@ int main(int argc, char** argv) try {
               << ",\"adjustments\":" << m.window_adjustments
               << ",\"reason\":" << std::quoted(m.window_adjustment_reason)
 #endif
-              << ",\"reopen_s\":" << reopen << ",\"reopen_samples\":17}\n";
+              << ",\"reopen_s\":" << open_time << ",\"reopen_samples\":17}\n";
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
