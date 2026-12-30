@@ -28,6 +28,45 @@ void verify(DB& db,const std::vector<Point>& model,int64_t start,int64_t end,int
  assert(db.metrics().active_queries==0&&db.metrics().active_query_heads==0);
 }
 int main(){auto root=std::filesystem::temp_directory_path()/("tsdb-query-range-batch-"+std::to_string(getpid()));
+ // The smallest ID has a gap at the lower bound. A deferred seek must
+ // replay it behind the other tied sources, including an in-memory point.
+ for(size_t cache:{0u, 4u*1024*1024}){
+  Options o;
+  o.time_window_ticks=1000;
+  o.segment_block_cache_bytes=cache;
+  o.background_maintenance=false;
+  auto db=DB::open((root/("deferred-"+std::to_string(cache))).string(),o);
+  std::vector<Point> data;
+  std::vector<uint64_t> ids;
+  for(uint64_t id=0;id<24;++id){
+   ids.push_back(id);
+   data.push_back({id,0,-1.});
+   data.push_back({id,10+int64_t((23-id)%5),double(id)});
+   data.push_back({id,20,100.+id});
+  }
+  db->write_batch(data);
+  db->checkpoint();
+  db->put({24,10,24});
+  ids.push_back(24);
+  auto c=db->scan(ids,10,25);
+  db->expire_before(19);
+  db->checkpoint();
+  db->compact();
+  Point p;
+  for(int64_t t=10;t<=14;++t){
+   for(uint64_t id=0;id<24;++id)if(10+int64_t((23-id)%5)==t){
+    assert(c->next(p)&&p.timestamp==t&&p.series_id==id&&p.value==double(id));
+   }
+   if(t==10)assert(c->next(p)&&p.series_id==24&&p.timestamp==10&&p.value==24);
+  }
+  for(uint64_t id=0;id<24;++id)
+   assert(c->next(p)&&p.timestamp==20&&p.series_id==id&&p.value==100.+id);
+  assert(!c->next(p));
+  auto early=db->scan(ids,19,21);
+  assert(early->next(p)&&p.timestamp==20&&p.series_id==0&&p.value==100.);
+  early->close();
+  assert(!db->metrics().active_query_heads&&!db->metrics().active_queries);
+ }
  for(size_t cache:{size_t(0),size_t(8192),size_t(16*1024*1024)}){
   Options o;o.background_maintenance=false;o.segment_block_cache_bytes=cache;o.time_window_ticks=10000;auto db=DB::open((root/std::to_string(cache)).string(),o);std::vector<Point> model;
   uint64_t nanbits=0x7ff8000000000042ULL;double nan;std::memcpy(&nan,&nanbits,8);double vals[]={1e16,1,-1e16,3,-0.,0.,nan,std::numeric_limits<double>::infinity()};

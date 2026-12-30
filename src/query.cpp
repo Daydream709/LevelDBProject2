@@ -308,6 +308,32 @@ class ScanImpl final:public ScanCursor {
   }
   item=read_disk(stream,point);return true;
  }
+#if defined(TSDB_FAST_QUERY_READS) && (defined(TSDB_BATCH_SCAN) || defined(TSDB_PARALLEL_DECODE))
+ // The provisional merge key is max(start, entry.low). Seek only when
+ // this stream wins, then replay the tree if a gap moved the key forward.
+ bool resolve_first(Head& head){
+  auto& stream=*head.stream;
+  const int64_t bound=head.item.t;
+  if(bound==stream.entry.low){
+   head.index=0;
+   head.item=read_disk(stream,0);
+  }else{
+   std::array<Item,Segment::block_points> scratch;
+   size_t count=0;
+   head.index=stream.segment->lower_bound(stream.entry,bound,scratch,count,
+       &s->segment_block_cache,&stream.cached,nullptr,nullptr,false,stream.sparse_index);
+   if(head.index>=stream.entry.count){heap.pop();return false;}
+   if(!stream.cached){
+    lease->reserve_memory(count*sizeof(Item));
+    stream.buffer.assign(scratch.data(),scratch.data()+count);
+   }
+   head.item=bind_block(stream,head.index,count);
+  }
+  if(head.item.version>view || head.item.t>=end){heap.pop();return false;}
+  if(head.item.t>bound){heap.update_top();return false;}
+  return true;
+ }
+#endif
  void add_memory(size_t index,uint64_t id,size_t point){Item candidate;if(memory.at(index)->item(id,point,candidate)&&candidate.version<=view&&candidate.t<end){if(initializing)lease->reserve_head();push({candidate,id,point,segments.size()+index,nullptr});}}
  // Both initial packed lookup and ordinary activation use the same bounds.
  template<class F>
@@ -537,11 +563,7 @@ class ScanImpl final:public ScanCursor {
       // Check the winner even after opening a new partition: the only
       // matching series may itself start in a deferred segment.
       auto& h=heap.mutable_top();
-      if(h.index==std::numeric_limits<uint64_t>::max()){
-       h.index=0;
-       h.item=read_disk(*h.stream,0);
-       if(h.item.version>view){heap.pop();continue;}
-      }
+      if(h.index==std::numeric_limits<uint64_t>::max() && !resolve_first(h))continue;
     }
 #endif
      break;
@@ -1334,20 +1356,19 @@ class ScanImpl final:public ScanCursor {
    }
 #if defined(TSDB_FAST_QUERY_READS) && (defined(TSDB_BATCH_SCAN) || defined(TSDB_PARALLEL_DECODE))
    if constexpr(!AggregateOrder && !Counting){
-    const bool defer_first=
-#ifdef TSDB_BATCH_SCAN
-      segment.window_id>first_window;
-#else
-      (!first_open || e.low>earliest_end) && e.low>=start && e.high<end && e.block_count>1 &&
-      segment.max_version<=view;
-#endif
+    // One endpoint inside the range proves the source contributes a point.
+    // A range contained in an index gap must not consume a merge head.
+    const auto capacity=s->segment_block_cache.capacity_blocks();
+    const bool defer_first=segment.max_version<=view &&
+      ((first_open && sorted.size()>=8 && e.count>1 && e.low<end-1 && e.high>start &&
+        (e.count>8 || !capacity || sorted.size()<=capacity) && (e.low>=start || e.high<end)) ||
+       ((!first_open || e.low>earliest_end) && e.low>=start && e.high<end && e.block_count>1));
     if(defer_first){
-     // The index loader verifies e.low against block zero.
      lease->reserve_head(128+sizeof(DiskStream));
      auto& stream=disk_streams.emplace_back();
      stream.segment=&segment;
      stream.entry=*entry;stream.sparse_index=sparse_lookup(segment);
-     push({Item{e.low,0,0},id,std::numeric_limits<uint64_t>::max(),source,&stream});
+     push({Item{std::max(start,e.low),0,0},id,std::numeric_limits<uint64_t>::max(),source,&stream});
      return;
     }
    }
@@ -1375,7 +1396,8 @@ class ScanImpl final:public ScanCursor {
   // its stream before the page cursor moves or its cached page is evicted.
   for(size_t source=0;source<segments.size();++source){
    const auto& seg=*segments[source].segment;
-   if(seg.window_id<first_window||seg.window_id>last_window)continue;
+   if(seg.window_id<first_window||seg.window_id>last_window||
+      seg.max_timestamp<start||seg.min_timestamp>=end)continue;
    IndexPageCursor cursor;
    uint64_t next=0;
    cursor.sparse=sparse_lookup(seg);
