@@ -101,6 +101,46 @@ int main() {
       compare_decoders(shorter,256);
     }
   }
+  // Irregular timestamps force the raw time column. Test both
+  // repeated XOR windows and the tail, including across version runs.
+  for(unsigned width=1;width<=64;++width){
+    uint64_t value=0;
+    for(size_t i=0;i<256;++i){
+      value^=(uint64_t(1)<<(width-1))|1;
+      if(i%17==0)value^=1;
+      regular[i].t=int64_t(i)*10000000000LL+(i%2)*100000003LL;
+      regular[i].version=1+i/32;
+      std::memcpy(&regular[i].v,&value,8);
+    }
+    auto data=encode_gorilla_block(regular,256);
+    assert(!data[0] && data[2]);
+    compare_decoders(data,256);
+    Item result[256];
+    auto checked=[&](auto& bytes){
+      try{return decode_gorilla_block<true,true>(bytes.data(),bytes.size(),256,result,1,8);}
+      catch(const std::runtime_error&){return false;}
+    };
+    assert(checked(data));
+    for(size_t j=0;j<256;++j){
+      assert(result[j].t==regular[j].t && result[j].version==regular[j].version);
+      assert(gorilla_bits(result[j].v)==gorilla_bits(regular[j].v));
+    }
+    auto bad=data;put64(bad.data()+16+32*8,regular[31].t);assert(!checked(bad));
+    bad=data;put64(bad.data()+bad.size()-9,9);assert(!checked(bad));
+    const size_t begin=16+get32(data.data()+4);
+    for(int j=0;j<100;++j){
+      auto mutated=data;
+      mutated[begin+random()%(data.size()-begin)]^=uint8_t(1u<<(random()%8));
+      compare_decoders(mutated,256);
+    }
+    for(unsigned cut=1;cut<=23;++cut){
+      auto truncated=data;
+      unsigned len=get32(data.data()+8);
+      truncated.erase(truncated.begin()+begin+len-cut,truncated.begin()+begin+len);
+      put32(truncated.data()+8,len-cut);
+      compare_decoders(truncated,256);
+    }
+  }
   // Check the same segment invariants on the fused path as on the
   // per-record fallback, including a violation in the final run.
   for(uint64_t payload:{uint64_t(0),uint64_t(1)<<63,uint64_t(0x7ff8000000000037ULL)}){
@@ -133,11 +173,69 @@ int main() {
       data=encode_gorilla_block(regular,256);
       assert(invalid_records(7,8));
     }
-    // A gap must leave validation to the existing per-record loop.
+    // Irregular compressed times with version runs are also checked
+    // during assembly, including ties spanning two different runs.
     for(int i=0;i<256;++i)regular[i].t=i+(i>72);
     data=encode_gorilla_block(regular,256);
-    assert((!decode_gorilla_block<true,true>(data.data(),data.size(),256,got,7,8)));
+    assert((decode_gorilla_block<true,true>(data.data(),data.size(),256,got,7,8)));
+    assert(invalid_records(8,9));
+    assert(invalid_records(1,7));
+    for(int at:{1,72,197,255}){
+      auto old=regular[at].t;
+      for(int offset:{0,-1}){
+       regular[at].t=regular[at-1].t+offset;
+       data=encode_gorilla_block(regular,256);
+       assert(invalid_records(7,8));
+      }
+      regular[at].t=old;
+    }
+    data=encode_gorilla_block(regular,256);
     compare_decoders(data,256);
+  }
+  // Prefix boundaries, non-byte-aligned deltas, wide XOR windows and
+  // truncated time payloads must match the reference decoder bit for bit.
+  for(int n=9;n<=256;++n){
+    int64_t t=-9000000000000LL;
+    int64_t delta=10000000000LL;
+    const int64_t dd[]={0,-64,63,64,-256,255,256,-2048,2047,0,0,0,2048};
+    for(int j=0;j<n;++j){
+      delta+=dd[(j+n)%13];t+=delta;
+      regular[j]={t,double(random()%10000001)/100003.,7};
+    }
+    auto data=encode_gorilla_block(regular,n);
+    compare_decoders(data,n);
+    const unsigned bytes=get32(data.data()+4);
+    for(unsigned k=1;k<=10 && k<bytes;++k){
+      auto bad=data;
+      bad.erase(bad.begin()+16+bytes-k,bad.begin()+16+bytes);
+      put32(bad.data()+4,bytes-k);
+      compare_decoders(bad,n);
+    }
+  }
+  // A run of zero codes shifts the first unaligned 68-bit code to
+  // every starting bit position. Include paired and isolated jumps.
+  for(int offset=0;offset<8;++offset)for(int n:{19,33,255,256}){
+    int64_t stamp=-900000000000LL;
+    for(int i=0;i<n;++i){
+      int k=i-2-offset;
+      stamp+=k>=0 && k%11==0?100000000000LL:1000LL;
+      regular[i]={stamp,double(i*3001),8};
+    }
+    auto encoded=encode_gorilla_block(regular,n);
+    assert(encoded[0]);
+    compare_decoders(encoded,n);
+    auto bytes=get32(encoded.data()+4);
+    for(unsigned cut=1;cut<=20 && cut<bytes;++cut){
+      auto bad=encoded;
+      bad.erase(bad.begin()+16+bytes-cut,bad.begin()+16+bytes);
+      put32(bad.data()+4,bytes-cut);
+      compare_decoders(bad,n);
+    }
+    for(int k=0;k<96;++k){
+      auto bad=encoded;
+      bad[16+random()%bytes]^=uint8_t(1u<<(random()%8));
+      compare_decoders(bad,n);
+    }
   }
   // Explicit IEEE-754 bit patterns, including signed zero, infinities and NaNs.
   const uint64_t patterns[]={0,0x8000000000000000ull,0x7ff0000000000000ull,0xfff0000000000000ull,0x7ff8000000001234ull,0x7ff0000000000001ull};

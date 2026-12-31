@@ -84,13 +84,14 @@ int main(){namespace fs=std::filesystem;using namespace tsdb::internal;auto root
  fd=::open(file.c_str(),O_RDWR|O_CLOEXEC);
  assert(fd>=0&&::pread(fd,&original,1,bad_tile)==1);
  assert(::pwrite(fd,&invalid_encoding,1,bad_tile)==1);
- for(bool early:{true,false}){
+ for(bool direct:{false,true})for(bool early:{true,false}){
   auto c=db->scan(ids,0,o.time_window_ticks+1024);
-  for(size_t i=0;i<rows.size()+32;++i)assert(c->next(point));
-  if(early)c->close();
+  auto advance=[&]{return direct?c->next_point(point):c->next(point);};
+  for(size_t i=0;i<rows.size()+32;++i)assert(advance());
+  if(early){c->close();assert(!advance());}
   else{
    bool failed=false;
-   try{while(c->next(point)){}}
+   try{while(advance()){}}
    catch(const std::runtime_error& e){
     failed=std::string(e.what()).find("invalid column encoding")!=std::string::npos;
    }

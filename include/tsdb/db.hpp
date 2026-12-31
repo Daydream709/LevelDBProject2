@@ -241,7 +241,23 @@ class ScanCursor {
   // publish a ready span; only its slow path rotates or releases the span.
   virtual bool next(Point& point) {
     if (tile_row!=tile_limit) { point=*tile_row++;return true; }
-    return refill_scan_point(point);
+    // Only publish a fully produced point, and keep the caller's output
+    // address out of the virtual refill call.
+    Point first;
+    if (!refill_scan_point(first)) return false;
+    point=first;
+    return true;
+  }
+  // Opt-in single-point read. Share the same position with next() and
+  // next_batch(), but dispatch virtually only when the span is empty.
+  bool next_point(Point& point) {
+    if (tile_row!=tile_limit) { point=*tile_row++;return true; }
+    // Keep the caller's output out of the virtual call so a compiler
+    // can use the ready point's fields directly in the caller's loop.
+    Point first;
+    if (!next(first)) return false;
+    point=first;
+    return true;
   }
   bool next_batch(ScanBatch& batch);
   virtual void close() = 0;
@@ -277,7 +293,11 @@ class DB {
   Metrics metrics() const;
   size_t pending_writes() const;
   RecoveryStats recovery_stats() const;
-  std::unique_ptr<ScanCursor> scan(const std::vector<uint64_t>& series, int64_t start, int64_t end);
+  std::unique_ptr<ScanCursor> scan(const std::vector<uint64_t>& series, int64_t start, int64_t end) {
+    // Construct the owner in the caller. Its storage never escapes to the
+    // out-of-line factory, so the scan loop can retain the pointer locally.
+    return std::unique_ptr<ScanCursor>(make_scan(series,start,end));
+  }
   std::unique_ptr<AggregateCursor> aggregate(const std::vector<uint64_t>& series, int64_t start, int64_t end, int64_t window, Operation op);
 #ifdef TSDB_FAULT_INJECTION
   void test_notify_maintenance();
@@ -286,6 +306,7 @@ class DB {
   bool test_write_shutdown_requested() const;
 #endif
  private:
+  ScanCursor* make_scan(const std::vector<uint64_t>& series, int64_t start, int64_t end);
   explicit DB(std::shared_ptr<State> state);
   std::shared_ptr<State> state_;
   std::thread worker_;

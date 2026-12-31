@@ -29,7 +29,14 @@ static void check(DB& db,const std::vector<uint64_t>& ids,int64_t start,int64_t 
   ++a.count;
  }
  AggregateResult got;
- for(auto& kv:expected){auto& a=kv.second;if(op==Operation::Avg)a.value/=double(a.count);assert(agg->next(got));assert(got.series_id==a.series_id&&got.bucket_start==a.bucket_start&&got.bucket_end==a.bucket_end&&got.count==a.count);if(op!=Operation::Count){if(std::isnan(a.value))assert(std::isnan(got.value));else assert(bits(got.value)==bits(a.value));}}
+ for(auto& kv:expected){
+  auto& a=kv.second;
+  if(op==Operation::Avg)a.value/=double(a.count);
+  assert(agg->next(got));
+  assert(got.series_id==a.series_id&&got.bucket_start==a.bucket_start&&got.bucket_end==a.bucket_end&&got.count==a.count);
+  if(op!=Operation::Count&&std::isnan(a.value))assert(std::isnan(got.value));
+  else assert(bits(got.value)==bits(a.value));
+ }
  assert(!agg->next(got));assert(db.metrics().active_queries==0&&db.metrics().active_query_heads==0);
 }
 int main(){
@@ -59,8 +66,9 @@ int main(){
    }
    dense->write_batch(batch);dense->checkpoint();
   }
-  for(auto op:{Operation::Min,Operation::Max}){
-   for(int w:{255,256,257,511,1000}){
+  for(auto op:{Operation::Count,Operation::Min,Operation::Max}){
+   for(int w:{255,256,257,263,511,1000}){
+    check(*dense,{1,2,3,4},0,2048,w,op,false);
     check(*dense,{4,2,3,1},-1,2048,w,op,false);
     check(*dense,{1,2,3,4},31,2027,w,op,false);
    }
@@ -69,15 +77,92 @@ int main(){
    assert(cur->next(row));cur->close();
    assert(!cur->next(row)&&!dense->metrics().active_queries);
   }
-  for(auto op:{Operation::Sum,Operation::Avg})
+  for(auto op:{Operation::Sum,Operation::Avg}){
    for(int w:{2,7,255,256,257,1000,4096})
     check(*dense,{1,2,3,4},31,2027,w,op,false);
+   // Full coverage and a one-block cache force reuse across distinct
+   // segment files with overlapping local block numbers. Compare against
+   // pointwise Scan, including sparse fallback, signed zero and NaN.
+   for(int w:{511,512,513,1000,4096})
+    check(*dense,{4,3,2,1},0,2048,w,op,false);
+   auto cur=dense->aggregate({1,2,3,4},0,2048,512,op);
+   AggregateResult row;
+   assert(cur->next(row));cur->close();
+   assert(!cur->next(row)&&!dense->metrics().active_queries);
+  }
   check(*dense,{1,2,3,4},0,2048,257,Operation::Max,true);
   check(*dense,{1,2,3,4},0,2048,257,Operation::Min,false);
+ }
+ // Warm the contiguous index runs with a dense Scan before aggregating.
+ // Local block indices repeat in each file, while values differ by file.
+ {
+  Options opt;opt.background_maintenance=false;opt.time_window_ticks=1537;
+  opt.segment_block_cache_bytes=64*1024;
+  auto db=DB::open((root/"aggregate-runs").string(),opt);
+  std::vector<uint64_t> ids;
+  for(uint64_t id=1;id<=1200;id+=100)ids.push_back(id);
+  for(int w=0;w<3;++w){
+   std::vector<Point> batch;
+   // Keep the selected IDs sparse enough to use the run-aware index path.
+   for(uint64_t id=1201;id<=2400;++id)batch.push_back({id,w*1537,0});
+   for(int t=w*1537;t<(w+1)*1537;++t)for(auto id:ids)
+    batch.push_back({id,t,t%3==0?1e16:t%3==1?double(t+id):-1e16});
+   db->write_batch(batch);db->checkpoint();
+  }
+  // Before any Scan, 7 blocks per series straddle the file's 8-row
+  // sparse index pages. Absolute page offsets must not restart per series.
+  auto counts=db->aggregate(ids,0,4611,513,Operation::Count);
+  AggregateResult row;
+  for(int t=0;t<4611;t+=513)for(auto id:ids){
+   assert(counts->next(row)&&row.series_id==id&&row.bucket_start==t);
+   assert(row.count==uint64_t(std::min(513,4611-t))&&row.value==1e16);
+  }
+  assert(!counts->next(row));
+  // A deferred source must also handle a miss and early close.
+  auto early=db->aggregate(ids,0,4611,512,Operation::Sum);
+  assert(early->next(row)&&row.count==512);
+  early->close();
+  assert(!early->next(row)&&!db->metrics().active_query_heads);
+  auto warm=db->scan(ids,0,4611);
+  Point p;size_t n=0;
+  while(warm->next(p))++n;
+  assert(n==4611*ids.size());
+  for(auto op:{Operation::Count,Operation::Min,Operation::Max,Operation::Sum,Operation::Avg}){
+   check(*db,ids,0,4611,1000,op,false);
+   check(*db,ids,0,4611,1537,op,false);
+  }
+  check(*db,ids,0,4611,1000,Operation::Sum,true);
+ }
+
+ {
+  constexpr int64_t step=10000000000LL;
+  Options x;x.background_maintenance=false;x.time_window_ticks=step*4096;
+  x.segment_block_cache_bytes=32768;
+  auto data=DB::open((root/"ns-split").string(),x);
+  std::vector<Point> values;
+  for(uint64_t id=1;id<=11;++id)for(int i=0;i<2901;++i)
+   values.push_back({id,i*step+int64_t((id+i)%73),double(i%23-11)});
+  data->write_batch(values);data->checkpoint();
+  for(auto op:{Operation::Count,Operation::Min,Operation::Max,Operation::Sum,Operation::Avg})
+   for(int width:{111,257,1000})
+    check(*data,{1,3,4,5,6,8,9,10,11},0,step*2901,step*width,op,false);
  }
  Options o;o.background_maintenance=false;auto db=DB::open((root/"extreme").string(),o);
  auto lo=std::numeric_limits<int64_t>::min(),hi=std::numeric_limits<int64_t>::max();
  db->write_batch({{1,lo,1},{2,lo,2},{1,-1,3},{2,0,4},{1,hi-1,5},{2,hi-1,6}});db->checkpoint();
  for(auto w:{int64_t(1),hi})check(*db,{2,1},lo,hi,w,Operation::Sum,false);
+ // Full and clipped blocks near the signed limits. The reference uses
+ // 128-bit bucket arithmetic, including when the next boundary exceeds hi.
+ std::vector<Point> limits;
+ for(int i=0;i<512;++i)limits.push_back({3,lo+i,double(-i)});
+ for(int i=0;i<512;++i)limits.push_back({3,hi-512+i,double(i)});
+ db->write_batch(limits);
+ db->checkpoint();
+ for(auto op:{Operation::Count,Operation::Min,Operation::Max}){
+  for(auto w:{int64_t(255),int64_t(256),int64_t(257),hi}){
+   check(*db,{3},lo,hi,w,op,false);
+   check(*db,{3},hi-513,hi,w,op,false);
+  }
+ }
  db.reset();std::filesystem::remove_all(root);
 }

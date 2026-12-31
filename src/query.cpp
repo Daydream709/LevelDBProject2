@@ -49,9 +49,18 @@ class ScanImpl final:public ScanCursor {
   Head()=default;
   Head(Item value,uint64_t series,uint64_t point,size_t src,DiskStream* disk):item(value),id(series),index(point),source(src),stream(disk){}
  };
- // A fully visible block can straddle two extrema buckets. Keep only
+ // A fully visible block can straddle two summary buckets. Keep only
  // the second reduction after returning the first to the merge.
- struct PendingRange {Item item{};uint32_t count=0;};
+ struct PendingRange {
+  Item item{};uint32_t count=0;
+#ifdef TSDB_STREAM_SCAN_INDEX
+  // A stream belongs to one immutable segment and one series. Never keep
+  // its index page pinned between aggregate steps.
+  uint64_t run_first=0;
+  MemoryCharge hint_charge;
+  std::weak_ptr<const IndexPage> run_hint;
+#endif
+ };
  struct DiskStream:std::conditional_t<AggregateOrder,PendingRange,PlainOrder> {
   // Hot fields first. Storage remains owned by cached or buffer below.
   const Item* next_item=nullptr;const Item* block_end=nullptr;
@@ -196,31 +205,73 @@ class ScanImpl final:public ScanCursor {
  }
  // Parallel Scan reads runs starting at local block zero. Only reuse the
  // bytes for the same immutable file and exact row. A miss is harmless.
- static SegmentBlock query_block_index(const DiskStream& stream,uint64_t local){
+ SegmentBlock query_block_index(DiskStream& stream,uint64_t local){
   const auto& seg=*stream.segment;
   const auto row=stream.entry.first_block+local;
 #ifdef TSDB_STREAM_SCAN_INDEX
   if(stream.sparse_index && seg.page_cache && seg.block_entry_bytes==Segment::summary_row){
    constexpr size_t rows=Segment::BlockRun::index_bytes/Segment::summary_row;
    uint8_t bytes[Segment::summary_row];
-   if(seg.page_cache->copy_run(seg.file_id,row-local%rows,local%rows*sizeof bytes,bytes,sizeof bytes))
+   const auto first=row-local%rows;
+   const size_t offset=local%rows*sizeof bytes;
+   // A Scan run starts relative to the series. A sparse page starts
+   // relative to the file. Both hints store the absolute first row.
+   if(auto page=stream.run_hint.lock()){
+    if(row>=stream.run_first && row-stream.run_first<page->valid/sizeof bytes)
+     return seg.parse_block_index(page->data.get()+(row-stream.run_first)*sizeof bytes);
+   }
+   auto remember=[&](uint64_t start){
+    stream.run_first=start;
+    // make_shared keeps its allocation until the last weak reference
+    // expires. Budget that space even if the payload is evicted first.
+    if(!stream.hint_charge.bytes &&
+       !stream.hint_charge.try_acquire(s->memory,sizeof(IndexPage)+64))
+     stream.run_hint.reset();
+   };
+   if(seg.page_cache->copy_run(seg.file_id,first,offset,bytes,sizeof bytes,&stream.run_hint)){
+    remember(first);
+    if(initializing)found_index_run=true;
     return seg.parse_block_index(bytes);
+   }
+   static_assert(sparse_block_bytes%Segment::summary_row==0);
+   IndexPageCursor cursor;
+   auto result=seg.read_block_index(row,true,&cursor);
+   if(cursor.held && cursor.held->accounted){
+    stream.run_hint=cursor.held;
+    remember(cursor.page*(sparse_block_bytes/Segment::summary_row));
+   }
+   return result;
   }
 #endif
   return seg.read_block_index(row,stream.sparse_index);
  }
- bool split_extrema=false;
- // Strict time order plus full density means that a window at least as
- // wide as a block can have at most one boundary inside it.
+ bool within_bucket(int64_t first,int64_t last)const{
+#ifdef TSDB_FAST_QUERY_READS
+  // Compare the span to the remaining bucket width. Unsigned distances
+  // avoid forming the next bucket's absolute timestamp near INT64_MAX.
+  const auto width=uint64_t(aggregate_window);
+  const auto offset=(uint64_t(first)-uint64_t(aggregate_start))%width;
+  return uint64_t(last)-uint64_t(first)<width-offset;
+#else
+  return bucket_for(first)==bucket_for(last);
+#endif
+ }
+ bool split_summary=false;
+ // A fully visible block crossing exactly one bucket boundary can be
+ // reduced into two summaries. Locate the cut by actual timestamp.
  Item split_block(DiskStream& stream,const SegmentBlock& b){
   if constexpr(AggregateOrder){
    std::array<Item,Segment::block_points> items;
    const size_t count=stream.segment->decode_block(b,items,nullptr,nullptr,nullptr,true);
    const auto cut=__int128(aggregate_start)+(__int128(bucket_for(b.first))+1)*aggregate_window;
-   const size_t left=size_t(cut-b.first);
+   const size_t left=std::lower_bound(items.begin(),items.begin()+count,int64_t(cut),
+     [](const Item& item,int64_t boundary){return item.t<boundary;})-items.begin();
    if(left==0||left>=count)fail("invalid aggregate split");
    auto reduce=[&](size_t from,size_t to){
     Item result=items[from];
+    // COUNT returns the original first value of each bucket, including
+    // its exact NaN payload or sign of zero. The caller tracks both lengths.
+    if(operation==Operation::Count)return result;
     for(size_t i=from+1;i<to;++i)
      result.v=extreme_value(result.v,items[i].v,operation==Operation::Min);
     return result;
@@ -235,6 +286,19 @@ class ScanImpl final:public ScanCursor {
  // Refill only: callers have already exhausted the current decoded range.
  bool stream_large_scan=false;
  bool compact_aggregate_heads=false;
+#ifdef TSDB_STREAM_SCAN_INDEX
+ // SUM and AVG consume consecutive blocks of one series within a bucket.
+ // Share one read buffer across all sources, invalidating both ranges on
+ // a switch. Block numbers alone do not identify the file.
+ struct AggregateRun {
+  const DiskStream* owner=nullptr;
+  Segment::BlockRun run;
+  std::shared_ptr<DecodedBlock> spare;
+ };
+ MemoryCharge aggregate_charge;
+ std::unique_ptr<AggregateRun> aggregate_run;
+ bool found_index_run=false;
+#endif
  Item read_disk(DiskStream& stream,uint64_t point){
   if(point>=stream.entry.count)fail("segment index out of bounds");
   SegmentBlock summary;
@@ -250,7 +314,7 @@ class ScanImpl final:public ScanCursor {
     summary=query_block_index(stream,point/Segment::block_points);
     have_summary=true;
     const auto& block=summary;
-    if(block.max_version<=view&&block.last<end&&bucket_for(block.first)==bucket_for(block.last)){
+    if(block.max_version<=view&&block.last<end&&within_bucket(block.first,block.last)){
      stream.summarized=block.count;
      stream.next_item=stream.block_end=nullptr;
      stream.cached.reset();
@@ -268,6 +332,32 @@ class ScanImpl final:public ScanCursor {
   SegmentBlockKey key{stream.segment->file_id,stream.entry.first_block+local_block};
   auto decode=[&](auto& items){
    if constexpr(AggregateOrder&&Counting){
+#ifdef TSDB_STREAM_SCAN_INDEX
+    if(aggregate_run && stream.segment->block_entry_bytes==Segment::summary_row &&
+       stream.entry.block_count>1 && stream.segment->max_version<=view){
+     auto& run=aggregate_run->run;
+     constexpr size_t width=Segment::summary_row;
+     constexpr size_t span=Segment::BlockRun::index_bytes/width;
+     const auto start=local_block-local_block%span;
+     if(aggregate_run->owner!=&stream || run.first!=stream.entry.first_block+start){
+      aggregate_run->owner=&stream;
+      run.rows=run.valid=0;
+      // A cached Scan run starts at an aligned index, even when the
+      // first decoded block of this bucket is in the middle of that run.
+      const size_t n=std::min<uint64_t>(span,stream.entry.block_count-start);
+      run.first=stream.entry.first_block+start;
+      const auto& seg=*stream.segment;
+      if(seg.page_cache &&
+         seg.page_cache->copy_run(seg.file_id,run.first,0,run.data.data(),n*width)){
+       run.file=seg.file_id;
+       run.rows=n;
+      }
+     }
+     // A miss must keep using the normal index pages. Publishing runs at
+     // every bucket boundary would evict those pages on aggregate-only reads.
+     if(run.rows)return stream.segment->read_run_block(stream.entry,local_block,items,run);
+    }
+#endif
     if(!have_summary)summary=query_block_index(stream,local_block);
     return stream.segment->decode_block(summary,items,nullptr,nullptr,nullptr,true);
    }
@@ -275,16 +365,23 @@ class ScanImpl final:public ScanCursor {
   };
   stream.cached=s->segment_block_cache.find(key);
   if(stream.cached)return bind_block(stream,point,stream.cached->count);
-  if(split_extrema && have_summary && summary.max_version<=view && summary.last<end &&
-     uint64_t(summary.last)-uint64_t(summary.first)+1==summary.count)
+  if(split_summary && have_summary && summary.max_version<=view && summary.last<end &&
+     summary.first>=aggregate_start && bucket_for(summary.last)-bucket_for(summary.first)==1)
    return split_block(stream,summary);
   const bool short_head = compact_aggregate_heads && !point && stream.entry.count < Segment::block_points;
+#ifdef TSDB_STREAM_SCAN_INDEX
+  if constexpr(AggregateOrder&&Counting){
+   if(!short_head && !candidate && aggregate_run)candidate=std::move(aggregate_run->spare);
+  }
+#endif
   if (!candidate && !short_head) candidate = s->segment_block_cache.create(key);
   size_t count=0;
   if(candidate){
    candidate->count=decode(candidate->items);
-   // Keep block zero shared for early close and repeated prefix reads.
-   stream.private_block=stream_large_scan && local_block!=0 && stream.entry.count/Segment::block_points>=3;
+   // Aggregates can reuse deferred block zero. Ordinary scans keep the
+   // first block shared for early close and repeated prefix reads.
+   stream.private_block=stream_large_scan && (local_block!=0 || AggregateOrder) &&
+                        stream.entry.count/Segment::block_points>=3;
    stream.cached=stream.private_block?std::move(candidate):s->segment_block_cache.publish(key,std::move(candidate));
    count=stream.cached->count;
   }else{
@@ -299,6 +396,12 @@ class ScanImpl final:public ScanCursor {
   if(stream.next_item!=stream.block_end){item=*stream.next_item++;return true;}
   if(point>=stream.entry.count){
    stream.next_item=stream.block_end=nullptr;
+#ifdef TSDB_STREAM_SCAN_INDEX
+   if constexpr(AggregateOrder&&Counting){
+    if(aggregate_run && stream.private_block && !aggregate_run->spare)
+     aggregate_run->spare=std::move(stream.cached);
+   }
+#endif
    stream.cached.reset();
    const size_t bytes=stream.buffer.capacity()*sizeof(Item);
    std::vector<Item>().swap(stream.buffer);
@@ -313,7 +416,8 @@ class ScanImpl final:public ScanCursor {
  void visit_bounded(const Segment& seg,IndexPageCursor& cursor,F accept)const{
   uint64_t next=0;
   auto item=seg.read_series_index(0,&cursor);
-  for(size_t i=0;i<sorted.size();++i){
+  if(!sorted.empty() && item.first>sorted.back())return;
+  for(size_t i=size_t(std::lower_bound(sorted.begin(),sorted.end(),item.first)-sorted.begin());i<sorted.size();++i){
    const auto id=sorted[i];
    if(item.first>id)continue;
    if(item.first<id){
@@ -343,6 +447,10 @@ class ScanImpl final:public ScanCursor {
   // Adjacent IDs can share ordinary index pages even when they select
   // a tiny fraction of a segment. Compare gaps without multiplying IDs.
   constexpr size_t ratio=IndexPage::size/sparse_block_bytes;
+  // Compact ID-set entries also prevent dense index pages from evicting
+  // saved block orders during long scans over neighbouring series.
+  if(segment.series_count && windows.size()>1 && sorted.size()>=8 && sorted.size()<=IndexPageCache::pack_limit &&
+     segment.page_cache)return true;
   return sorted.size()>1 && segment.series_count>IndexPage::size/series_entry_bytes &&
          sorted.size()<=segment.series_count/ratio &&
          (sorted.back()-sorted.front())/ratio>=sorted.size()-1;
@@ -508,7 +616,7 @@ class ScanImpl final:public ScanCursor {
        skip_first=true;
       }
      }
-     if(tile_pending){rotate_tile();emit_tile(out);return true;}
+     if(tile_pending && rotate_tile()){emit_tile(out);return true;}
     }
 #endif
     // Keep cleanup here so ready rows need no exception handler.
@@ -526,7 +634,7 @@ class ScanImpl final:public ScanCursor {
       open_partition(end);
 #if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN)
       if constexpr(std::is_same_v<Output,Point>){
-       if(tile_pending){rotate_tile();emit_tile(out);return true;}
+       if(tile_pending && rotate_tile()){emit_tile(out);return true;}
       }
 #endif
       continue;
@@ -539,6 +647,7 @@ class ScanImpl final:public ScanCursor {
       if(h.index==std::numeric_limits<uint64_t>::max()){
        h.index=0;
        h.item=read_disk(*h.stream,0);
+       if(h.item.t!=h.stream->entry.low)fail("segment series time bounds mismatch");
        if(h.item.version>view){heap.pop();continue;}
       }
     }
@@ -559,9 +668,11 @@ class ScanImpl final:public ScanCursor {
     emit_plain(out,h);
 #if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN)
     if constexpr(std::is_same_v<Output,Point>){
+     // A jittered first sample can be later than the lower bound.
+     // Both plans verify complete fragment coverage before skipping it.
      if(probe_first){
       probe_first=false;
-      revisit_first=h.stream && h.index==0 && h.item.t==initial_time &&
+      revisit_first=h.stream && h.item.t>=initial_time &&
                     h.stream->entry.count>1 && !prefer_values;
      }
     }
@@ -590,6 +701,9 @@ class ScanImpl final:public ScanCursor {
  struct DecodeTeam {
 #ifndef TSDB_BATCH_SCAN
   ScanImpl* tiled=nullptr;
+#ifdef TSDB_STREAM_SCAN_INDEX
+  ScanImpl* reducing=nullptr;
+#endif
   PackWork* index_work=nullptr;
 #endif
   struct Job {DiskStream* stream;uint64_t block;};
@@ -615,8 +729,13 @@ class ScanImpl final:public ScanCursor {
      size_t i=cursor.fetch_add(1,std::memory_order_relaxed);
      if(i>=count)return;
 #ifndef TSDB_BATCH_SCAN
-     if(tiled){tiled->produce(i);continue;}
-     if(index_work){index_work->load(i);continue;}
+#ifdef TSDB_STREAM_SCAN_INDEX
+     if constexpr(AggregateOrder && Counting){
+      if(reducing){reducing->reduce_group(i);continue;}
+     }
+#endif
+     if constexpr(!AggregateOrder)if(tiled){tiled->produce(i);continue;}
+     if constexpr(!AggregateOrder)if(index_work){index_work->load(i);continue;}
 #endif
      auto& job=jobs[i];
      auto& stream=*job.stream;
@@ -689,7 +808,7 @@ class ScanImpl final:public ScanCursor {
   return false;
  }
 #ifndef TSDB_BATCH_SCAN
- // Only fully dense disk partitions use this path. Each worker
+ // For dense or bounded integer time grids, each worker
  // advances one series across fragment boundaries. The reader drains the
  // ready slots in (time,id) order, without touching the heap.
  struct Fragment {const Segment* segment;SegmentEntry entry;bool sparse;};
@@ -716,37 +835,77 @@ class ScanImpl final:public ScanCursor {
  bool tile_pending=false,revisit_first=false,skip_first=false;
  int64_t initial_time=0;
  int64_t partition_start=0;
+ uint64_t tile_step=1,partition_rows=0;
+ struct UnevenTimes {};
+ int64_t time_at(uint64_t row)const{
+  return int64_t(__int128(partition_start)+__int128(row)*tile_step);
+ }
 
- void load_column(size_t i,size_t offset,int64_t write_time,size_t pending_rows){
-  auto& c=columns[i];
-  size_t written=0;
-  while(written<pending_rows){
-   if(c.pos==c.count){
+ // Per-worker masks are disjoint. A bit means this column has a
+ // value at the given timestamp. The reader never visits absent values.
+ std::unique_ptr<uint64_t[]> present;
+ void refill_column(Column& c){
     if(c.source==c.stop)fail("missing scan fragment");
     if(fragments){
      const auto& f=fragments[c.source];
 #ifdef TSDB_STREAM_SCAN_INDEX
-     if(f.sparse)c.count=f.segment->read_run_block(f.entry,c.block,c.scratch,c.run);
-     else
+     c.count=f.segment->read_run_block(f.entry,c.block,c.scratch,c.run,f.sparse);
+#else
+     c.count=f.segment->read_block(f.entry,c.block,c.scratch,nullptr,nullptr,nullptr,true,f.sparse);
 #endif
-      c.count=f.segment->read_block(f.entry,c.block,c.scratch,nullptr,nullptr,nullptr,true,f.sparse);
      if(++c.block==f.entry.block_count){++c.source;c.block=0;}
     }else{
      auto& st=*heap.leaves[c.source].stream;
 #ifdef TSDB_STREAM_SCAN_INDEX
-     if(st.sparse_index)
-      c.count=st.segment->read_run_block(st.entry,c.block,c.scratch,c.run);
-     else
+     c.count=st.segment->read_run_block(st.entry,c.block,c.scratch,c.run,st.sparse_index);
+#else
+     c.count=st.segment->read_block(st.entry,c.block,c.scratch,nullptr,nullptr,nullptr,true,st.sparse_index);
 #endif
-      c.count=st.segment->read_block(st.entry,c.block,c.scratch,nullptr,nullptr,nullptr,true,st.sparse_index);
      if(++c.block==st.entry.block_count){++c.source;c.block=0;}
     }
     c.pos=0;
+ }
+#if defined(__GNUC__) || defined(__clang__)
+ __attribute__((noinline))
+#endif
+ void load_sparse(size_t worker,size_t begin,size_t stop,size_t offset,int64_t t,size_t rows){
+  auto* mask=present.get()+offset/tile_width*completed.size()+worker*tile_rows;
+  std::fill_n(mask,rows,uint64_t(0));
+  for(size_t i=begin;i<stop;++i){
+   auto& c=columns[i];
+   const auto bit=uint64_t(1)<<(i-begin);
+   auto* dest=values.get()+offset+i*tile_rows;
+   for(;;){
+    if(c.pos==c.count){
+     if(c.source==c.stop)break;
+     refill_column(c);
+    }
+    while(c.pos<c.count){
+     const auto& item=c.scratch[c.pos];
+     const uint64_t r=uint64_t(item.t)-uint64_t(t);
+     if(r>=rows)break;
+     mask[r]|=bit;
+     dest[r]=item.v;
+     ++c.pos;
+    }
+    if(c.pos<c.count)break;
    }
+  }
+ }
+ void load_column(size_t i,size_t offset,int64_t write_time,size_t pending_rows,bool first_lap){
+  auto& c=columns[i];
+  size_t written=0;
+  while(written<pending_rows){
+   if(c.pos==c.count)refill_column(c);
    size_t n=std::min(pending_rows-written,c.count-c.pos);
    const auto* p=c.scratch.data()+c.pos;
    // read_block validates strict order. Endpoints prove a unit stride.
-   if(p[0].t!=write_time+int64_t(written) || p[n-1].t!=write_time+int64_t(written+n-1))
+   if(tile_step!=1){
+    // The index only suggests a stride. Never publish an unchecked tile.
+    uint64_t expected=uint64_t(write_time)+written*tile_step;
+    for(size_t k=0;k<n;++k,expected+=tile_step)
+     if(uint64_t(p[k].t)!=expected)throw UnevenTimes{};
+   }else if(p[0].t!=write_time+int64_t(written) || p[n-1].t!=write_time+int64_t(written+n-1))
     fail("non-contiguous scan fragment");
    if(values){
     auto* dst=values.get()+offset;
@@ -757,7 +916,9 @@ class ScanImpl final:public ScanCursor {
     const auto id=sorted[i];
     for(size_t k=0;k<n;++k){
      auto& point=dst[k*stride];
-     point.series_id=id;
+     // A slot never changes its column order within this partition.
+     // Only the final tile can be short, so every reused row has its ID.
+     if(first_lap)point.series_id=id;
      // Copy adjacent timestamp and value as a single representation.
      static_assert(offsetof(Item,t)==0 && offsetof(Item,v)==sizeof(int64_t));
      static_assert(offsetof(Point,value)==offsetof(Point,timestamp)+sizeof(int64_t));
@@ -777,22 +938,873 @@ class ScanImpl final:public ScanCursor {
  uint64_t failed_slot=UINT64_MAX;
  uint64_t consumed=0,ordinal=0;
  DecodeTeam* producers=nullptr;
+ // Three independent sorted runs per time slice. The step estimates
+ // slice size only: retain and compare every original timestamp.
+ static constexpr size_t groups=DecodeTeam::worker_count;
+ static constexpr size_t bins=2048;
+ struct MergeSpace {
+  std::array<std::array<size_t,groups>,4> lengths{};
+  // A producer may reuse a slot only after its entire run has been copied.
+  std::array<uint64_t,groups> released{};
+  std::array<size_t,groups> offset{};
+  std::array<std::array<uint16_t,bins>,groups> hist;
+  std::unique_ptr<Point[]> runs,work;
+ };
+ std::unique_ptr<MergeSpace> merge_space;
+ // Preserve the ordinary scan's first-block reuse across a burst scan
+ // followed by aggregates. Only publish a complete validated block.
+ void refill_burst(Column& c){
+  if(c.block || fragments || c.source==c.stop){refill_column(c);return;}
+  const auto& st=*heap.leaves[c.source].stream;
+  SegmentBlockKey key{st.segment->file_id,st.entry.first_block};
+  auto& cache=s->segment_block_cache;
+  if(auto hit=cache.find(key)){
+   c.count=hit->count;
+   std::copy_n(hit->items.data(),c.count,c.scratch.data());
+   c.pos=0;
+   if(++c.block==st.entry.block_count){++c.source;c.block=0;}
+   return;
+  }
+  refill_column(c);
+  if(auto block=cache.create(key)){
+   block->count=c.count;
+   std::copy_n(c.scratch.data(),c.count,block->items.data());
+   cache.publish(key,std::move(block));
+  }
+ }
+ static bool earlier(const Point& a,const Point& b){
+  return a.timestamp<b.timestamp ||
+    (a.timestamp==b.timestamp && a.series_id<b.series_id);
+ }
+#if defined(__GNUC__) || defined(__clang__)
+ __attribute__((noinline))
+#endif
+ size_t sort_burst(size_t w,size_t begin,size_t stop,size_t slot){
+  auto& space=*merge_space;
+  auto& hist=space.hist[w];
+  // Use actual column positions. The earliest per-column limit bounds
+  // storage even if the entire partition arrives in a microsecond.
+  int64_t lo=end,hi=end;
+  for(size_t i=begin;i<stop;++i){
+   auto& c=columns[i];
+   if(c.pos==c.count){
+    if(c.source==c.stop)continue;
+    refill_burst(c);
+   }
+   lo=std::min(lo,c.scratch[c.pos].t);
+   const auto limit=std::min(c.count,c.pos+tile_rows*2);
+   hi=std::min(hi,c.scratch[limit-1].t+1);
+  }
+  if(lo==end)return 0;
+  hist.fill(0);
+  const auto width=uint64_t(hi)-uint64_t(lo);
+  const unsigned shift=width<=bins?0:64-__builtin_clzll(width-1)-11;
+  auto key=[&](int64_t t){return (uint64_t(t)-uint64_t(lo))>>shift;};
+  auto* tmp=space.work.get()+begin*tile_rows*2;
+  auto* dst=space.runs.get()+(slot*tile_width+begin)*tile_rows*2;
+  size_t count=0;
+  for(size_t i=begin;i<stop;++i){
+   auto& c=columns[i];
+   while(c.pos<c.count && c.scratch[c.pos].t<hi){
+    const auto& item=c.scratch[c.pos++];
+    tmp[count++]={sorted[i],item.t,item.v};
+    ++hist[key(item.t)];
+   }
+  }
+  sort_rows(hist,tmp,dst,count,lo,shift);
+  return count;
+ }
+ static void sort_rows(std::array<uint16_t,bins>& hist,const Point* tmp,Point* dst,
+                       size_t count,int64_t lo,unsigned shift){
+  auto key=[&](int64_t t){return (uint64_t(t)-uint64_t(lo))>>shift;};
+  unsigned sum=0;
+  for(auto& h:hist){auto size=h;h=sum;sum+=size;}
+  for(size_t j=0;j<count;++j)dst[hist[key(tmp[j].timestamp)]++]=tmp[j];
+  unsigned start=0;
+  for(auto last:hist){
+   if(last==start)continue;
+   if(last-start>16)std::sort(dst+start,dst+last,earlier);
+   else for(unsigned i=start+1;i<last;++i){
+    const Point p=dst[i];
+    auto k=i;
+    // Columns enter the stable scatter in ascending ID order. Only
+    // strictly later timestamps move, so equal-time IDs keep that order.
+    while(k>start && p.timestamp<dst[k-1].timestamp){dst[k]=dst[k-1];--k;}
+    dst[k]=p;
+   }
+   start=last;
+  }
+ }
+#if defined(__GNUC__) || defined(__clang__)
+ __attribute__((noinline))
+#endif
+ void sort_slice(size_t w,size_t begin,size_t stop,size_t slot,int64_t lo,int64_t hi){
+  auto& space=*merge_space;
+  auto& hist=space.hist[w];
+  hist.fill(0);
+  const auto width=uint64_t(hi)-uint64_t(lo);
+  const unsigned shift=width<=bins?0:64-__builtin_clzll(width-1)-11;
+  auto key=[&](int64_t t){return (uint64_t(t)-uint64_t(lo))>>shift;};
+  const auto cap=(stop-begin)*tile_rows*2;
+  auto* tmp=space.work.get()+begin*tile_rows*2;
+  auto* dst=space.runs.get()+(slot*tile_width+begin)*tile_rows*2;
+  size_t count=0;
+  for(size_t i=begin;i<stop;++i){
+   auto& c=columns[i];
+   for(;;){
+    if(c.pos==c.count){
+     if(c.source==c.stop)break;
+     refill_column(c);
+    }
+    while(c.pos<c.count){
+     const auto& item=c.scratch[c.pos];
+     if(item.t>=hi)break;
+     if(item.t<lo || count==cap)throw UnevenTimes{};
+     tmp[count++]={sorted[i],item.t,item.v};
+     ++hist[key(item.t)];
+     ++c.pos;
+    }
+    if(c.pos<c.count)break;
+   }
+  }
+  space.lengths[slot][w]=count;
+  sort_rows(hist,tmp,dst,count,lo,shift);
+ }
+#if defined(__GNUC__) || defined(__clang__)
+ __attribute__((noinline))
+#endif
+ void merge_slice(size_t slot){
+  static_assert(groups==3);
+  const Point* pos[groups];
+  const Point* last[groups];
+  for(size_t i=0;i<groups;++i){
+   pos[i]=merge_space->runs.get()+(slot*tile_width+tile_width*i/groups)*tile_rows*2;
+   last[i]=pos[i]+merge_space->lengths[slot][i];
+  }
+  merge_runs(pos,last);
+ }
+ bool merge_burst(){
+  static_assert(groups==3);
+  auto& space=*merge_space;
+  auto& pool=*team;
+  const Point* pos[groups];
+  const Point* last[groups];
+  size_t lengths[groups],taken[groups];
+  int64_t until=end;
+  {
+   std::unique_lock<std::mutex> lock(pool.mu);
+   pool.done.wait(lock,[&]{
+    if(pool.error)return true;
+    for(size_t i=0;i<groups;++i)if(completed[i]==space.released[i])return false;
+    return true;
+   });
+   if(pool.error)std::rethrow_exception(pool.error);
+   for(size_t i=0;i<groups;++i){
+    auto slot=space.released[i]%slots;
+    lengths[i]=space.lengths[slot][i];
+    auto* first=space.runs.get()+(slot*tile_width+tile_width*i/groups)*tile_rows*2;
+    pos[i]=first+space.offset[i];
+    last[i]=first+lengths[i];
+    if(lengths[i])until=std::min(until,last[i][-1].timestamp);
+   }
+  }
+  if(until==end){
+   pool.finish();pool.tiled=nullptr;tile_pending=false;
+   tile_row=tile_limit=nullptr;
+   return false;
+  }
+  // Each nonempty run includes every tie at its last timestamp.
+  // Keep later suffixes pinned, including when a whole lane is ahead.
+  for(size_t i=0;i<groups;++i){
+   if(lengths[i] && last[i][-1].timestamp>until)
+    last[i]=std::upper_bound(pos[i],last[i],until,
+     [](int64_t t,const Point& point){return t<point.timestamp;});
+   taken[i]=size_t(last[i]-pos[i]);
+  }
+  merge_runs(pos,last);
+  {
+   std::lock_guard<std::mutex> lock(pool.mu);
+   for(size_t i=0;i<groups;++i){
+    space.offset[i]+=taken[i];
+    if(lengths[i] && space.offset[i]==lengths[i]){
+     space.offset[i]=0;
+     ++space.released[i];
+    }
+   }
+  }
+  pool.done.notify_all();
+  return true;
+ }
+ void merge_runs(const Point** pos,const Point** last){
+  Point* dst=tiles.get();
+  // Runs are in increasing ID ranges, so equal times prefer the lower run.
+  while(pos[0]!=last[0] && pos[1]!=last[1] && pos[2]!=last[2]){
+   const unsigned j=pos[1]->timestamp<pos[0]->timestamp;
+   const unsigned k=pos[2]->timestamp<pos[j]->timestamp?2:j;
+   *dst++=*pos[k]++;
+  }
+  for(size_t i=0;i<groups;++i){
+   if(pos[i]==last[i])continue;
+   for(size_t j=i+1;j<groups;++j){
+    while(pos[i]!=last[i] && pos[j]!=last[j]){
+     if(pos[j]->timestamp<pos[i]->timestamp)*dst++=*pos[j]++;
+     else *dst++=*pos[i]++;
+    }
+   }
+   dst=std::copy(pos[i],last[i],dst);
+  }
+  tile_row=tiles.get();tile_limit=dst;
+  if(skip_first && tile_row!=dst){++tile_row;skip_first=false;}
+ }
+ // Equal-size fragments can be decoded by block ordinal. Each worker
+ // owns a private set of column buffers and publishes a complete sorted run.
+ struct JobBlock {
+  SegmentBlock meta;
+  uint32_t source;
+  uint32_t block;
+ };
+ struct BlockPlan {
+  std::unique_ptr<JobBlock[]> jobs;
+  size_t total=0,wide=0;
+  std::unique_ptr<uint32_t[]> row;
+  uint32_t offset[33];
+  static constexpr size_t depth=6;
+  static constexpr size_t carry_blocks=4;
+  static constexpr size_t bank_blocks=carry_blocks+1;
+  std::unique_ptr<Point[]> edge;
+  std::unique_ptr<uint64_t[]> keys[groups];
+  MemoryCharge edge_charge,key_charge[groups];
+  size_t pending=0;
+  const Point* tail=nullptr;
+  bool flip=false;
+  size_t first[192];
+  size_t blocks;
+  size_t lengths[depth];
+  int64_t resume;
+ };
+ std::unique_ptr<BlockPlan> plan;
+ bool crossed_rows=false,building_order=false,burst=false;
+ static constexpr size_t stride_rows=Segment::block_points;
+
+ static void rank_row(Point* dst,const Column* cols,size_t row,size_t n,
+                      uint8_t* order,const uint64_t* ids,int64_t low,int64_t high){
+  // An ordered open-addressed table. Only occupied cells are read.
+  // A carry never passes a smaller key or wraps to the beginning.
+  const uint64_t delta=uint64_t(high)-uint64_t(low);
+  if(!delta){
+   for(size_t i=0;i<n;++i){dst[i]={ids[i],low,cols[i].scratch[row].v};order[i]=uint8_t(i);}
+   return;
+  }
+  // Stable offsets avoid long collision chains when many columns
+  // have exactly the same timestamp, including sub-microsecond grids.
+  if(delta<256){
+   uint8_t offsets[256];
+   std::fill_n(offsets,delta+1,0);
+   for(size_t i=0;i<n;++i)++offsets[cols[i].scratch[row].t-low];
+   unsigned total=0;
+   for(size_t i=0;i<=delta;++i){auto c=offsets[i];offsets[i]=total;total+=c;}
+   for(size_t i=0;i<n;++i){
+    const auto& v=cols[i].scratch[row];auto j=offsets[v.t-low]++;
+    order[j]=uint8_t(i);dst[j]={ids[i],v.t,v.v};
+   }
+   return;
+  }
+  if(n>=8 && cols[0].scratch[row].t==low && cols[n/2].scratch[row].t==low){
+   size_t left=0,right=n;
+   for(size_t i=0;i<n;++i){
+    const auto& v=cols[i].scratch[row];
+    if(v.t==low){order[left]=uint8_t(i);dst[left++]={ids[i],low,v.v};}
+    else dst[--right]={i,v.t,v.v};
+   }
+   std::sort(dst+left,dst+n,earlier);
+   for(size_t i=left;i<n;++i){order[i]=uint8_t(dst[i].series_id);dst[i].series_id=ids[order[i]];}
+   return;
+  }
+  constexpr unsigned bins=512;
+  const unsigned shift=delta<bins?0:64-__builtin_clzll(delta)-9;
+  uint64_t mask[11]={};
+  if(delta>(UINT64_MAX>>8)){
+   for(size_t i=0;i<n;++i){
+    const auto& item=cols[i].scratch[row];
+    dst[i]={i,item.t,item.v};
+   }
+   std::sort(dst,dst+n,earlier);
+   for(size_t i=0;i<n;++i){order[i]=uint8_t(dst[i].series_id);dst[i].series_id=ids[order[i]];}
+   return;
+  }
+  // The time offset and column ordinal form one unsigned sort key.
+  // Neither the timestamp nor the externally visible ID is narrowed.
+  struct Cell {uint64_t key;double v;};
+  Cell table[bins+192];
+  for(size_t i=0;i<n;++i){
+   if(row+2<stride_rows)__builtin_prefetch(&cols[i].scratch[row+2]);
+   const auto off=uint64_t(cols[i].scratch[row].t)-uint64_t(low);
+   Cell value{(off<<8)|i,cols[i].scratch[row].v};
+   unsigned k=off>>shift;
+   if(__builtin_expect(bool(mask[k/64]&(uint64_t(1)<<(k%64))),0))do{
+    if(value.key<table[k].key)std::swap(value,table[k]);
+    ++k;
+   }while(mask[k/64]&(uint64_t(1)<<(k%64)));
+   mask[k/64]|=uint64_t(1)<<(k%64);
+   table[k]=value;
+  }
+  for(unsigned i=0;i<11;++i){
+   auto bits=mask[i];
+   while(bits){
+    const auto packed=table[i*64+__builtin_ctzll(bits)];
+    const auto k=uint8_t(packed.key);
+    *order++=k;
+    *dst++={ids[k],int64_t(uint64_t(low)+(packed.key>>8)),packed.v};
+    bits&=bits-1;
+   }
+  }
+ }
+ // Rebucket only dense ranges. Each key includes the full column and
+ // row ordinals. A skewed distribution has a bounded fallback cost.
+ template<typename Counter=uint16_t> static void distribute(uint64_t* a,uint64_t* tmp,size_t n,unsigned depth){
+  if(n<=16){
+   for(size_t i=1;i<n;++i){
+    const auto v=a[i];size_t j=i;
+    while(j && v<a[j-1]){a[j]=a[j-1];--j;}
+    a[j]=v;
+   }
+   return;
+  }
+  uint64_t base=a[0],top=base;
+  for(size_t i=1;i<n;++i){base=std::min(base,a[i]);top=std::max(top,a[i]);}
+  const auto span=top-base;
+  if(span<65536 || depth==3){
+   if(!std::is_sorted(a,a+n))std::sort(a,a+n);
+   return;
+  }
+  const unsigned bits=n>512?11:7;
+  const unsigned shift=64-__builtin_clzll(span)-bits;
+  const unsigned size=1u<<bits;
+  Counter counts[2048];
+  std::fill_n(counts,size,0);
+  for(size_t i=0;i<n;++i)++counts[(a[i]-base)>>shift];
+  unsigned total=0;
+  for(unsigned i=0;i<size;++i){unsigned k=counts[i];counts[i]=total;total+=k;}
+  for(size_t i=0;i<n;++i)tmp[counts[(a[i]-base)>>shift]++]=a[i];
+  unsigned start=0;
+  for(unsigned i=0;i<size;++i){
+   unsigned stop=counts[i];
+   if(stop>start+1)distribute<Counter>(tmp+start,a+start,stop-start,depth+1);
+   start=stop;
+  }
+  std::copy_n(tmp,n,a);
+ }
+ static void refine(uint64_t* a,uint64_t* tmp,size_t n,unsigned depth){
+  if(n<=16){
+   for(size_t i=1;i<n;++i){
+    const auto v=a[i];size_t j=i;
+    while(j && v<a[j-1]){a[j]=a[j-1];--j;}
+    a[j]=v;
+   }
+   return;
+  }
+  uint64_t lo=a[0]>>16,hi=lo;
+  for(size_t i=1;i<n;++i){const auto t=a[i]>>16;lo=std::min(lo,t);hi=std::max(hi,t);}
+  if(lo==hi)return;
+  if(depth>=4 || n>512){distribute(a,tmp,n,0);return;}
+  const uint64_t span=hi-lo;
+  const unsigned shift=16+(span<64?0:64-__builtin_clzll(span)-6);
+  uint16_t hist[64]={};
+  uint64_t mask=0;
+  const uint64_t base=lo<<16;
+  for(size_t j=0;j<n;++j){
+   const unsigned k=(a[j]-base)>>shift;
+   mask|=uint64_t(1)<<k;++hist[k];
+  }
+  unsigned total=0;
+  for(auto m=mask;m;m&=m-1){
+   auto& v=hist[__builtin_ctzll(m)];const auto len=v;v=total;total+=len;
+  }
+  for(size_t j=0;j<n;++j)tmp[hist[(a[j]-base)>>shift]++]=a[j];
+  if(shift>16){
+   unsigned start=0;
+   for(auto m=mask;m;m&=m-1){
+    unsigned end=hist[__builtin_ctzll(m)];
+    if(end-start>1)refine(tmp+start,a+start,end-start,depth+1);
+    start=end;
+   }
+  }
+  std::copy_n(tmp,n,a);
+ }
+ static void rank_times(uint64_t* a,uint64_t* tmp,size_t n,int64_t lo,int64_t hi){
+  const auto span=uint64_t(hi)-uint64_t(lo);
+  const unsigned shift=16+(span<2048?0:64-__builtin_clzll(span)-11);
+  uint16_t hist[2048]={};
+  for(size_t i=0;i<n;++i)++hist[a[i]>>shift];
+  unsigned total=0;
+  for(auto& x:hist){const auto len=x;x=total;total+=len;}
+  for(size_t i=0;i<n;++i)tmp[hist[a[i]>>shift]++]=a[i];
+  unsigned start=0;
+  if(shift>16)for(unsigned stop:hist){
+   if(stop-start>1)refine(tmp+start,a+start,stop-start,0);
+   start=stop;
+  }
+ }
+ void rank_overlap(size_t worker,Column* cols,size_t n,size_t rows,
+                   int64_t low,int64_t high,Point* dst,uint8_t* order){
+  if(uint64_t(high)-uint64_t(low)>UINT64_MAX>>16)throw UnevenTimes{};
+  auto& scratch=plan->keys[worker];
+  if(!scratch){
+   if(!plan->key_charge[worker].try_acquire(s->memory,2*n*stride_rows*sizeof(uint64_t)))throw UnevenTimes{};
+   scratch.reset(new(std::nothrow) uint64_t[2*n*stride_rows]);
+   if(!scratch)throw UnevenTimes{};
+  }
+  auto* a=scratch.get();
+  for(size_t i=0;i<n;++i)for(size_t j=0;j<rows;++j)
+   a[i*rows+j]=((uint64_t(cols[i].scratch[j].t)-uint64_t(low))<<16)|(i<<8)|j;
+  rank_times(a,a+n*rows,n*rows,low,high);a+=n*rows;
+  for(size_t j=0;j<n*rows;++j){
+   const auto k=uint8_t(a[j]>>8);
+   order[j]=k;
+   const auto& v=cols[k].scratch[uint8_t(a[j])];
+   dst[j]={sorted[k],v.t,v.v};
+  }
+ }
+ // A lookup uses the first two words. Fold the remaining immutable
+ // block identities into the row word. The full key is still compared,
+ // and this transform is reversible even when two tags collide.
+ static void order_tag(uint64_t* key,size_t words){
+  uint64_t tag=words;
+  for(size_t i=2;i<words;++i)tag=tag*31+key[i];
+  key[1]^=tag;
+ }
+ void order_block(size_t worker,size_t seq,size_t part,size_t block){
+  const size_t n=tile_width;
+  auto* cols=columns.get()+worker*n;
+  auto* dst=tiles.get()+(seq%slots)*stride_rows*n;
+  int64_t low[stride_rows],high[stride_rows];
+  uint64_t key[384];
+  for(size_t i=0;i<n;++i){
+   const auto& st=*heap.leaves[plan->first[i]+part].stream;
+   key[2*i]=st.segment->file_id;
+   key[2*i+1]=st.entry.first_block+block;
+  }
+  const auto& first=*heap.leaves[plan->first[0]+part].stream;
+  auto* cache=first.segment->page_cache;
+  const size_t bytes=n*2*sizeof(uint64_t);
+  const auto expected=std::min<uint64_t>(stride_rows,first.entry.count-block*stride_rows);
+  order_tag(key,bytes/sizeof(uint64_t));
+  auto page=cache?cache->find_order(key,bytes,n*expected+1):nullptr;
+  for(size_t i=0;i<n;++i){
+   auto& c=cols[i];
+   c.source=plan->first[i]+part;c.stop=c.source+1;c.block=block;
+#ifdef TSDB_STREAM_SCAN_INDEX
+   auto& st=*heap.leaves[c.source].stream;
+   const auto& seg=*st.segment;
+   auto& run=c.run;
+   if(seg.page_cache && seg.block_entry_bytes==Segment::summary_row){
+    constexpr size_t width=Segment::summary_row,span=Segment::BlockRun::index_bytes/width;
+    const auto base=block-block%span;
+    const auto row=st.entry.first_block+base;
+    if(run.file!=seg.file_id || run.first!=row){
+     const auto nr=std::min<uint64_t>(span,st.entry.block_count-base);
+     if(!seg.page_cache->copy_run(seg.file_id,row,0,run.data.data(),nr*width)){
+      if(read_at(seg,run.data.data(),nr*width,off_t(seg.block_offset+row*width))!=nr*width)
+       fail("truncated segment block run");
+      seg.page_cache->record_run_read();
+      if(st.entry.block_count>2)seg.page_cache->publish_run(seg.file_id,row,run.data.data(),nr*width);
+     }
+     run.first=row;run.rows=nr;run.file=seg.file_id;run.valid=0;
+    }
+    // Independent block jobs consume only this payload.
+    const auto meta=seg.parse_block_index(run.data.data()+(block-base)*width);
+    c.count=seg.decode_block(meta,c.scratch,nullptr,nullptr,nullptr,true);
+   }else
+#endif
+   refill_column(c);
+   if(c.count!=expected)throw UnevenTimes{};
+   if(page)continue;
+   if(!i){
+    for(size_t j=0;j<expected;++j)low[j]=high[j]=c.scratch[j].t;
+   }else{
+    for(size_t j=0;j<expected;++j){
+     low[j]=std::min(low[j],c.scratch[j].t);
+     high[j]=std::max(high[j],c.scratch[j].t);
+    }
+   }
+  }
+  if(block==0 && first.entry.block_count>2 && (span_failed || (page?page->data[bytes+n*expected]!=0:high[0]>=low[expected-1]))){
+   auto& cache=s->segment_block_cache;
+   for(size_t i=0;i<n;++i){
+    const auto& st=*heap.leaves[plan->first[i]+part].stream;
+    SegmentBlockKey k{st.segment->file_id,st.entry.first_block};
+    if(!cache.find(k))if(auto b=cache.create(k)){
+     b->count=expected;
+     std::copy_n(cols[i].scratch.data(),expected,b->items.data());
+     cache.publish(k,std::move(b));
+    }
+   }
+  }
+  plan->lengths[seq%slots]=expected*n;
+  if(page){
+   auto* order=page->data.get()+bytes;
+   if(order[expected*n]){
+    uint16_t pos[192]={};
+    for(size_t j=0;j<expected*n;++j){
+     const auto k=order[j];
+     const auto& v=cols[k].scratch[pos[k]++];
+     *dst++={sorted[k],v.t,v.v};
+    }
+    return;
+   }
+   for(size_t j=0;j<expected;++j)for(size_t i=0;i<n;++i){
+    const auto k=*order++;
+    const auto& item=cols[k].scratch[j];
+    *dst++={sorted[k],item.t,item.v};
+   }
+   return;
+  }
+  const auto count=expected;
+  bool mixed=false;
+  for(size_t j=1;j<count;++j)if(high[j-1]>=low[j]){mixed=true;break;}
+  uint8_t order[192*stride_rows+1];
+  order[count*n]=mixed;
+  if(mixed)rank_overlap(worker,cols,n,count,low[0],high[count-1],dst,order);
+  else for(size_t j=0;j<count;++j)rank_row(dst+j*n,cols,j,n,order+j*n,sorted.data(),low[j],high[j]);
+
+  if(cache)cache->publish_order(key,bytes,order,count*n+1);
+ }
+ // Uneven streams: schedule entire physical blocks by first timestamp.
+ // Every later job has a known lower bound. Retain the overlapping suffix
+ // until no unread job can contribute a point at that timestamp.
+ void order_job(size_t w,size_t seq){
+  const auto width=tile_width;
+  auto* jobs=plan->jobs.get()+seq*width;
+  const size_t n=std::min(width,plan->total-seq*width);
+  auto* cols=columns.get()+w*width;
+  auto* dst=tiles.get()+(seq%slots)*stride_rows*width;
+  uint64_t key[2*192+1],ids[192];
+  size_t count=0;
+  int64_t low=end,high=partition_start;
+  for(size_t i=0;i<n;++i){
+   const auto& j=jobs[i];
+   const auto& h=heap.leaves[j.source];
+   key[2*i]=h.stream->segment->file_id;
+   key[2*i+1]=h.stream->entry.first_block+j.block;
+   ids[i]=h.id;
+   low=std::min(low,j.meta.first);high=std::max(high,j.meta.last);
+   count+=j.meta.count;
+  }
+  key[n*2]=1; // odd key length distinguishes physical jobs from aligned rows
+  const size_t bytes=(n*2+1)*sizeof(uint64_t);
+  auto* cache=heap.leaves[jobs[0].source].stream->segment->page_cache;
+  order_tag(key,bytes/sizeof(uint64_t));
+  auto page=cache?cache->find_order(key,bytes,count):nullptr;
+  for(size_t i=0;i<n;++i){
+   const auto& j=jobs[i];
+   const auto& seg=*heap.leaves[j.source].stream->segment;
+   auto& c=cols[i];
+   c.count=seg.decode_block(j.meta,c.scratch,nullptr,nullptr,nullptr,true);
+   if(c.count!=j.meta.count || c.scratch[0].t!=j.meta.first ||
+      c.scratch[c.count-1].t!=j.meta.last)fail("invalid scan block range");
+  }
+  plan->lengths[seq%slots]=count;
+  if(page){
+   uint16_t pos[192]={};
+   for(size_t j=0;j<count;++j){
+    const auto k=page->data[bytes+j];
+    const auto& v=cols[k].scratch[pos[k]++];
+    dst[j]={ids[k],v.t,v.v};
+   }
+   return;
+  }
+  if(uint64_t(high)-uint64_t(low)>UINT64_MAX>>16)throw UnevenTimes{};
+  auto& scratch=plan->keys[w];
+  if(!scratch){
+   if(!plan->key_charge[w].try_acquire(s->memory,2*width*stride_rows*sizeof(uint64_t)))throw UnevenTimes{};
+   scratch.reset(new(std::nothrow) uint64_t[2*width*stride_rows]);
+   if(!scratch)throw UnevenTimes{};
+  }
+  auto* a=scratch.get();
+  size_t p=0;
+  for(size_t i=0;i<n;++i)for(size_t j=0;j<cols[i].count;++j)
+   a[p++]=((uint64_t(cols[i].scratch[j].t)-uint64_t(low))<<16)|(i<<8)|j;
+  distribute(a,a+count,count,0);
+  uint8_t order[192*stride_rows];
+  for(size_t j=0;j<count;++j){
+   const auto k=uint8_t(a[j]>>8);
+   order[j]=k;
+   const auto& v=cols[k].scratch[uint8_t(a[j])];
+   dst[j]={ids[k],v.t,v.v};
+  }
+  if(cache)cache->publish_order(key,bytes,order,count);
+ }
+ bool try_jobs(int64_t start,size_t size){
+  const size_t n=sorted.size();
+  if(size>UINT32_MAX || n>192 || fragments || n==0)return false;
+  size_t total=0;
+  for(size_t i=0;i<size;++i){
+   const auto& e=heap.leaves[i].stream->entry;
+   if(!e.block_count || e.block_count>65536-total)return false;
+   total+=e.block_count;
+  }
+  if(total<groups*n)return false;
+  constexpr size_t stack=192*stride_rows+8192+4*4096;
+  const auto cells=BlockPlan::depth*n*stride_rows;
+  if(!tile_charge.try_acquire(s->memory,sizeof(BlockPlan)+groups*n*sizeof(Column)+
+      cells*sizeof(Point)+groups*stack+total*sizeof(JobBlock)))return false;
+  plan.reset(new(std::nothrow) BlockPlan);
+  columns.reset(new(std::nothrow) Column[groups*n]);
+  tiles.reset(new(std::nothrow) Point[cells]);
+  if(plan)plan->jobs.reset(new(std::nothrow) JobBlock[total]);
+  if(!plan || !columns || !tiles || !plan->jobs){release_tiles();return false;}
+  auto* a=plan->jobs.get();
+  size_t p=0;
+  try{
+   for(size_t i=0;i<size;++i){
+    auto& st=*heap.leaves[i].stream;
+    const auto& e=st.entry;
+    IndexPageCursor cursor;
+    uint64_t points=0;
+    for(uint32_t j=0;j<e.block_count;++j){
+     auto m=st.segment->read_block_index(e.first_block+j,false,&cursor);
+     if(!m.count || m.count>stride_rows || m.first>m.last ||
+        m.first<e.low || m.last>e.high || (j && a[p-1].meta.last>=m.first))throw UnevenTimes{};
+     a[p++]={m,uint32_t(i),j};points+=m.count;
+    }
+    if(points!=e.count)throw UnevenTimes{};
+   }
+  }catch(const UnevenTimes&){release_tiles();return false;}
+   catch(const std::runtime_error&){release_tiles();return false;}
+  std::sort(a,a+total,[](const JobBlock& x,const JobBlock& y){
+   return x.meta.first<y.meta.first || (x.meta.first==y.meta.first && x.source<y.source);
+  });
+  for(size_t i=0;i<total;i+=n)
+   std::sort(a+i,a+std::min(i+n,total),[](const JobBlock& x,const JobBlock& y){
+    return x.source<y.source || (x.source==y.source && x.block<y.block);
+   });
+  plan->blocks=(total+n-1)/n;plan->total=total;plan->resume=start;
+  slots=BlockPlan::depth;tile_width=n;tile_rows=stride_rows;
+  start_tile(start);
+  return true;
+ }
+ // If complete time ranges are disjoint, let one worker finish each
+ // range. No producer hands its unmerged tail to the consumer.
+ bool try_ranges(int64_t start,size_t size){
+  if(!size || size>32*192 || fragments)return false;
+  const auto bottom=heap.leaves[0].stream->segment->window_id;
+  size_t lengths[32]={},counts[32]={},n=0,parts=0,cap=0;
+  for(size_t i=0;i<size;++i){
+   const auto& st=*heap.leaves[i].stream;
+   const auto p=uint64_t(st.segment->window_id)-uint64_t(bottom);
+   if(p>=32 || st.entry.low<start || st.entry.high>=end ||
+      window_id(st.entry.low,s->time_window_ticks)!=st.segment->window_id ||
+      window_id(st.entry.high,s->time_window_ticks)!=st.segment->window_id ||
+      st.entry.count>524288-lengths[p] || ++counts[p]>192)return false;
+   lengths[p]+=st.entry.count;
+   n=std::max(n,counts[p]);cap=std::max(cap,lengths[p]);
+   parts=std::max(parts,size_t(p+1));
+  }
+  if(parts<groups || uint64_t(s->time_window_ticks)>(UINT64_MAX>>8))return false;
+  for(size_t i=0;i<parts;++i)if(!counts[i])return false;
+  if(!tile_charge.try_acquire(s->memory,sizeof(BlockPlan)+groups*(n*sizeof(Column)+49152)
+       +4*cap*sizeof(Point)+size*sizeof(uint32_t)))return false;
+  plan.reset(new(std::nothrow) BlockPlan);
+  columns.reset(new(std::nothrow) Column[groups*n]);
+  tiles.reset(new(std::nothrow) Point[4*cap]);
+  if(!plan || !columns || !tiles){release_tiles();return false;}
+  plan->row.reset(new(std::nothrow) uint32_t[size]);
+  if(!plan->row){release_tiles();return false;}
+  plan->offset[0]=0;
+  for(size_t p=0;p<parts;++p){
+   plan->offset[p+1]=plan->offset[p]+counts[p];counts[p]=0;
+  }
+  for(size_t i=0;i<size;++i){
+   const auto p=uint64_t(heap.leaves[i].stream->segment->window_id)-uint64_t(bottom);
+   plan->row[plan->offset[p]+counts[p]++]=uint32_t(i);
+  }
+  plan->wide=cap;plan->blocks=parts;plan->resume=start;
+  slots=4;tile_width=n;tile_rows=stride_rows;
+  start_tile(start);
+  return true;
+ }
+ void order_range(size_t w,size_t p){
+  auto* dst=tiles.get()+(p%slots)*plan->wide;
+  const size_t n=plan->offset[p+1]-plan->offset[p];
+  uint64_t ids[192];
+  auto* cols=columns.get()+w*tile_width;
+  uint64_t key[385];
+  size_t count=0,pos[192];
+  int64_t low=end;
+  for(size_t i=0;i<n;++i){
+   auto& c=cols[i];c.source=plan->row[plan->offset[p]+i];ids[i]=heap.leaves[c.source].id;c.stop=c.source+1;c.pos=c.count=c.block=0;
+   const auto& st=*heap.leaves[c.source].stream;
+   key[2*i]=st.segment->file_id;key[2*i+1]=st.entry.first_block;
+   low=std::min(low,st.entry.low);pos[i]=count;count+=st.entry.count;
+  }
+  key[n*2]=2;
+  const size_t bytes=(n*2+1)*sizeof(uint64_t);
+  auto* cache=heap.leaves[p].stream->segment->page_cache;
+  order_tag(key,bytes/sizeof(uint64_t));
+  auto page=cache?cache->find_order(key,bytes,count):nullptr;
+  plan->lengths[p%slots]=count;
+  if(page){
+   for(size_t j=0;j<count;++j){
+    const auto i=page->data[bytes+j];auto& c=cols[i];
+    if(c.pos==c.count)refill_column(c);
+    const auto& v=c.scratch[c.pos++];
+    dst[j]={ids[i],v.t,v.v};
+   }
+   for(size_t i=0;i<n;++i)if(cols[i].source!=cols[i].stop || cols[i].pos!=cols[i].count)
+    fail("invalid range length");
+   return;
+  }
+  auto& scratch=plan->keys[w];
+  if(!scratch){
+   const auto words=3*plan->wide;
+   if(!plan->key_charge[w].try_acquire(s->memory,words*sizeof(uint64_t)))throw UnevenTimes{};
+   scratch.reset(new(std::nothrow) uint64_t[words]);
+   if(!scratch)throw UnevenTimes{};
+  }
+  auto* a=scratch.get();
+  auto* vals=a+2*count;
+  size_t j=0;
+  for(size_t i=0;i<n;++i){
+   auto& c=cols[i];
+   const auto& e=heap.leaves[c.source].stream->entry;
+   while(c.source!=c.stop){
+    refill_column(c);
+    if(c.count>count-j)fail("invalid range size");
+    for(size_t r=0;r<c.count;++r){
+     const auto& v=c.scratch[r];
+     if(v.t<e.low || v.t>e.high)fail("invalid range timestamp");
+     a[j]=((uint64_t(v.t)-uint64_t(low))<<8)|i;
+     std::memcpy(vals+j,&v.v,sizeof(double));++j;
+    }
+   }
+   if(j!=pos[i]+e.count)fail("invalid range count");
+  }
+  distribute<uint32_t>(a,a+count,count,0);
+  auto* order=reinterpret_cast<uint8_t*>(a+count);
+  for(j=0;j<count;++j){
+   const auto k=uint8_t(a[j]);order[j]=k;
+   double value;std::memcpy(&value,vals+pos[k]++,sizeof(double));
+   dst[j]={ids[k],int64_t(uint64_t(low)+(a[j]>>8)),value};
+  }
+  if(cache)cache->publish_order(key,bytes,order,count);
+ }
+ void produce_blocks(size_t worker){
+  auto& pool=*producers;
+  size_t part=0,first=0;
+  for(size_t seq=worker;seq<plan->blocks;seq+=groups){
+   {
+    std::unique_lock<std::mutex> lock(pool.mu);
+    pool.done.wait(lock,[&]{return seq<consumed+slots || pool.stopping || pool.error || seq>=failed_slot;});
+    if(pool.stopping || pool.error || seq>=failed_slot)return;
+   }
+   while(!plan->wide && !plan->jobs && seq-first>=heap.leaves[plan->first[0]+part].stream->entry.block_count){
+    first+=heap.leaves[plan->first[0]+part].stream->entry.block_count;
+    ++part;
+   }
+   try{if(plan->wide)order_range(worker,seq);else if(plan->jobs)order_job(worker,seq);else order_block(worker,seq,part,seq-first);}
+   catch(...){
+    std::lock_guard<std::mutex> lock(pool.mu);
+    if(seq<failed_slot){failed_slot=seq;decode_error=std::current_exception();}
+    pool.done.notify_all();return;
+   }
+   {
+    std::lock_guard<std::mutex> lock(pool.mu);
+    completed[worker]=seq+1;
+   }
+   pool.done.notify_all();
+  }
+ }
+ bool try_blocks(int64_t start,size_t size){
+  const size_t n=sorted.size();
+  if(size%n || !size)return false;
+  const auto parts=size/n;
+  size_t blocks=0;
+  for(size_t k=0;k<parts;++k){
+   const auto& e=heap.leaves[k].stream->entry;
+   if(e.count<stride_rows || e.block_count!=1+(e.count-1)/stride_rows)return false;
+   blocks+=e.block_count;
+   for(size_t i=0;i<n;++i){
+    const auto& h=heap.leaves[i*parts+k];
+    const auto& other=h.stream->entry;
+    if(h.id!=sorted[i] || other.count!=e.count || other.block_count!=e.block_count)return false;
+   }
+  }
+  if(blocks<groups)return false;
+  const size_t cells=BlockPlan::depth*n*stride_rows;
+  constexpr size_t scratch=sizeof(Point)*(512+192)+192*stride_rows+4*4096+512+
+      sizeof(int64_t)*(stride_rows*2+384)+11*sizeof(uint64_t);
+  if(!tile_charge.try_acquire(s->memory,sizeof(BlockPlan)+groups*n*sizeof(Column)+
+       cells*sizeof(Point)+groups*scratch))return false;
+  plan.reset(new(std::nothrow) BlockPlan);
+  columns.reset(new(std::nothrow) Column[groups*n]);
+  tiles.reset(new(std::nothrow) Point[cells]);
+  if(!plan || !columns || !tiles){release_tiles();return false;}
+  // Keep the speculative file set short while building new order pages.
+  // A hit permits the normal long lookahead; each block is still checked.
+  const auto* first=heap.leaves[0].stream;
+  auto* cache=first->segment->page_cache;
+  uint64_t key[384];
+  for(size_t i=0;i<n;++i){
+   const auto& st=*heap.leaves[i*parts].stream;
+   key[2*i]=st.segment->file_id;
+   key[2*i+1]=st.entry.first_block;
+  }
+  order_tag(key,n*2);
+  building_order=first->entry.block_count>=BlockPlan::depth || (cache && !cache->find_order(key,n*2*sizeof(uint64_t),n*stride_rows+1));
+  plan->blocks=blocks;plan->resume=start;
+  for(size_t i=0;i<n;++i)plan->first[i]=i*parts;
+  slots=BlockPlan::depth;tile_width=n;tile_rows=stride_rows;
+  start_tile(start);
+  return true;
+ }
  void produce(size_t worker){
+  if(plan){produce_blocks(worker);return;}
   // close() joins workers before releasing tiles or the segment snapshot.
   auto* pool=producers;
   const size_t begin=tile_width*worker/completed.size();
   const size_t stop=tile_width*(worker+1)/completed.size();
-  int64_t t=partition_start;
-  for(uint64_t seq=0;t<end;++seq){
+  if(merge_space && burst){
+   // Restart at the first unpublished slice. Never skip a tie at its start.
+   for(size_t i=begin;i<stop;++i){
+    auto& c=columns[i];
+    while(c.source<c.stop){
+     refill_burst(c);
+     while(c.pos<c.count && c.scratch[c.pos].t<partition_start)++c.pos;
+     if(c.pos<c.count)break;
+    }
+   }
+   for(uint64_t seq=0;;++seq){
+    {
+     std::unique_lock<std::mutex> lock(pool->mu);
+     pool->done.wait(lock,[&]{return pool->stopping || pool->error ||
+       seq-merge_space->released[worker]<slots;});
+     if(pool->stopping || pool->error)return;
+    }
+    const auto count=sort_burst(worker,begin,stop,seq%slots);
+    {
+     std::lock_guard<std::mutex> lock(pool->mu);
+     merge_space->lengths[seq%slots][worker]=count;
+     completed[worker]=seq+1;
+    }
+    pool->done.notify_all();
+    if(!count)return; // Empty final slot stays published until finish().
+   }
+  }
+  uint64_t row=0;
+  for(uint64_t seq=0;row<partition_rows;++seq){
    {
     std::unique_lock<std::mutex> lk(pool->mu);
     pool->done.wait(lk,[&]{return seq-consumed<slots || pool->stopping || pool->error || seq>=failed_slot;});
     if(pool->stopping || pool->error || seq>=failed_slot)return;
    }
-   const size_t rows=std::min<uint64_t>(tile_rows,uint64_t(end)-uint64_t(t));
+   const size_t rows=std::min<uint64_t>(tile_rows,partition_rows-row);
+   const auto t=time_at(row);
    const size_t output=(seq%slots)*tile_rows*tile_width;
    try{
-    for(size_t j=begin;j<stop;++j)load_column(j,output,t,rows);
+    if(merge_space)sort_slice(worker,begin,stop,seq%slots,t,
+        row+rows==partition_rows?end:time_at(row+rows));
+    else if(present)load_sparse(worker,begin,stop,output,t,rows);
+    else for(size_t j=begin;j<stop;++j)load_column(j,output,t,rows,seq<slots);
    }catch(...){
     // A failure discovered ahead of the reader must not hide prior slots.
     std::lock_guard<std::mutex> lk(pool->mu);
@@ -800,7 +1812,7 @@ class ScanImpl final:public ScanCursor {
     pool->done.notify_all();
     return;
    }
-   t+=int64_t(rows);
+   row+=rows;
    {
     std::lock_guard<std::mutex> lk(pool->mu);
     completed[worker]=seq+1;
@@ -808,7 +1820,9 @@ class ScanImpl final:public ScanCursor {
    pool->done.notify_all();
   }
  }
- void start_tile(int64_t t){
+ void start_tile(int64_t t,uint64_t step=1){
+  tile_step=step;
+  partition_rows=1+(uint64_t(end)-uint64_t(t)-1)/step;
   partition_start=t;
   failed_slot=UINT64_MAX;
   decode_error=nullptr;
@@ -819,23 +1833,177 @@ class ScanImpl final:public ScanCursor {
   team->tiled=this;
   team->start(completed.size());
  }
- void rotate_tile(){
+#if defined(__GNUC__) || defined(__clang__)
+ __attribute__((noinline))
+#endif
+ void gather_sparse(size_t offset,size_t rows){
+   auto* out=tiles.get();
+   const auto* mask=present.get()+offset/tile_width*completed.size();
+   const auto first=time_at(ordinal*tile_rows);
+   for(size_t r=0;r<rows;++r){
+    for(size_t w=0;w<completed.size();++w){
+     const size_t base=tile_width*w/completed.size();
+     for(auto bits=mask[w*tile_rows+r];bits;bits&=bits-1){
+      const size_t i=base+__builtin_ctzll(bits);
+      *out++={sorted[i],first+int64_t(r),values[offset+i*tile_rows+r]};
+     }
+    }
+   }
+   tile_row=tiles.get();
+   tile_limit=out;
+   if(skip_first && tile_row!=out){++tile_row;skip_first=false;}
+ }
+ bool rotate_tile(){
+  do{
+   if(!rotate_one())return false;
+   if((!present && !merge_space && !plan) || tile_row!=tile_limit)return true;
+  }while(tile_pending);
+  return false;
+ }
+ // Blocks can overlap at both ends. Copy long ordered runs directly,
+ // and compare interleaved points in the same loop with the full tie key.
+ static Point* join_edges(const Point* a,const Point* ae,const Point* b,const Point* be,Point* out){
+  while(a!=ae && b!=be){
+   if(ae-a>=16 && earlier(a[15],*b)){
+    std::copy_n(a,16,out);a+=16;out+=16;
+   }else if(be-b>=16 && earlier(b[15],*a)){
+    std::copy_n(b,16,out);b+=16;out+=16;
+   }else{
+    auto k=std::min<std::ptrdiff_t>({ae-a,be-b,16});
+    do{
+     const bool right=(b->timestamp<a->timestamp) |
+      ((b->timestamp==a->timestamp)&(b->series_id<a->series_id));
+     *out++=right?*b:*a;
+     b+=right;a+=!right;
+    }while(--k);
+   }
+  }
+  return std::copy(b,be,std::copy(a,ae,out));
+ }
+ bool rotate_one(){
+  if(merge_space && burst)return merge_burst();
+  size_t hold=0;
   auto& pool=*team;
   {
    std::unique_lock<std::mutex> lk(pool.mu);
    consumed=ordinal;
    pool.done.notify_all();
+   // Before exposing a run check the next run's minimum. Per-series
+   // blocks are ordered, so no later block can precede that minimum.
+   const bool peek=plan && !plan->wide && ordinal+1<plan->blocks;
    pool.done.wait(lk,[&]{
+    if(plan)return pool.error || ordinal+peek>=failed_slot ||
+     (completed[ordinal%groups]>ordinal && (!peek || completed[(ordinal+1)%groups]>ordinal+1));
     return pool.error || ordinal>=failed_slot ||
            *std::min_element(completed.begin(),completed.end())>ordinal;
    });
    if(pool.error)std::rethrow_exception(pool.error);
-   if(ordinal>=failed_slot)std::rethrow_exception(decode_error);
+   if(peek && ordinal<failed_slot){
+    const size_t cap=tile_width*stride_rows;
+    bool retry=ordinal+1>=failed_slot;
+    if(!retry){
+     const auto cutoff=tiles[((ordinal+1)%slots)*cap].timestamp;
+     auto suffix=[&](const Point* a,size_t n)->size_t{
+      if(!n || a[n-1].timestamp<cutoff)return 0;
+      return a+n-std::lower_bound(a,a+n,cutoff,[](const Point& v,int64_t t){return v.timestamp<t;});
+     };
+     hold=suffix(tiles.get()+(ordinal%slots)*cap,plan->lengths[ordinal%slots])
+          +suffix(plan->tail,plan->pending);
+     if(hold && !plan->edge && plan->edge_charge.try_acquire(s->memory,2*BlockPlan::bank_blocks*cap*sizeof(Point)))
+      plan->edge.reset(new(std::nothrow) Point[2*BlockPlan::bank_blocks*cap]);
+     retry=hold && (!plan->edge || hold>BlockPlan::carry_blocks*cap);
+    }
+    if(retry){failed_slot=ordinal;decode_error=std::make_exception_ptr(UnevenTimes{});}
+   }
+   if(ordinal>=failed_slot){
+    try{std::rethrow_exception(decode_error);}
+    catch(const UnevenTimes&){
+     lk.unlock();
+     // Stop all readers before discarding speculative buffers. Earlier
+     // tiles are verified; resume after the last published timestamp,
+     // including any unexpected points before the predicted next row.
+     const auto resume=plan?plan->resume:merge_space?time_at(ordinal*tile_rows):ordinal?time_at(ordinal*tile_rows-1)+1:partition_start;
+     if(merge_space){
+      // Every worker stops at failed_slot. Join this job before rewinding
+      // any column. Earlier slices are already visible and must not repeat.
+      pool.finish();
+      burst=true;
+      size_t first=0;
+      for(size_t i=0;i<tile_width;++i){
+       auto& c=columns[i];
+       c.source=first;first=c.stop;
+       c.block=c.pos=c.count=0;
+      }
+      start_tile(resume);
+      return rotate_tile();
+     }
+     const bool discard_first=skip_first;
+     skip_first=false;
+     team.reset();
+     team_charge=MemoryCharge{};
+     // If validation failed before publication, retry the original
+     // time-slice merge. A clipped suffix uses the regular tree.
+     const bool retry=plan && ordinal==0;
+     if(plan)crossed_rows=true;
+     team_disabled=!retry;
+     auto pinned=std::move(segments);
+     reset_partition();
+     lease->reserve_memory(pinned.capacity()*sizeof(SegmentRef));
+     segments=std::move(pinned);
+     open_sources(resume,false,false);
+     if(tile_pending){
+      skip_first=discard_first;
+      return rotate_tile();
+     }
+     if(discard_first){
+      Point ignored;
+      if(!next_plain(ignored))fail("missing first scan point");
+     }
+     return false;
+    }
+   }
   }
-  const auto left=uint64_t(end)-uint64_t(partition_start)-ordinal*tile_rows;
+  if(plan){
+   tile_row=tiles.get()+(ordinal%slots)*(plan->wide?plan->wide:tile_width*stride_rows);
+   tile_limit=tile_row+plan->lengths[ordinal%slots];
+   // The next block minimum bounds all future blocks in each series.
+   // Keep equal timestamps together until their ID order is known.
+   if(plan->pending || hold){
+    // Alternate disjoint banks so the next merge never overwrites a live tail.
+    auto* merged=plan->edge.get()+(plan->flip?BlockPlan::bank_blocks*tile_width*stride_rows:0);
+    plan->flip=!plan->flip;
+    if(plan->pending){
+     tile_limit=join_edges(plan->tail,plan->tail+plan->pending,
+                           tile_row,tile_limit,merged);
+     tile_row=merged;
+     tile_limit-=hold;
+     plan->tail=tile_limit;
+    }else{
+     tile_limit-=hold;
+     std::copy_n(tile_limit,hold,merged);
+     plan->tail=merged;
+    }
+   }
+   plan->pending=hold;
+   // Trim only the visible slice. The retained suffix remains intact.
+   if(tile_row<tile_limit && tile_row->timestamp<partition_start)
+    tile_row=std::lower_bound(tile_row,tile_limit,partition_start,[](const Point& p,int64_t t){return p.timestamp<t;});
+   if(tile_row<tile_limit && tile_limit[-1].timestamp>=end)
+    tile_limit=std::lower_bound(tile_row,tile_limit,end,[](const Point& p,int64_t t){return p.timestamp<t;});
+   if(tile_row!=tile_limit){
+    plan->resume=tile_limit[-1].timestamp+1;
+    if(skip_first){++tile_row;skip_first=false;}
+   }
+   if(++ordinal==plan->blocks){pool.finish();pool.tiled=nullptr;tile_pending=false;}
+   return true;
+  }
+  const auto left=partition_rows-ordinal*tile_rows;
   const size_t offset=(ordinal%slots)*tile_rows*tile_width;
   const size_t rows=std::min<uint64_t>(left,tile_rows);
-  if(values){
+  if(merge_space)merge_slice(ordinal%slots);
+  else if(present){
+   gather_sparse(offset,rows);
+  }else if(values){
    current_values=values.get()+offset;
    remaining=rows;
    column=0;
@@ -851,6 +2019,7 @@ class ScanImpl final:public ScanCursor {
    pool.tiled=nullptr;
    tile_pending=false;
   }
+  return true;
  }
  void emit_tile(Point& out){
   if(!remaining){out=*tile_row++;return;}
@@ -861,6 +2030,75 @@ class ScanImpl final:public ScanCursor {
    --remaining;
    current_values+=tile_width;
   }
+ }
+ bool try_sparse_tiles(int64_t start,size_t size){
+  const size_t n=sorted.size();
+  if(prefer_values || n>64*completed.size())return false;
+  bool clipped=false;
+  // Use a bounded grid only when the work per point stays bounded.
+  // Long spans use bounded runs. Overlaps and clipped fragments use the tree.
+  const auto span=uint64_t(end)-uint64_t(start);
+  size_t j=0;
+  __int128 points=0;
+  for(auto id:sorted){
+   int64_t lower=std::numeric_limits<int64_t>::min();
+   while(j<size && heap.leaves[j].id==id){
+    const auto& e=heap.leaves[j++].stream->entry;
+    if(!e.count || e.low<lower || e.high==std::numeric_limits<int64_t>::max())return false;
+    clipped|=e.low<start || e.high>=end;
+    lower=e.high+1;
+    points+=e.count;
+   }
+  }
+  if(j!=size || !points || !ensure_team())return false;
+  if(clipped)return !crossed_rows && try_blocks(start,size);
+  if(points*8<__int128(span)*n){
+   if(!crossed_rows && (try_blocks(start,size) || try_ranges(start,size) || try_jobs(start,size)))return true;
+   constexpr size_t rows=64,depth=4;
+   const size_t cells=2*n*rows;
+   const uint64_t intervals=uint64_t(points/n);
+   if(intervals<rows || !tile_charge.try_acquire(s->memory,
+     sizeof(MergeSpace)+n*sizeof(Column)+(depth+2)*cells*sizeof(Point)))return false;
+   merge_space.reset(new(std::nothrow) MergeSpace);
+   columns.reset(new(std::nothrow) Column[n]);
+   tiles.reset(new(std::nothrow) Point[cells]);
+   if(merge_space){
+    merge_space->runs.reset(new(std::nothrow) Point[depth*cells]);
+    merge_space->work.reset(new(std::nothrow) Point[cells]);
+   }
+   if(!merge_space || !columns || !tiles || !merge_space->runs || !merge_space->work){
+    release_tiles();return false;
+   }
+   slots=depth;tile_rows=rows;tile_width=n;
+   j=0;
+   for(size_t i=0;i<n;++i){
+    auto& c=columns[i];c.source=j;
+    while(j<size && heap.leaves[j].id==sorted[i])++j;
+    c.stop=j;c.pos=c.count=c.block=0;
+   }
+   start_tile(start,1+(span-1)/intervals);
+   return true;
+  }
+  constexpr size_t rows=Segment::block_points;
+  constexpr size_t depth=4;
+  const auto cells=n*rows;
+  const auto words=depth*rows*completed.size();
+  if(!tile_charge.try_acquire(s->memory,n*sizeof(Column)+cells*sizeof(Point)+
+     depth*cells*sizeof(double)+words*sizeof(uint64_t)))return false;
+  columns.reset(new(std::nothrow) Column[n]);
+  tiles.reset(new(std::nothrow) Point[cells]);
+  values.reset(new(std::nothrow) double[depth*cells]);
+  present.reset(new(std::nothrow) uint64_t[words]);
+  if(!columns || !tiles || !values || !present){release_tiles();return false;}
+  slots=depth;tile_rows=rows;tile_width=n;
+  j=0;
+  for(size_t i=0;i<n;++i){
+   auto& c=columns[i];c.source=j;
+   while(j<size && heap.leaves[j].id==sorted[i])++j;
+   c.stop=j;c.pos=c.count=c.block=0;
+  }
+  start_tile(start);
+  return true;
  }
  bool try_tiles(int64_t start,bool resume=false){
   const size_t n=sorted.size();
@@ -875,15 +2113,23 @@ class ScanImpl final:public ScanCursor {
   });
   // Validate coverage before allocating or submitting any work. On a
   // gap, overlap, missing ID or clipped edge, finalize the normal tree.
+  if(!size)return false;
+  const auto& first=v[0].stream->entry;
+  const auto span=uint64_t(first.high)-uint64_t(first.low);
+  const uint64_t step=first.count>1?span/(first.count-1):1;
+  // Value-only batches imply unit timestamps. Keep their old path.
+  if(!step || (step!=1 && prefer_values))return false;
   size_t j=0;
   for(size_t i=0;i<n;++i){
-   int64_t t=start;
+   __int128 t=start;
    while(j<size && v[j].id==sorted[i]){
     const auto& e=v[j++].stream->entry;
-    if(e.low!=t || e.high>=end || uint64_t(e.high)-uint64_t(t)+1!=e.count)return false;
-    t=e.high+1;
+    if(e.low!=t || e.high>=end || !e.count ||
+       (uint64_t(e.high)-uint64_t(e.low))/step!=e.count-1 ||
+       (uint64_t(e.high)-uint64_t(e.low))%step!=0)return try_sparse_tiles(start,size);
+    t=__int128(e.high)+step;
    }
-   if(t!=end)return false;
+   if(t<end)return try_sparse_tiles(start,size);
   }
   if(j!=size || !ensure_team())return false;
   if(!allocate_tiles(n))return false;
@@ -895,7 +2141,7 @@ class ScanImpl final:public ScanCursor {
    c.stop=j;
    c.pos=c.count=c.block=0;
   }
-  start_tile(start);
+  start_tile(start,step);
   return true;
  }
  bool allocate_tiles(size_t n,size_t point_rows=Segment::block_points){
@@ -1034,7 +2280,7 @@ class ScanImpl final:public ScanCursor {
   tile_pending=false;
   tile_limit=tile_row=nullptr;
   producers=nullptr;
-  remaining=column=0;current_values=nullptr;values.reset();
+  remaining=column=0;current_values=nullptr;values.reset();present.reset();merge_space.reset();plan.reset();
   columns.reset();tiles.reset();tile_charge=MemoryCharge{};
  }
  void prefetch_round(){
@@ -1183,10 +2429,10 @@ class ScanImpl final:public ScanCursor {
   });
 #endif
   if constexpr(AggregateOrder && Counting){
-   if((op==Operation::Max || op==Operation::Min) && !sorted.empty() &&
+   if((op==Operation::Max || op==Operation::Min || op==Operation::Count) && !sorted.empty() &&
       aggregate_window>=int64_t(Segment::block_points)){
     // A dense range would have more bucket boundaries than cache slots.
-    split_extrema=bucket_for(end-1)>=s->segment_block_cache.capacity_blocks()/sorted.size();
+    split_summary=bucket_for(end-1)>=s->segment_block_cache.capacity_blocks()/sorted.size();
    }
   }
   pinned_windows.acquire(s->memory,windows.capacity()*sizeof(WindowRef));
@@ -1195,7 +2441,157 @@ class ScanImpl final:public ScanCursor {
  }
 
  private:
+#if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN) && defined(TSDB_STREAM_SCAN_INDEX)
+ // One complete storage window owns every (bucket,series) assigned
+ // to it. Reject clipped, overlapping or partially visible sources.
+ struct SparseWindow {
+  struct Input {const Segment* seg=nullptr;SegmentEntry e;};
+  MemoryCharge charge;
+  std::unique_ptr<Input[]> input;
+  std::unique_ptr<AggregateResult[]> rows;
+  size_t windows=0,buckets=0,width=0,begin=0,take=0,read=0,last=0;
+  static constexpr size_t batch=8,chunk=8;
+ };
+ std::unique_ptr<SparseWindow> sparse;
+ bool prepare_sparse(int64_t start){
+  const size_t n=sorted.size();
+  const auto width=s->time_window_ticks;
+  if(team_disabled || n<8 || n>IndexPageCache::pack_limit || start!=aggregate_start ||
+     !aggregate_window || width%aggregate_window || width/aggregate_window>16 ||
+     start%width || end%width || windows.size()<SparseWindow::batch ||
+     windows.size()>s->max_active_query_heads/n)return false;
+  const size_t buckets=width/aggregate_window,parts=windows.size();
+  if((__int128(end)-start)/width!=parts)return false;
+  const size_t cells=n*parts;
+  if(cells>1048576 || cells*2<s->segment_block_cache.capacity_blocks())return false;
+  auto state=std::unique_ptr<SparseWindow>(new(std::nothrow) SparseWindow);
+  const auto capacity=n*buckets*SparseWindow::batch;
+  using Input=typename SparseWindow::Input;
+  if(!state || !state->charge.try_acquire(s->memory,sizeof(SparseWindow)+cells*sizeof(Input)
+     +capacity*sizeof(AggregateResult)+4*32768))return false;
+  state->input.reset(new(std::nothrow) Input[cells]);
+  if(!state->input)return false;
+  size_t hits=0;
+  const auto first=window_id(start,width);
+  for(const auto& ref:segments){
+   const auto& seg=*ref.segment;
+   if(!seg.series_count)continue;
+   const uint64_t part=uint64_t(seg.window_id)-uint64_t(first);
+   if(part>=parts || seg.max_version>view || seg.block_entry_bytes!=Segment::summary_row)return false;
+   std::array<SegmentEntry,IndexPageCache::pack_limit> entries{};
+   if(!seg.page_cache || !seg.page_cache->find_pack(seg.file_id,sorted,entries.data())){
+    IndexPageCursor cursor;cursor.sparse=true;cursor.pack_probe=true;
+    visit_bounded(seg,cursor,[&](size_t i,const SegmentEntry& e){entries[i]=e;});
+   }
+   for(size_t i=0;i<n;++i){
+    const auto& e=entries[i];
+    if(!e.count)continue;
+    auto& dest=state->input[part*n+i];
+    if(dest.seg || !e.block_count || e.block_count>4 || e.first_block>seg.block_count ||
+       e.block_count>seg.block_count-e.first_block || e.low<start || e.high>=end ||
+       window_id(e.low,width)!=seg.window_id || window_id(e.high,width)!=seg.window_id)return false;
+    dest={&seg,e};++hits;
+   }
+  }
+  if(!hits)return false;
+  state->rows.reset(new(std::nothrow) AggregateResult[capacity]);
+  if(!state->rows || !ensure_team())return false;
+  lease->reserve_packed_heads(hits);
+  state->windows=parts;state->buckets=buckets;state->width=n;
+  sparse=std::move(state);team->reducing=this;
+  return true;
+ }
+ void reduce_group(size_t job){
+  auto& q=*sparse;
+  const size_t first=job*SparseWindow::chunk;
+  std::array<Item,Segment::block_points> items;
+  Segment::BlockRun run;
+  const bool sum=operation==Operation::Sum || operation==Operation::Avg;
+  for(size_t k=first;k<std::min(first+SparseWindow::chunk,q.take*q.width);++k){
+   const auto part=k/q.width,i=k%q.width;
+   const auto& input=q.input[q.begin*q.width+k];
+   auto* rows=q.rows.get()+part*q.width*q.buckets+i;
+   for(size_t b=0;b<q.buckets;++b)rows[b*q.width].count=0;
+   if(!input.seg)continue;
+   const auto& seg=*input.seg;
+   const auto& e=input.e;
+   const auto low=int64_t(__int128(aggregate_start)+__int128(q.begin+part)*s->time_window_ticks);
+   const size_t bytes=e.block_count*Segment::summary_row;
+   if(read_at(seg,run.data.data(),bytes,off_t(seg.block_offset+e.first_block*Segment::summary_row))!=bytes)
+    fail("truncated sparse aggregate index");
+   if(seg.page_cache)seg.page_cache->record_run_read();
+   run.first=e.first_block;run.file=seg.file_id;run.rows=e.block_count;run.valid=0;
+   uint64_t total=0;
+   int64_t last=low;
+   for(size_t j=0;j<e.block_count;++j){
+    auto m=seg.parse_block_index(run.data.data()+j*Segment::summary_row);
+    if(!m.count || m.count>Segment::block_points || m.first<e.low || (!j && m.first!=e.low) ||
+       m.last>e.high || m.last<m.first || (j && m.first<=last) || m.max_version>view)
+      fail("invalid sparse aggregate block");
+    total+=m.count;last=m.last;
+    size_t b=(uint64_t(m.first)-uint64_t(low))/uint64_t(aggregate_window);
+    int64_t bound=int64_t(__int128(low)+__int128(b+1)*aggregate_window);
+    auto add=[&](double v,size_t count){
+     auto& row=rows[b*q.width];
+     if(!row.count)row={sorted[i],bound-aggregate_window,bound,count,v};
+     else{
+      row.count+=count;
+      if(sum)row.value+=v;
+      else if(operation!=Operation::Count)row.value=extreme_value(row.value,v,operation==Operation::Min);
+     }
+    };
+    if(!sum && m.last<bound){
+     add(operation==Operation::Count?m.first_value:operation==Operation::Min?m.minimum:m.maximum,m.count);
+     continue;
+    }
+    const size_t len=seg.read_run_block(e,j,items,run,true);
+    if(len!=m.count || items[0].t!=m.first || items[len-1].t!=m.last)fail("invalid sparse aggregate payload");
+    for(size_t p=0;p<len;){
+     while(items[p].t>=bound){++b;bound+=aggregate_window;}
+     const auto a=p++;
+     while(p<len && items[p].t<bound)++p;
+     if(operation==Operation::Count){add(items[a].v,p-a);continue;}
+     add(items[a].v,1);
+     auto& row=rows[b*q.width];
+     if(sum){
+      for(size_t r=a+1;r<p;++r)row.value+=items[r].v;
+     }else{
+      for(size_t r=a+1;r<p;++r)row.value=extreme_value(row.value,items[r].v,operation==Operation::Min);
+     }
+     row.count+=p-a-1;
+    }
+   }
+   if(total!=e.count || last!=e.high)fail("invalid sparse series count");
+  }
+ }
+ bool sparse_next(AggregateResult& out){
+  auto& q=*sparse;
+  if(!test_pause_used){test_pause_used=true;pause_query_for_test("next");}
+  for(;;){
+   while(q.read<q.last){
+    const auto& r=q.rows[q.read++];
+    if(!r.count)continue;
+    out=r;
+    if(operation==Operation::Avg)out.value/=double(out.count);
+    if(q.read==q.last && q.begin+q.take==q.windows)close();
+    return true;
+   }
+   q.begin+=q.take;
+   if(q.begin==q.windows){close();return false;}
+   q.take=std::min(SparseWindow::batch,q.windows-q.begin);
+   q.last=q.take*q.width*q.buckets;q.read=0;
+   team->run((q.take*q.width+SparseWindow::chunk-1)/SparseWindow::chunk);
+   while(q.last && !q.rows[q.last-1].count)--q.last;
+  }
+ }
+#endif
  void reset_partition(){
+
+#ifdef TSDB_STREAM_SCAN_INDEX
+  aggregate_run.reset();
+  aggregate_charge=MemoryCharge{};
+  found_index_run=false;
+#endif
 #if defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN)
 #ifdef TSDB_PARALLEL_DECODE
   release_tiles();
@@ -1226,7 +2622,7 @@ class ScanImpl final:public ScanCursor {
    if(!first_open && team && !prefer_values && !span_failed && windows.size()-window_pos>=2 &&
       std::none_of(memory.begin(),memory.end(),[](const auto& m){return m->points.load(std::memory_order_relaxed)!=0;})){
     const size_t first=window_pos;
-    const size_t limit=first+std::min<size_t>(32,windows.size()-first);
+    const size_t limit=first+std::min<size_t>(building_order?BlockPlan::depth:32,windows.size()-first);
     try{
      if(open_range(start,false,limit,true)){
       for(size_t i=first;i<limit;++i)windows[i].reset();
@@ -1262,6 +2658,10 @@ class ScanImpl final:public ScanCursor {
    segments.insert(segments.end(),window->files.begin(),window->files.end());
    if(!speculative)window.reset();
   }
+  return open_sources(start,first_open,speculative);
+ }
+ bool open_sources(int64_t start,bool first_open,bool speculative){
+  const size_t files=segments.size();
   if constexpr (AggregateOrder) {
    // Wide aggregates can pin more leading blocks than the shared cache
    // holds. Charge short streams only for the items they actually use.
@@ -1283,6 +2683,11 @@ class ScanImpl final:public ScanCursor {
    fault("query_after_memory_capture");
 #endif
   }
+#if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN) && defined(TSDB_STREAM_SCAN_INDEX)
+  if constexpr(AggregateOrder && Counting){
+   if(prepare_sparse(start)){initializing=false;return true;}
+  }
+#endif
 #if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN)
   if constexpr(!AggregateOrder && !Counting){
    if(speculative && try_packed_tiles(start))return true;
@@ -1304,17 +2709,55 @@ class ScanImpl final:public ScanCursor {
    // A series entry's high watermark is its last timestamp (or its historical
    // high for an empty, fully expired entry), so these sources cannot match.
    if(!e.count||e.high<start||e.low>=end)return;
-   if(speculative && (e.low<start || e.high>=end || e.block_count<2 || segment.max_version>view)){
+   if(speculative && segment.max_version>view){
     eligible=false;
     return;
+   }
+   // A large scan can also use aligned runs in clipped boundary windows.
+   if constexpr(!AggregateOrder && !Counting){
+    if((e.low<start || e.high>=end) && windows.size()>1 && e.block_count>=3)
+     covered_blocks+=e.block_count;
    }
    // Count only fully covered blocks for operations that need every value.
    // Keep short streams in the LRU: there is no reusable interior pair.
    if(e.low>=start && e.high<end && e.count/Segment::block_points>=3 &&
       (!AggregateOrder || operation==Operation::Sum || operation==Operation::Avg))
     covered_blocks+=e.count/Segment::block_points;
+#if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN)
+   // Many short, fully covered windows can exceed the block cache too.
+   // Count a full leading block for regular and jittered long spans.
+   if constexpr(!AggregateOrder && !Counting){
+    if(e.low>=start && e.high<end && e.count>Segment::block_points &&
+       e.count<3*Segment::block_points && uint64_t(e.high)-uint64_t(e.low)>e.count-1 &&
+       ((uint64_t(e.high)-uint64_t(e.low))%(e.count-1)==0 ||
+         (uint64_t(e.high)-uint64_t(e.low))/e.count>=8))
+     covered_blocks+=e.block_count;
+   }
+#endif
    if constexpr(AggregateOrder&&Counting){
     if(e.low>=start){
+#ifdef TSDB_STREAM_SCAN_INDEX
+     // The series index provides a validated ordering key. Postpone the
+     // payload until this source actually leads a floating-point bucket.
+     if((operation==Operation::Sum || operation==Operation::Avg) &&
+        aggregate_window>=int64_t(2*Segment::block_points) &&
+        e.high<end && e.block_count>=3 && segment.max_version<=view &&
+        segment.block_entry_bytes==Segment::summary_row && sparse_lookup(segment)){
+      lease->reserve_head(128+sizeof(DiskStream));
+      auto& stream=disk_streams.emplace_back();
+      stream.segment=&segment;
+      stream.entry=e;
+      stream.sparse_index=true;
+      // Only probe for a run. On a miss, leave ordinary index I/O to
+      // the first use of this source, just like the payload read.
+      if(!found_index_run && segment.page_cache){
+       uint8_t bytes[Segment::summary_row];
+       found_index_run=segment.page_cache->copy_run(segment.file_id,e.first_block,0,bytes,sizeof bytes);
+      }
+      push({Item{e.low,0,0},id,UINT64_MAX,source,&stream});
+      return;
+     }
+#endif
      add_disk(source,id,0,nullptr,0,{},entry);
      return;
     }
@@ -1325,7 +2768,10 @@ class ScanImpl final:public ScanCursor {
 #ifdef TSDB_BATCH_SCAN
       segment.window_id>first_window;
 #else
-      (!first_open || e.low>earliest_end) && e.low>=start && e.high<end && e.block_count>1 &&
+      (!first_open || e.low>earliest_end ||
+       (!team_disabled && windows.size()>1 && sorted.size()>=8 &&
+        sorted.size()<=DecodeTeam::capacity && sparse_lookup(segment))) &&
+      e.low>=start && e.high<end && e.block_count>1 &&
       segment.max_version<=view;
 #endif
     if(defer_first){
@@ -1366,7 +2812,9 @@ class ScanImpl final:public ScanCursor {
    IndexPageCursor cursor;
    uint64_t next=0;
    cursor.sparse=sparse_lookup(seg);
-   bool bounded=cursor.sparse;
+   const bool scattered=sorted.size()>=8 && seg.series_count>IndexPage::size/series_entry_bytes &&
+    (sorted.back()-sorted.front())/sorted.size()>=IndexPage::size/sparse_block_bytes;
+   bool bounded=cursor.sparse || scattered;
 #ifdef TSDB_BATCH_INDEX
    if constexpr(!AggregateOrder && !Counting)bounded=sorted.size()>1 && seg.series_count;
 #endif
@@ -1374,12 +2822,26 @@ class ScanImpl final:public ScanCursor {
     // Copy out of the shared cache before opening a stream. Activation
     // may itself need the index cache and must never hold its lock.
     std::array<SegmentEntry,IndexPageCache::pack_limit> entries{};
-    const bool packed=(speculative || (AggregateOrder && Counting)) && cursor.sparse && sorted.size()<=entries.size() && seg.page_cache;
+    bool reuse_pack=speculative || (AggregateOrder && Counting);
+#if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN)
+    // The initial window opens before the parallel scan team exists.
+    // Reuse its series locations too, without opening any future window.
+    if constexpr(!AggregateOrder && !Counting)
+     reuse_pack|=(first_open || span_failed) && !team_disabled && windows.size()>1 && sorted.size()>=8;
+#endif
+    const bool packed=reuse_pack && (cursor.sparse || scattered) && sorted.size()<=entries.size() && seg.page_cache;
     if(packed && seg.page_cache->find_pack(seg.file_id,sorted,entries.data())){
      for(size_t i=0;i<sorted.size();++i)
       if(entries[i].count)activate(sorted[i],source,&entries[i]);
      continue;
     }
+#if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN)
+    // As for subsequent partitions, cache the whole lookup by ID set.
+    // Avoid inserting a second copy of each sparse entry on a pack miss.
+    if constexpr(!AggregateOrder && !Counting)
+     cursor.pack_probe=packed && (first_open || speculative || span_failed);
+#endif
+    if(packed && scattered)cursor.sparse=true;
     visit_bounded(seg,cursor,[&](size_t i,const SegmentEntry& entry){
      activate(sorted[i],source,&entry);
      if(packed)entries[i]=entry;
@@ -1398,11 +2860,22 @@ class ScanImpl final:public ScanCursor {
   // Estimate without multiplying: a stream can overflow the cache across partitions.
   const size_t partitions=AggregateOrder?1:std::max<size_t>(1,windows.size());
   stream_large_scan=capacity && covered_blocks>capacity/partitions;
+#ifdef TSDB_STREAM_SCAN_INDEX
+  if constexpr(AggregateOrder&&Counting){
+   // Avoid probing for full runs on aggregate-only workloads where the
+   // initial block lookups found only ordinary index pages.
+   if(found_index_run && stream_large_scan && (operation==Operation::Sum || operation==Operation::Avg) &&
+      aggregate_window>=int64_t(2*Segment::block_points) &&
+      aggregate_charge.try_acquire(s->memory,sizeof(AggregateRun)))
+    aggregate_run.reset(new AggregateRun);
+  }
+#endif
 #if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN)
   if constexpr(!AggregateOrder && !Counting){
    probe_first=!team_disabled && first_open && stream_large_scan && sorted.size()>=8 &&
                sorted.size()<=DecodeTeam::capacity && !heap.leaves.empty();
    initial_time=start;
+
    if(!team_disabled && eligible && !first_open && test_pause_used && try_tiles(start))return true;
   }
 #endif
@@ -1479,6 +2952,9 @@ class ScanImpl final:public ScanCursor {
   static_assert(Counting&&AggregateOrder,"count requires bucket order");
   if(closed)return false;
   try{
+#if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN) && defined(TSDB_STREAM_SCAN_INDEX)
+   if(sparse)return sparse_next(out);
+#endif
    if(!have_current){if(heap.empty()){close();return false;}current=heap.top();heap.pop();have_current=true;}
    const uint64_t row_bucket=current.bucket,row_id=current.id;
    const __int128 bs=__int128(aggregate_start)+__int128(row_bucket)*aggregate_window;
@@ -1494,6 +2970,12 @@ class ScanImpl final:public ScanCursor {
    do{
     if(current.source<segments.size()&&!test_pause_used){test_pause_used=true;pause_query_for_test("next");}
     auto* stream=current.stream;
+    if(stream && current.index==UINT64_MAX){
+     current.index=0;
+     current.item=read_disk(*stream,0);
+     if(current.item.t!=stream->entry.low || current.item.version>view)
+      fail("invalid deferred aggregate head");
+    }
     const uint64_t run=stream&&stream->summarized?stream->summarized:1;
     consume(current.item.v,run);
     current.index+=run-1;
@@ -1546,6 +3028,9 @@ class ScanImpl final:public ScanCursor {
 #if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS)
   team.reset();
   team_charge=MemoryCharge{};
+#endif
+#if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN) && defined(TSDB_STREAM_SCAN_INDEX)
+  if constexpr(AggregateOrder && Counting)sparse.reset();
 #endif
   reset_partition();
   std::vector<WindowRef>().swap(windows);
@@ -1655,7 +3140,16 @@ bool ScanCursor::next_batch(ScanBatch& batch){
  return n!=0;
 }
 
-std::unique_ptr<ScanCursor> DB::scan(const std::vector<uint64_t>& ids,int64_t start,int64_t end) {if(start>end) fail("invalid range");auto ticket=std::make_shared<QueryLease>(state_,ids.size());return std::make_unique<ScanImpl<false>>(state_,std::move(ticket),ids,start,end);}
+#if defined(__GNUC__) || defined(__clang__)
+// Keep a linkable copy of the now-inline factory for clients compiled
+// with the previous header, even if no library code calls DB::scan.
+[[gnu::used]] static constexpr auto scan_entry = &DB::scan;
+#endif
+ScanCursor* DB::make_scan(const std::vector<uint64_t>& ids,int64_t start,int64_t end) {
+ if(start>end)fail("invalid range");
+ auto ticket=std::make_shared<QueryLease>(state_,ids.size());
+ return new ScanImpl<false>(state_,std::move(ticket),ids,start,end);
+}
 std::unique_ptr<AggregateCursor> DB::aggregate(const std::vector<uint64_t>& ids,int64_t start,int64_t end,int64_t window,Operation op) {if(start>end)fail("invalid range");if(window<=0) fail("invalid window");if(op<Operation::Count||op>Operation::Avg) fail("invalid aggregation");
 #ifdef TSDB_QUERY_ISOLATED
 if(op!=Operation::Count&&query_runs_eligible(window))return query_aggregate_isolated(state_,ids,start,end,window,op);

@@ -25,7 +25,7 @@ struct IndexPageKey {
 struct IndexPage {
  static constexpr size_t size=4096;
  std::unique_ptr<uint8_t[]> data;
- size_t valid=0;
+ size_t valid=0,key_bytes=0;
  MemoryCharge charge;
  std::shared_ptr<std::atomic<size_t>> live_bytes;
  size_t accounted=0;
@@ -70,6 +70,13 @@ class IndexPageCache {
    lru_.pop_back();
   }
  }
+ // Several queries can visit the same file with different ID sets.
+ // The tag only locates a candidate. Compare all IDs before using it.
+ static uint64_t pack_tag(const std::vector<uint64_t>& ids){
+  uint64_t tag=ids.size();
+  for(uint64_t id:ids)tag=tag*31+id;
+  return tag;
+ }
  public:
  // A packed series lookup belongs to one immutable file. Compare the
  // entire sorted ID list. Entries with count zero represent absent IDs.
@@ -77,12 +84,19 @@ class IndexPageCache {
  bool find_pack(uint64_t file,const std::vector<uint64_t>& ids,SegmentEntry* entries){
   if(ids.empty() || ids.size()>pack_limit)return false;
   const size_t n=ids.size(),key=n*sizeof(uint64_t);
+  const auto tag=pack_tag(ids);
   std::lock_guard<std::mutex> lock(mu_);
-  auto it=pages_.find({file,0,packed_series_section});
+  auto it=pages_.find({file,tag,packed_series_section});
   if(it==pages_.end())return false;
   auto& page=*it->second.page;
-  if(page.valid!=key+n*sizeof(SegmentEntry) || std::memcmp(page.data.get(),ids.data(),key))return false;
-  std::memcpy(entries,page.data.get()+key,n*sizeof(SegmentEntry));
+  if(page.key_bytes!=key || std::memcmp(page.data.get(),ids.data(),key))return false;
+  if(page.valid==key+n*sizeof(SegmentEntry))
+   std::memcpy(entries,page.data.get()+key,n*sizeof(SegmentEntry));
+  else{
+   std::fill_n(entries,n,SegmentEntry{});
+   for(size_t off=key;off<page.valid;off+=1+sizeof(SegmentEntry))
+    std::memcpy(entries+page.data[off],page.data.get()+off+1,sizeof(SegmentEntry));
+  }
   lru_.splice(lru_.begin(),lru_,it->second.position);
   ++hits_;
   return true;
@@ -90,17 +104,31 @@ class IndexPageCache {
  void publish_pack(uint64_t file,const std::vector<uint64_t>& ids,const SegmentEntry* entries){
   if(ids.empty() || ids.size()>pack_limit)return;
   const size_t key=ids.size()*sizeof(uint64_t),len=key+ids.size()*sizeof(SegmentEntry);
-  publish_bytes({file,0,packed_series_section},ids.data(),key,entries,len-key);
+  // A small file often contains just a few of the requested series.
+  // Keep the complete ID key but omit absent entries in the payload.
+  size_t hits=0;
+  for(size_t i=0;i<ids.size();++i)hits+=entries[i].count!=0;
+  if(hits*(1+sizeof(SegmentEntry))<len-key){
+   uint8_t compact[pack_limit*(1+sizeof(SegmentEntry))];
+   size_t pos=0;
+   for(size_t i=0;i<ids.size();++i)if(entries[i].count){
+    compact[pos++]=uint8_t(i);
+    std::memcpy(compact+pos,&entries[i],sizeof(SegmentEntry));pos+=sizeof(SegmentEntry);
+   }
+   publish_bytes({file,pack_tag(ids),packed_series_section},ids.data(),key,compact,pos);
+  }else publish_bytes({file,pack_tag(ids),packed_series_section},ids.data(),key,entries,len-key);
  }
  // A run is a prefix of the immutable block index starting at an absolute
  // row. Copy under the cache lock so a cursor never pins thousands of pages.
- bool copy_run(uint64_t file,uint64_t row,size_t offset,void* out,size_t size){
+ bool copy_run(uint64_t file,uint64_t row,size_t offset,void* out,size_t size,
+               std::weak_ptr<const IndexPage>* hint=nullptr){
   std::lock_guard<std::mutex> lock(mu_);
   auto it=pages_.find({file,row,block_run_section});
   if(it==pages_.end())return false;
   auto& page=*it->second.page;
   if(offset>page.valid || size>page.valid-offset)return false;
   std::memcpy(out,page.data.get()+offset,size);
+  if(hint)*hint=it->second.page;
   lru_.splice(lru_.begin(),lru_,it->second.position);
   ++hits_;
   return true;
@@ -119,7 +147,7 @@ class IndexPageCache {
    auto p=std::make_shared<IndexPage>();
    if(!p->charge.try_acquire(memory_,bytes))return;
    p->data.reset(new uint8_t[len]);
-   p->valid=len;
+   p->valid=len;p->key_bytes=key;
    std::memcpy(p->data.get(),first,key);
    if(tail)std::memcpy(p->data.get()+key,second,tail);
    std::lock_guard<std::mutex> lock(mu_);
@@ -140,6 +168,22 @@ class IndexPageCache {
   }catch(const std::bad_alloc&){ /* Optional admission. */ }
  }
  public:
+ // A permutation is an index, not a result cache. Compare every (file,
+ // absolute block) pair before using the column numbers on a new scan.
+ static constexpr uint8_t order_section=6;
+ std::shared_ptr<const IndexPage> find_order(const uint64_t* key,size_t bytes,size_t records){
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it=pages_.find({key[0],key[1],order_section});
+  if(it==pages_.end())return {};
+  auto& page=it->second.page;
+  if(page->key_bytes!=bytes || page->valid!=bytes+records || std::memcmp(page->data.get(),key,bytes))return {};
+  lru_.splice(lru_.begin(),lru_,it->second.position);
+  ++hits_;
+  return page;
+ }
+ void publish_order(const uint64_t* key,size_t bytes,const uint8_t* order,size_t records){
+  publish_bytes({key[0],key[1],order_section},key,bytes,order,records);
+ }
  void record_run_read(){reads_.fetch_add(1,std::memory_order_relaxed);}
  void configure(std::shared_ptr<MemoryBudget> memory,size_t limit){memory_=std::move(memory);limit_=limit;}
  void reclaim(size_t needed){std::lock_guard<std::mutex> lock(mu_);evict_locked(needed>=bytes_?0:bytes_-needed);}

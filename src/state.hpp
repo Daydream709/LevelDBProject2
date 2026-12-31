@@ -89,23 +89,23 @@ struct Segment {
  ~Segment();
  void retire();
  std::pair<uint64_t,SegmentEntry> read_series_index(uint64_t row,IndexPageCursor* cursor=nullptr) const;
- // A tile worker owns this small, budgeted run for one series fragment.
+ // A tile worker or aggregate cursor owns this budgeted read window.
  struct BlockRun {
   std::array<uint8_t,4096> payload;
   uint64_t offset=0;
   size_t valid=0;
   static constexpr size_t index_bytes=16*summary_row;
   std::array<uint8_t,index_bytes> data;
-  uint64_t first=0,rows=0;
+  uint64_t file=0,first=0,rows=0;
  };
  SegmentBlock parse_block_index(const uint8_t* data) const;
- SegmentBlock read_block_index(uint64_t row,bool sparse=false) const;
+ SegmentBlock read_block_index(uint64_t row,bool sparse=false,IndexPageCursor* cursor=nullptr) const;
  bool find_disk_index(uint64_t id,SegmentEntry& entry) const;
  bool find_disk_index_from(uint64_t id,SegmentEntry& entry,uint64_t& next,IndexPageCursor& cursor) const;
  size_t read_block(const SegmentEntry&,uint64_t,std::array<Item,block_points>&,
                    uint64_t* requests=nullptr,uint64_t* bytes=nullptr,
                    CompactionReadWindow* window=nullptr,bool query_read=false,bool sparse=false) const;
- size_t read_run_block(const SegmentEntry&,uint64_t,std::array<Item,block_points>&,BlockRun&) const;
+ size_t read_run_block(const SegmentEntry&,uint64_t,std::array<Item,block_points>&,BlockRun&,bool sparse=true) const;
  size_t decode_payload(const SegmentBlock&,std::array<Item,block_points>&,const uint8_t*,bool) const;
  size_t decode_block(const SegmentBlock&,std::array<Item,block_points>&,uint64_t*,uint64_t*,CompactionReadWindow*,bool) const;
  uint64_t lower_bound(const SegmentEntry&,int64_t,std::array<Item,block_points>&,size_t&,SegmentBlockCache* cache=nullptr,std::shared_ptr<DecodedBlock>* cached=nullptr,uint64_t* requests=nullptr,uint64_t* bytes=nullptr,bool defer_whole_block=false,bool sparse=false) const;

@@ -199,11 +199,11 @@ std::pair<uint64_t,SegmentEntry> Segment::read_series_index(uint64_t row,IndexPa
  return {id,SegmentEntry{count,first,blocks,low,high}};
 }
 
-SegmentBlock Segment::read_block_index(uint64_t row,bool sparse) const {
+SegmentBlock Segment::read_block_index(uint64_t row,bool sparse,IndexPageCursor* cursor) const {
  if(row>=block_count)fail("segment block index out of bounds");
  uint8_t data[summary_row];
  const size_t size=block_entry_bytes;
- if(page_cache)page_cache->read(*this,file_id,sparse?sparse_block_section:1,block_offset,block_count*size,row*size,data,size);
+ if(page_cache)page_cache->read(*this,file_id,sparse?sparse_block_section:1,block_offset,block_count*size,row*size,data,size,cursor);
  else if(read_at(*this,data,size,off_t(block_offset+row*size))!=size)fail("truncated segment block index");
  return parse_block_index(data);
 }
@@ -276,17 +276,24 @@ size_t Segment::read_block(const SegmentEntry& entry,uint64_t local_block,std::a
 }
 
 size_t Segment::read_run_block(const SegmentEntry& e,uint64_t local,
-                               std::array<Item,block_points>& out,BlockRun& run) const {
+                               std::array<Item,block_points>& out,BlockRun& run,bool sparse) const {
  if(local>=e.block_count || e.first_block>block_count || e.block_count>block_count-e.first_block)
   fail("segment block run out of bounds");
  const auto row=e.first_block+local;
  const size_t width=block_entry_bytes;
  if(width!=base_row && width!=summary_row)fail("invalid block index width");
- // Each fragment starts at local zero, including after a file change.
- if(!local || row<run.first || row-run.first>=run.rows){
+ // The aggregate cursor may already have copied the initial index run.
+ // Absolute rows are unique only within their immutable segment.
+ if(run.file!=file_id || row<run.first || row-run.first>=run.rows){
   const size_t rows=std::min<uint64_t>(e.block_count-local,run.data.size()/width);
   const auto length=rows*width;
-  if(!page_cache || !page_cache->copy_run(file_id,row,0,run.data.data(),length)){
+  if(!sparse && page_cache){
+   // Nearby series share regular index pages. Copy the consecutive rows
+   // once per run so other queries can reuse the same pages. Parse each
+   // row only when its block is consumed, as on the sparse path.
+   page_cache->read(*this,file_id,1,block_offset,block_count*width,
+                    row*width,run.data.data(),length);
+  }else if(!page_cache || !page_cache->copy_run(file_id,row,0,run.data.data(),length)){
    if(read_at(*this,run.data.data(),length,off_t(block_offset+row*width))!=length)
     fail("truncated segment block run");
    if(page_cache){
@@ -295,6 +302,7 @@ size_t Segment::read_run_block(const SegmentEntry& e,uint64_t local,
    }
   }
   run.valid=0;
+  run.file=file_id;
   run.first=row;
   run.rows=rows;
  }

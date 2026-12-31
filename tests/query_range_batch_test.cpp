@@ -7,8 +7,12 @@
 #include <limits>
 #include <map>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 using namespace tsdb;
+using ScanFactory=std::unique_ptr<ScanCursor>(DB::*)(const std::vector<uint64_t>&,int64_t,int64_t);
+static_assert(std::is_same_v<decltype(&DB::scan),ScanFactory>);
+static_assert(std::is_same_v<decltype(&ScanCursor::next),bool(ScanCursor::*)(Point&)>);
 uint64_t bits(double x){uint64_t b;std::memcpy(&b,&x,8);return b;}
 void verify(DB& db,const std::vector<Point>& model,int64_t start,int64_t end,int64_t w,Operation op){
  std::vector<Point> expected;for(auto p:model)if(p.timestamp>=start&&p.timestamp<end)expected.push_back(p);
@@ -24,6 +28,23 @@ void verify(DB& db,const std::vector<Point>& model,int64_t start,int64_t end,int
   ++a.count;
  }
  auto agg=db.aggregate({5,3,1,4,2,1,999},start,end,w,op);AggregateResult out;
+ for(auto kv:rows){auto a=kv.second;if(op==Operation::Avg)a.value/=a.count;assert(agg->next(out));assert(out.series_id==a.series_id&&out.bucket_start==a.bucket_start&&out.bucket_end==a.bucket_end&&out.count==a.count);if(op!=Operation::Count&&std::isnan(a.value))assert(std::isnan(out.value));else assert(bits(out.value)==bits(a.value));}assert(!agg->next(out));
+ assert(db.metrics().active_queries==0&&db.metrics().active_query_heads==0);
+}
+void verify_sparse(const std::vector<uint64_t>& ids,DB& db,const std::vector<Point>& model,int64_t start,int64_t end,int64_t w,Operation op){
+ std::vector<Point> expected;for(auto p:model)if(p.timestamp>=start&&p.timestamp<end)expected.push_back(p);
+ std::sort(expected.begin(),expected.end(),[](auto a,auto b){return a.timestamp!=b.timestamp?a.timestamp<b.timestamp:a.series_id<b.series_id;});
+ auto scan=db.scan(ids,start,end);Point got;
+ for(auto p:expected){assert(scan->next(got));assert(got.timestamp==p.timestamp&&got.series_id==p.series_id&&bits(got.value)==bits(p.value));}assert(!scan->next(got));
+ std::map<std::pair<int64_t,uint64_t>,AggregateResult> rows;
+ for(auto p:expected){auto bs=start+((p.timestamp-start)/w)*w;auto& a=rows[{bs,p.series_id}];
+  if(!a.count)a={p.series_id,bs,std::min(end,bs+w),0,p.value};
+  else if(op==Operation::Sum||op==Operation::Avg)a.value+=p.value;
+  else if(op==Operation::Min){if(std::isnan(a.value)||std::isnan(p.value))a.value=std::numeric_limits<double>::quiet_NaN();else if(p.value<a.value||(p.value==0&&a.value==0&&std::signbit(p.value)))a.value=p.value;}
+  else if(op==Operation::Max){if(std::isnan(a.value)||std::isnan(p.value))a.value=std::numeric_limits<double>::quiet_NaN();else if(p.value>a.value||(p.value==0&&a.value==0&&!std::signbit(p.value)))a.value=p.value;}
+  ++a.count;
+ }
+ auto agg=db.aggregate(ids,start,end,w,op);AggregateResult out;
  for(auto kv:rows){auto a=kv.second;if(op==Operation::Avg)a.value/=a.count;assert(agg->next(out));assert(out.series_id==a.series_id&&out.bucket_start==a.bucket_start&&out.bucket_end==a.bucket_end&&out.count==a.count);if(op!=Operation::Count&&std::isnan(a.value))assert(std::isnan(out.value));else assert(bits(out.value)==bits(a.value));}assert(!agg->next(out));
  assert(db.metrics().active_queries==0&&db.metrics().active_query_heads==0);
 }
@@ -249,6 +270,17 @@ int main(){auto root=std::filesystem::temp_directory_path()/("tsdb-query-range-b
   }
   db.reset();
   db=DB::open((root/"index-run").string(),o);
+  // A cached first-window pack must match the entire sorted ID list.
+  // An absent ID in place of the winner changes the first point.
+  for(bool replace:{false,true,false}){
+   auto selected=ids;
+   if(replace)selected.front()=UINT64_MAX;
+   auto c=db->scan(selected,0,15369);
+   Point p;
+   assert(c->next(p)&&p.timestamp==0&&p.series_id==ids[replace?1:0]);
+   c->close();
+   assert(!c->next(p)&&!db->metrics().active_query_heads);
+  }
   {
    ScanBatch b;
    auto c=db->scan(ids,0,15369);
@@ -290,6 +322,23 @@ int main(){auto root=std::filesystem::temp_directory_path()/("tsdb-query-range-b
    c->close();
    assert(!db->metrics().active_queries && !db->metrics().active_query_heads);
   }
+  // No block cache means the first-window plan must fall back to the
+  // ordinary merge, including both deferred streams and a missing ID.
+  db.reset();
+  o.segment_block_cache_bytes=0;
+  db=DB::open((root/"index-run").string(),o);
+  auto selected=ids;
+  selected.push_back(UINT64_MAX);
+  selected.push_back(86); // Present only at the start of each fragment.
+  auto sparse=db->scan(selected,0,15369);
+  Point p;
+  for(int t=0;t<15369;++t){
+   for(auto id:ids)
+    assert(sparse->next(p)&&p.timestamp==t&&p.series_id==id&&p.value==128*t+id);
+   if(t%5123==0||t%5123==4353)
+    assert(sparse->next(p)&&p.timestamp==t&&p.series_id==86&&p.value==128*t+86);
+  }
+  assert(!sparse->next(p)&&!db->metrics().active_query_heads);
  }
  // The last job has a partial group, and the last batch has just
  // three rows. Check row order across a producer handoff and close.
@@ -322,6 +371,36 @@ int main(){auto root=std::filesystem::temp_directory_path()/("tsdb-query-range-b
    assert(!c->next(p));
   };
   for(int offset:{-1,0,1})check((1027+256)*ids.size()+offset);
+  // Read beyond the first lap of the ring and through its partial tail.
+  // The same cursor can change access mode without skipping a point.
+  auto read_points=[&](bool mix){
+   auto c=db->scan(ids,0,3081);
+   Point p;
+   ScanBatch batch;
+   size_t n=0;
+   auto visit=[&](const Point& row){
+    assert(n<3081*ids.size());
+    const auto id=ids[n%ids.size()];
+    const int t=int(n/ids.size());
+    const double v=t%17==0?-0.0:double(id+t*512);
+    assert(row.series_id==id&&row.timestamp==t&&bits(row.value)==bits(v));
+    ++n;
+   };
+   while(n<3081*ids.size()){
+    if(mix && n==2000*ids.size()+1){
+     assert(c->next_batch(batch)&&batch.size());
+     batch.for_each(visit);
+    }else{
+     assert((mix&&n%7==0)?c->next(p):c->next_point(p));
+     visit(p);
+    }
+   }
+   assert(!c->next_point(p)&&!c->next(p)&&!c->next_batch(batch));
+   c->close();
+   assert(!c->next_point(p));
+  };
+  read_points(false);
+  read_points(true);
   auto batches=[&](size_t prefix,bool alternate){
    ScanBatch batch;
    auto c=db->scan(ids,0,3081);
@@ -383,6 +462,63 @@ int main(){auto root=std::filesystem::temp_directory_path()/("tsdb-query-range-b
   ScanCursor& base=cursor;
   Point p;
   assert(base.next(p)&&p.timestamp==2&&!base.next(p));
+  Custom another;
+  assert(another.next_point(p)&&p.timestamp==2&&!another.next_point(p));
+  // The public virtual entry also serves cursors that publish their own
+  // spans. A failed refill must not expose a partially written point.
+  struct Spans final:ScanCursor {
+   Point rows[2]={{7,11,-0.0},{8,11,3.25}};
+   int calls=0;
+   bool refill_scan_point(Point& out)override{
+    out={99,99,99.0};
+    if(calls++)return false;
+    out={6,11,1.25};
+    tile_row=rows;
+    tile_limit=rows+2;
+    return true;
+   }
+   void close()override{tile_row=tile_limit=nullptr;}
+  } spans;
+  ScanCursor& stream=spans;
+  assert(stream.next(p)&&p.series_id==6);
+  assert(stream.next(p)&&p.series_id==7&&bits(p.value)==bits(-0.0));
+  assert(stream.next(p)&&p.series_id==8&&p.value==3.25&&spans.calls==1);
+  assert(!stream.next(p)&&spans.calls==2&&p.series_id==8&&p.value==3.25);
+ }
+ // Seventeen blocks per column. The last block is short, some index
+ // runs cross a 4 KiB page and all columns need a second run.
+ {
+  Options o;
+  o.background_maintenance=false;
+  o.time_window_ticks=8192;
+  o.segment_block_cache_bytes=64*1024;
+  const auto path=(root/"dense-index").string();
+  auto db=DB::open(path,o);
+  constexpr int length=16*256+37;
+  const std::vector<uint64_t> ids{4,5,6,7,8,9,10,11,12,13,14};
+  std::vector<Point> rows;
+  for(int t=0;t<length;++t)for(auto id:ids)
+   rows.push_back({id,t,t==4096 ? -0.0 : double(t*32+id)});
+  db->write_batch(rows);
+  db->checkpoint();
+  db.reset();
+  for(size_t budget:{size_t(0),size_t(16384)}){
+   o.segment_index_cache_bytes=budget;
+   db=DB::open(path,o);
+   for(int stop:{4095,4097,length,length}){
+    auto c=db->scan(ids,0,length);
+    Point p;
+    for(size_t i=0;i<size_t(stop)*ids.size();++i){
+     assert(c->next(p));
+     assert(p.series_id==rows[i].series_id && p.timestamp==rows[i].timestamp &&
+            bits(p.value)==bits(rows[i].value));
+    }
+    if(stop==length)assert(!c->next(p));
+    c->close();
+    assert(!c->next(p)&&!db->metrics().active_query_heads);
+   }
+   db.reset();
+  }
  }
  // Multiple adjacent disk windows, a missing point later in the scan,
  // then the same snapshot with only one window's worth of merge heads.
@@ -421,6 +557,432 @@ int main(){auto root=std::filesystem::temp_directory_path()/("tsdb-query-range-b
    check(2*1027+193);
    check(10270);
   }
+ }
+ // Equal endpoints and counts do not prove regular spacing inside a tile.
+ for(int displaced:{-1,17,512,2048+901}){
+  constexpr int64_t step=10000000000LL;
+  Options o;o.background_maintenance=false;o.time_window_ticks=2048*step;
+  o.segment_block_cache_bytes=64*1024;
+  auto db=DB::open((root/("stride"+std::to_string(displaced))).string(),o);
+  std::vector<uint64_t> ids;
+  for(uint64_t id=1;id<=12;++id)ids.push_back(id);
+  std::vector<Point> expected;
+  for(int t=0;t<6144;++t)for(auto id:ids){
+   auto ts=t*step-(t==displaced && id==7?1:0);
+   expected.push_back({id,ts,double(16*t+id)});
+  }
+  db->write_batch(expected);
+  db->checkpoint();
+  std::sort(expected.begin(),expected.end(),[](const Point& a,const Point& b){
+   return a.timestamp!=b.timestamp?a.timestamp<b.timestamp:a.series_id<b.series_id;
+  });
+  for(size_t stop:{size_t(39),expected.size()}){
+   auto cur=db->scan(ids,0,6144*step);
+   Point p;
+   for(size_t j=0;j<stop;++j){
+    const auto& q=expected[j];
+    assert(cur->next(p)&&p.series_id==q.series_id&&p.timestamp==q.timestamp&&p.value==q.value);
+   }
+   if(stop==expected.size())assert(!cur->next(p));
+   cur->close();
+   assert(!db->metrics().active_query_heads);
+  }
+ }
+ // Gaps across entire tiles, absent IDs, disjoint fragments and an
+ // incomplete last tile. Mix scalar and batch calls on the same cursor.
+ {
+  Options o;
+  o.background_maintenance=false;
+  o.segment_block_cache_bytes=64*1024;
+  o.time_window_ticks=2401;
+  auto db=DB::open((root/"irregular-grid").string(),o);
+  std::vector<uint64_t> ids;
+  for(uint64_t id=1;id<=192;++id)ids.push_back(id);
+  std::vector<Point> model;
+  for(int window=-1;window<2;++window){
+   std::vector<Point> rows;
+   for(int t=0;t<2401;++t){
+    if((t>0 && t<520) || (t>=1024 && t<1280) || t>=2099)continue;
+    for(auto id:ids){
+     if(id==31 || (t==0?id!=8:(id+t)%4==0))continue;
+     rows.push_back({id,window*2401+t,double(id*5000+t)});
+    }
+   }
+   model.insert(model.end(),rows.begin(),rows.end());
+   db->write_batch(rows);
+   db->checkpoint();
+  }
+  for(int mode:{0,1,2}){
+   auto c=db->scan(ids,-2401,4802);
+   size_t pos=0;Point p;ScanBatch batch;
+   auto visit=[&](const Point& v){
+    assert(pos<model.size());
+    const auto& q=model[pos++];
+    assert(v.timestamp==q.timestamp && v.series_id==q.series_id && v.value==q.value);
+   };
+   for(int i=0;i<3;++i){assert(c->next(p));visit(p);}
+   if(mode==0){while(c->next(p))visit(p);}
+   if(mode==1){while(c->next_batch(batch))batch.for_each(visit);}
+   if(mode!=2)assert(pos==model.size());
+   c->close();assert(!db->metrics().active_query_heads);
+  }
+ }
+ // Irregular nanosecond runs: equal timestamps across worker groups,
+ // negative times, empty slices and a burst exceeding the run budget.
+ for(bool burst:{false,true}){
+  constexpr int64_t step=10000000000LL,span=step*1601;
+  Options o;o.time_window_ticks=span;o.segment_block_cache_bytes=32768;
+  o.background_maintenance=false;
+  auto db=DB::open((root/(burst?"ns-burst":"ns-jitter")).string(),o);
+  std::vector<uint64_t> ids;
+  for(uint64_t id=1;id<=31;++id)ids.push_back(id);
+  std::vector<Point> all;
+  for(int w=-1;w<=1;++w){
+   std::vector<Point> batch;
+   for(auto id:ids)for(int i=0;i<1601;++i){
+    if((i+id)%7==0 || (i>=400 && i<500))continue;
+    int64_t t=w*span+step*i;
+    if(burst && i>=650 && i<1100)t=w*span+step*650+(i-650)*1000;
+    if(i%11)t+=int64_t(id*197+i*11)%500;
+    batch.push_back({id,t,double(id*10000+i)});
+   }
+   db->write_batch(batch);db->checkpoint();
+   all.insert(all.end(),batch.begin(),batch.end());
+  }
+  std::sort(all.begin(),all.end(),[](Point a,Point b){
+   return a.timestamp!=b.timestamp?a.timestamp<b.timestamp:a.series_id<b.series_id;
+  });
+  for(int mode=0;mode<3;++mode){
+   auto c=db->scan(ids,-span,span*2);
+   size_t j=0;Point p;ScanBatch batch;
+   auto check=[&](Point v){
+    assert(j<all.size());auto q=all[j++];
+    assert(q.timestamp==v.timestamp && q.series_id==v.series_id && q.value==v.value);
+   };
+   for(int k=0;k<42000;++k){assert(c->next(p));check(p);}
+   if(mode==0)while(c->next(p))check(p);
+   if(mode==1)while(c->next_batch(batch))batch.for_each(check);
+   if(mode!=2)assert(j==all.size());
+   c->close();assert(!db->metrics().active_query_heads);
+  }
+ }
+
+ // Identical block shapes with unequal sampling times. Check ties, the
+ // final short block, reuse, key changes and fallback across a block cut.
+ for(int mode=0;mode<3;++mode){
+  constexpr int64_t step=10000000000LL,span=step*2057;
+  Options o;o.time_window_ticks=span;o.segment_block_cache_bytes=32768;
+  o.background_maintenance=false;
+  auto db=DB::open((root/("ordered-block-"+std::to_string(mode))).string(),o);
+  std::vector<Point> model;
+  for(uint64_t id=1;id<=42;++id)for(int j=0;j<2057;++j){
+   int64_t t=j*step+int64_t((id*503+j*17)%37);
+   if(id==1 && ((mode==1 && j==1024)||(mode==2 && j==270)))t=j*step-step+1;
+   if(id==1 && ((mode==1 && j==1023)||(mode==2 && j==269)))t=j*step;
+   model.push_back({id,t,double(id*10000+j)});
+  }
+  db->write_batch(model);db->checkpoint();
+  std::sort(model.begin(),model.end(),[](const Point& a,const Point& b){
+   return std::tie(a.timestamp,a.series_id)<std::tie(b.timestamp,b.series_id);
+  });
+  for(int pass=0;pass<4;++pass){
+   std::vector<uint64_t> ids;
+   for(uint64_t id=1;id<=42;++id)if(id!=(pass==2?2:42))ids.push_back(id);
+   auto scan=db->scan(ids,0,span);
+   Point p;size_t seen=0;
+   for(const auto& q:model){
+    if(q.series_id==(pass==2?2:42))continue;
+    assert(scan->next(p));
+    assert(q.timestamp==p.timestamp && q.series_id==p.series_id && q.value==p.value);
+    if(pass==0 && ++seen==5100)break;
+   }
+   if(pass)assert(!scan->next(p));
+   scan->close();assert(!db->metrics().active_query_heads);
+  }
+  if(mode==0){
+   auto read=[&](uint64_t skip){
+    for(int r=0;r<4;++r){
+     std::vector<uint64_t> ids;
+     for(uint64_t id=1;id<=42;++id)if(id!=skip)ids.push_back(id);
+     auto scan=db->scan(ids,0,span);
+     Point p;size_t j=0;
+     auto visit=[&](const Point& v){
+      while(j<model.size() && model[j].series_id==skip)++j;
+      assert(j<model.size());
+      const auto q=model[j++];
+      assert(v.series_id==q.series_id && v.timestamp==q.timestamp && v.value==q.value);
+     };
+     assert(scan->next(p));visit(p);
+     ScanBatch batch;
+     while(scan->next_batch(batch))batch.for_each(visit);
+     while(j<model.size() && model[j].series_id==skip)++j;
+     assert(j==model.size());
+     scan->close();
+    }
+   };
+   std::thread a(read,42),b(read,2);
+   read(42);a.join();b.join();
+   assert(!db->metrics().active_query_heads);
+  }
+ }
+ // Exercise narrow and oversized offsets, large IDs, clustered
+ // collisions at the highest slot, and reusing the resulting order.
+ {
+  constexpr int64_t gap=int64_t(1)<<57;
+  Options o;o.time_window_ticks=gap*3;o.segment_block_cache_bytes=32768;
+  o.background_maintenance=false;
+  auto db=DB::open((root/"wide-row").string(),o);
+  std::vector<uint64_t> ids;
+  std::vector<Point> all;
+  for(int i=0;i<192;++i){
+   const uint64_t id=UINT64_MAX-1000+i;
+   ids.push_back(id);
+   for(int j=0;j<800;++j){
+    const int64_t start=int64_t(j)*10000000+(j>500?gap:0);
+    const int64_t offset=i==0?0:(j==500?gap:8388607)-(i%101);
+    all.push_back({id,start+offset,double(i+j)});
+   }
+  }
+  db->write_batch(all);db->checkpoint();
+  std::sort(all.begin(),all.end(),[](const Point& a,const Point& b){
+   return std::tie(a.timestamp,a.series_id)<std::tie(b.timestamp,b.series_id);
+  });
+  for(int pass=0;pass<2;++pass){
+   auto c=db->scan(ids,0,gap*3);
+   Point v;
+   for(const auto& expected:all){
+    assert(c->next(v));
+    assert(v.timestamp==expected.timestamp && v.series_id==expected.series_id &&
+           v.value==expected.value);
+   }
+   assert(!c->next(v));
+  }
+ }
+ // Bursts overflow fixed time slices. Exercise both immediate restart and
+ // restart after earlier slices, with unequal tails, ties, and early close.
+ for(int prefix:{0,320}){
+  Options o;
+  o.time_window_ticks=1000000000;
+  o.segment_block_cache_bytes=32768;
+  o.background_maintenance=false;
+  auto db=DB::open((root/("burst-"+std::to_string(prefix))).string(),o);
+  std::vector<uint64_t> ids;
+  std::vector<Point> model;
+  for(unsigned i=0;i<37;++i)ids.push_back(i+101);
+  for(int window=0;window<3;++window){
+   std::vector<Point> points;
+   for(unsigned i=0;i<ids.size();++i){
+    const int n=window==0?1031:1031-int(i%13);
+    for(int j=0;j<n;++j){
+     int64_t t=window*o.time_window_ticks;
+     if(j<prefix)t+=j*960000LL;
+     else t+=prefix*960000LL+(i%2?500000000LL:0)+(j-prefix)*10+i%4;
+     points.push_back({ids[i],t,j%7?double(j-i):-0.0});
+    }
+   }
+   db->write_batch(points);db->checkpoint();
+   model.insert(model.end(),points.begin(),points.end());
+  }
+  std::sort(model.begin(),model.end(),[](const Point& a,const Point& b){
+   return std::tie(a.timestamp,a.series_id)<std::tie(b.timestamp,b.series_id);
+  });
+  auto read=[&](bool mix){
+   auto cursor=db->scan(ids,0,3*o.time_window_ticks);
+   size_t index=0;
+   auto verify_point=[&](const Point& pt){
+    assert(index<model.size());
+    const auto& q=model[index++];
+    assert(q.timestamp==pt.timestamp && q.series_id==pt.series_id && bits(q.value)==bits(pt.value));
+   };
+   Point item;
+   while(cursor->next(item)){
+    verify_point(item);
+    if(mix && index>16000){
+     ScanBatch batch;
+     if(cursor->next_batch(batch))batch.for_each(verify_point);
+    }
+   }
+   assert(index==model.size());
+  };
+  for(int cutoff:{2,16000,40960}){
+   auto cursor=db->scan(ids,0,3*o.time_window_ticks);
+   Point pt;
+   for(int i=0;i<cutoff;++i)assert(cursor->next(pt));
+   cursor->close();
+  }
+  std::thread other(read,false);read(true);other.join();
+  assert(!db->metrics().active_query_heads);
+ }
+ for(int prefix:{256,768,4096}){
+  Options o;
+  o.time_window_ticks=1000000000;
+  o.segment_block_cache_bytes=32768;
+  o.background_maintenance=false;
+  auto db=DB::open((root/("overlap-"+std::to_string(prefix))).string(),o);
+  std::vector<uint64_t> ids;
+  std::vector<Point> model;
+  for(unsigned i=0;i<37;++i)ids.push_back(i+101);
+  for(int window=0;window<3;++window){
+   std::vector<Point> points;
+   for(unsigned i=0;i<ids.size();++i){
+    const int n=4623;
+    for(int j=0;j<n;++j){
+     int64_t t=window*o.time_window_ticks;
+     // Equal timestamps at block edges must resolve by ID. A long
+     // leading offset also exercises the bounded handoff fallback.
+     t+=(j+(i%2?prefix:0))*1000LL+(i%3);
+     points.push_back({ids[i],t,j%7?double(j-i):-0.0});
+    }
+   }
+   db->write_batch(points);db->checkpoint();
+   model.insert(model.end(),points.begin(),points.end());
+  }
+  std::sort(model.begin(),model.end(),[](const Point& a,const Point& b){
+   return std::tie(a.timestamp,a.series_id)<std::tie(b.timestamp,b.series_id);
+  });
+  auto read=[&](bool mix){
+   auto cursor=db->scan(ids,0,3*o.time_window_ticks);
+   size_t index=0;
+   auto verify_point=[&](const Point& pt){
+    assert(index<model.size());
+    const auto& q=model[index++];
+    assert(q.timestamp==pt.timestamp && q.series_id==pt.series_id && bits(q.value)==bits(pt.value));
+   };
+   Point item;
+   while(cursor->next(item)){
+    verify_point(item);
+    if(mix && index>16000){
+     ScanBatch batch;
+     if(cursor->next_batch(batch))batch.for_each(verify_point);
+    }
+   }
+   assert(index==model.size());
+  };
+  for(int cutoff:{2,16000,40960}){
+   auto cursor=db->scan(ids,0,3*o.time_window_ticks);
+   Point pt;
+   for(int i=0;i<cutoff;++i)assert(cursor->next(pt));
+   cursor->close();
+  }
+  read(false);std::thread other(read,false);read(true);other.join();
+  assert(!db->metrics().active_query_heads);
+ }
+ // Only one ID in one window is split across checkpoints. A failed
+ // speculative span must leave both neighbouring windows readable.
+ {
+  Options o;
+  o.time_window_ticks=100000000;
+  o.segment_block_cache_bytes=65536;
+  o.background_maintenance=false;
+  auto db=DB::open((root/"split-window").string(),o);
+  std::vector<Point> model;
+  std::vector<uint64_t> ids;
+  for(unsigned i=0;i<36;++i)ids.push_back(1+i*13);
+  for(int window=0;window<6;++window){
+   std::vector<Point> a,b;
+   for(auto id:ids)for(int j=0;j<1024;++j){
+    const auto t=window*o.time_window_ticks+j*95000LL+int64_t(id%137);
+    Point v{id,t,double(j)+double(id)};
+    model.push_back(v);
+    (window==3 && id==ids[11] && j>=513?b:a).push_back(v);
+   }
+   db->write_batch(a);db->checkpoint();
+   if(!b.empty()){db->write_batch(b);db->checkpoint();}
+  }
+  std::sort(model.begin(),model.end(),[](const Point& a,const Point& b){
+   return std::tie(a.timestamp,a.series_id)<std::tie(b.timestamp,b.series_id);
+  });
+  for(int pass=0;pass<3;++pass){
+   auto c=db->scan(ids,0,6*o.time_window_ticks);
+   Point item;
+   for(const auto& v:model){
+    assert(c->next(item) && v.timestamp==item.timestamp &&
+           v.series_id==item.series_id && bits(v.value)==bits(item.value));
+   }
+   assert(!c->next(item));
+  }
+ }
+
+ // Unequal block counts, equal timestamps across jobs, cache reuse,
+ // clipped boundaries, and closing while producers still own buffers.
+ for(bool skew:{false,true}){
+  Options o;
+  o.time_window_ticks=100000000;
+  o.segment_block_cache_bytes=65536;
+  o.background_maintenance=false;
+  auto db=DB::open((root/(skew?"jobs":"edges")).string(),o);
+  std::vector<Point> model;
+  std::vector<uint64_t> ids;
+  for(size_t i=0;i<24;i++)ids.push_back(100+i*5);
+  for(int w=0;w<4;w++){
+   std::vector<Point> part;
+   for(size_t i=0;i<ids.size();++i){
+    int n=skew?(i==0?23111:300+int(i)*13):1301;
+    for(int j=0;j<n;++j){
+     auto t=w*o.time_window_ticks+j*90000000LL/n;
+     part.push_back({ids[i],t,j%3?double(j):-0.0});
+    }
+   }
+   db->write_batch(part);db->checkpoint();
+   model.insert(model.end(),part.begin(),part.end());
+  }
+  std::sort(model.begin(),model.end(),[](const Point& a,const Point& b){
+   return std::tie(a.timestamp,a.series_id)<std::tie(b.timestamp,b.series_id);
+  });
+  for(int r=0;r<6;++r){
+   int64_t lo=r%2?34567001:0,hi=4*o.time_window_ticks-(r%2?48000123:0);
+   auto c=db->scan(ids,lo,hi);
+   Point got;
+   int n=0;
+   for(const auto& v:model){
+    if(v.timestamp<lo||v.timestamp>=hi)continue;
+    assert(c->next(got)&&got.series_id==v.series_id&&got.timestamp==v.timestamp&&bits(got.value)==bits(v.value));
+    if(r==0 && ++n==101)break;
+   }
+   if(r)assert(!c->next(got));
+   c->close();
+  }
+ }
+
+ // Aligned and clipped queries, sparse windows with absent series, NaNs,
+ // ties, signed zero, short terminal blocks, cancellation and an old view.
+ {
+  Options o;o.time_window_ticks=4096;o.background_maintenance=false;
+  o.segment_block_cache_bytes=65536;
+  auto db=DB::open((root/"sparse-parallel").string(),o);
+  std::vector<Point> model;
+  std::vector<uint64_t> ids{999,7};
+  for(int i=24;i>=1;--i)ids.push_back(i);
+  const double vals[]={1e16,1,-1e16,3,-0.,0.,std::numeric_limits<double>::quiet_NaN(),
+                       std::numeric_limits<double>::infinity(),-std::numeric_limits<double>::infinity()};
+  for(int w=0;w<11;++w){
+   std::vector<Point> batch;
+   for(uint64_t id=1;id<=24;++id){
+    if((w+id)%7==0)continue;
+    for(int j=0;j<400;++j){
+     const auto t=4096LL*w+(j/10)*100+(id%2?0:70)+j%10;
+     double v=id%3?vals[(j+id)%6]:vals[(j+id)%9];
+     batch.push_back({id,t,v});
+    }
+   }
+   db->write_batch(batch);db->checkpoint();
+   model.insert(model.end(),batch.begin(),batch.end());
+  }
+  for(auto op:{Operation::Count,Operation::Sum,Operation::Min,Operation::Max,Operation::Avg}){
+   verify_sparse(ids,*db,model,0,45056,1024,op);
+   verify_sparse(ids,*db,model,0,45056,4096,op);
+   verify_sparse(ids,*db,model,10,45000,997,op);
+   auto c=db->aggregate(ids,0,45056,1024,op);AggregateResult a;
+   assert(c->next(a));c->close();c->close();assert(!c->next(a));
+   assert(db->metrics().active_query_heads==0);
+  }
+  auto old=db->aggregate(ids,0,45056,1024,Operation::Count);
+  db->put({1,46000,42});db->expire_before(8192);db->checkpoint();
+  AggregateResult a;uint64_t total=0;
+  while(old->next(a))total+=a.count;
+  assert(total==model.size());
+  auto fresh=db->aggregate(ids,0,45056,1024,Operation::Count);
+  while(fresh->next(a))assert(a.bucket_start>=8192);
  }
  std::filesystem::remove_all(root);
 }

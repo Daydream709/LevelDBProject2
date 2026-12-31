@@ -30,7 +30,18 @@ int main(){
   assert(cache.find_pack(9,ids,found)&&found[1].count==2);
   assert(cache.copy_run(9,0,0,result.data(),result.size()));
   assert(!cache.find_pack(9,{7,14},found));
+  // Identical first block and same total byte length are insufficient.
+  const uint64_t order_key[]={9,0,12,3}, other_key[]={9,0,12,4};
+  const uint8_t order[]={0,1,1,0};
+  cache.publish_order(order_key,sizeof(order_key),order,sizeof(order));
+  assert(!cache.find_order(other_key,sizeof(other_key),4));
+  assert(!cache.find_order(order_key,16,20));
+  auto held=cache.find_order(order_key,sizeof(order_key),4);
+  assert(held && !std::memcmp(held->data.get()+sizeof(order_key),order,4));
   cache.reclaim(32768);
+  assert(!cache.find_order(order_key,sizeof(order_key),4));
+  assert(held->data[sizeof(order_key)+1]==1 && budget->used);
+  held.reset();
   assert(!cache.copy_run(9,0,0,result.data(),result.size()));
   assert(budget->used==0);
  }
@@ -96,6 +107,17 @@ int main(){
   assert(!packed.find_pack(1,{3,17},out));
   assert(packed.find_pack(1,ids,out));
   assert(out[0].count==2 && out[1].count==0 && out[2].low==20);
+  // Alternate queries on the same file should not displace each other.
+  const std::vector<uint64_t> other_ids{3,18,899};
+  SegmentEntry other_entries[3]={entries[0],{1,1,1,12,12},entries[2]};
+  packed.publish_pack(1,other_ids,other_entries);
+  assert(packed.find_pack(1,other_ids,out) && out[1].low==12);
+  assert(packed.find_pack(1,ids,out) && !out[1].count);
+  // Equal polynomial tags (17*31+899 == 18*31+868) must not alias.
+  assert(!packed.find_pack(1,{3,18,868},out));
+  packed.publish_pack(1,{3,18,868},other_entries);
+  assert(packed.find_pack(1,ids,out) && !out[1].count);
+  assert(!packed.find_pack(1,{3,18,868},out));
   assert(packed.stats().bytes==budget->used);
   auto exercise=[&]{
    SegmentEntry copy[3]{};
@@ -109,6 +131,15 @@ int main(){
   exercise();other.join();
   packed.reclaim(65536);
   assert(!budget->used && !packed.find_pack(1,ids,out));
+  assert(!packed.find_pack(1,other_ids,out));
+  std::weak_ptr<const IndexPage> hint;
+  uint8_t bytes[2]{};
+  packed.publish_run(2,16,input.data(),128);
+  assert(packed.copy_run(2,16,126,bytes,sizeof bytes,&hint));
+  assert(bytes[0]==input[126]&&bytes[1]==input[127]&&!hint.expired());
+  assert(!packed.copy_run(2,16,127,bytes,sizeof bytes));
+  packed.reclaim(65536);
+  assert(hint.expired()&&!budget->used);
  }
  {
   IndexPageCache disabled;disabled.configure(budget,0);uint8_t out=0;disabled.read(fd,9,0,0,input.size(),1,&out,1);

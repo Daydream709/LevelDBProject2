@@ -114,23 +114,37 @@ inline bool decode_regular_times(const uint8_t* payload, size_t length,
 }
 
 #if defined(TSDB_FAST_QUERY_READS) || defined(TSDB_TEST_QUERY_DECODER)
-template<bool QueryRead = false, bool CheckSegment = false>
+template<bool QueryRead = false, bool CheckSegment = false, bool Raw = false>
 #endif
 // Returns true only when segment ordering and version checks were
 // completed during decoding. The caller still checks indexed endpoints.
 inline bool decode_gorilla_block(const uint8_t* data,size_t size,size_t count,Item* out,
                                  uint64_t min_version=0,uint64_t max_version=UINT64_MAX){
 #if !defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_TEST_QUERY_DECODER)
- constexpr bool QueryRead = false, CheckSegment = false;
+ constexpr bool QueryRead = false, CheckSegment = false, Raw = false;
 #endif
  if(!count||count>256||size<16||data[3])fail("invalid compressed block header");
+#if defined(TSDB_FAST_QUERY_READS) || defined(TSDB_TEST_QUERY_DECODER)
+ if constexpr(QueryRead && !Raw){
+  if(!data[0] && data[2])return decode_gorilla_block<true,CheckSegment,true>(
+    data,size,count,out,min_version,max_version);
+ }
+#endif
  size_t lengths[3],pos=16;const uint8_t* col[3];
  for(int c=0;c<3;++c){if(data[c]>1)fail("invalid column encoding");lengths[c]=get32(data+4+c*4);if(lengths[c]>size-pos)fail("invalid compressed column length");col[c]=data+pos;pos+=lengths[c];}
  if(pos!=size)fail("trailing compressed block data");
  uint64_t temp[256];
- bool combine=false;
+ // A raw time column needs no intermediate array. With compressed
+ // versions the value buffer can survive until final row assembly.
+ constexpr bool raw_times=Raw;
+ if(raw_times && (data[0] || !data[2] || lengths[0]!=count*8))fail("invalid raw column length");
+ bool combine=raw_times;
+ // Keep irregular time bits in a separate scratch column. A compressed
+ // version run can then materialize all fields with a single pass.
+ uint64_t stamps[QueryRead && !Raw ? 256 : 1];
+ bool irregular=false;
  uint64_t first=0,step=0;
- for(int c=0;c<3;++c){
+ for(int c=raw_times?1:0;c<3;++c){
   if(!data[c]){if(lengths[c]!=count*8)fail("invalid raw column length");for(size_t i=0;i<count;++i)temp[i]=get64(col[c]+8*i);}
   else if(c==0){
    if(count<2||lengths[c]<16)fail("invalid timestamp column");temp[0]=get64(col[c]);temp[1]=get64(col[c]+8);int64_t a,b;std::memcpy(&a,&temp[0],8);std::memcpy(&b,&temp[1],8);__int128 previous=(__int128)b-a;BitReader bits(col[c]+16,lengths[c]-16);
@@ -146,8 +160,65 @@ inline bool decode_gorilla_block(const uint8_t* data,size_t size,size_t count,It
     continue;
    }
    if (!regular) {
-   for(size_t i=2;i<count;++i){uint64_t bit,x=0;unsigned width=0;if(!bits.get(1,bit))fail("truncated timestamp column");if(bit){if(!bits.get(1,bit))fail("truncated timestamp prefix");if(!bit)width=7;else {if(!bits.get(1,bit))fail("truncated timestamp prefix");if(!bit)width=9;else {if(!bits.get(1,bit))fail("truncated timestamp prefix");width=bit?64:12;}}}
-    if(width&&!bits.get(width,x))fail("truncated timestamp delta");if(width&&width<64&&(x&(uint64_t(1)<<(width-1))))x|=(~uint64_t(0)<<width);int64_t dd;std::memcpy(&dd,&x,8);__int128 delta=previous+dd;__int128 next=(__int128)b+delta;if(next<std::numeric_limits<int64_t>::min()||next>std::numeric_limits<int64_t>::max())fail("timestamp overflow");b=(int64_t)next;std::memcpy(&temp[i],&b,8);previous=delta;
+   auto* times=temp;
+   if constexpr(QueryRead && !Raw){
+    if(data[2]){
+     times=stamps;
+     times[0]=temp[0];times[1]=temp[1];
+     combine=irregular=true;
+    }
+   }
+   size_t i=2;
+   if constexpr(QueryRead){
+    // Keep decoding short codes after a large change in sampling gap.
+    // A wide code has a four-bit prefix followed by a signed 64-bit
+    // payload. The checked reader handles the final partial word.
+    const uint8_t* payload=col[c]+16;
+    const size_t bytes=lengths[c]-16;
+    size_t pos=0;
+    static constexpr unsigned char widths[16]={0,0,0,0,0,0,0,0,7,7,7,7,9,9,12,64};
+    static constexpr unsigned char sizes[16]={1,1,1,1,1,1,1,1,9,9,9,9,12,12,16,68};
+    for(;i<count && bytes-(pos>>3)>=4;++i){
+     uint32_t word;
+     std::memcpy(&word,payload+(pos>>3),4);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+     word=__builtin_bswap32(word);
+#endif
+     word<<=pos&7;
+     const auto code=word>>28;
+     const unsigned w=widths[code];
+     const unsigned take=sizes[code];
+     if(w==64){
+      const size_t start=pos+4;
+      const unsigned off=start&7;
+      const size_t base=start>>3;
+      if(bytes-base<8+(off!=0))break;
+      uint64_t raw;
+      std::memcpy(&raw,payload+base,8);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+      raw=__builtin_bswap64(raw);
+#endif
+      if(off)raw=(raw<<off)|(payload[base+8]>>(8-off));
+      int64_t delta;
+      std::memcpy(&delta,&raw,8);
+      previous+=delta;
+     }else{
+      const unsigned sign=(1u<<w)>>1;
+      const unsigned low=(word>>(32-take))&((1u<<w)-1);
+      previous+=int(low^sign)-int(sign);
+     }
+     const __int128 next=__int128(b)+previous;
+     if(next<INT64_MIN || next>INT64_MAX)fail("timestamp overflow");
+     b=int64_t(next);
+     times[i]=uint64_t(b);
+     pos+=take;
+    }
+    bits=BitReader(payload+(pos>>3),bytes-(pos>>3));
+    uint64_t skip;
+    if(!bits.get(pos&7,skip))fail("truncated timestamp column");
+   }
+   for(;i<count;++i){uint64_t bit,x=0;unsigned width=0;if(!bits.get(1,bit))fail("truncated timestamp column");if(bit){if(!bits.get(1,bit))fail("truncated timestamp prefix");if(!bit)width=7;else {if(!bits.get(1,bit))fail("truncated timestamp prefix");if(!bit)width=9;else {if(!bits.get(1,bit))fail("truncated timestamp prefix");width=bit?64:12;}}}
+    if(width&&!bits.get(width,x))fail("truncated timestamp delta");if(width&&width<64&&(x&(uint64_t(1)<<(width-1))))x|=(~uint64_t(0)<<width);int64_t dd;std::memcpy(&dd,&x,8);__int128 delta=previous+dd;__int128 next=(__int128)b+delta;if(next<std::numeric_limits<int64_t>::min()||next>std::numeric_limits<int64_t>::max())fail("timestamp overflow");b=(int64_t)next;std::memcpy(&times[i],&b,8);previous=delta;
    }if(!bits.finished())fail("invalid timestamp padding");
    }
   }else if(c==1){
@@ -174,8 +245,26 @@ inline bool decode_gorilla_block(const uint8_t* data,size_t size,size_t count,It
     }
     size_t pos=0;
     unsigned width=0;
-    uint64_t pair_mask=0,pair_tag=0;
+    // A zero mask with a nonzero tag cannot match. This also covers
+    // the initial state before the first significant-bit window.
+    uint64_t pair_mask=0,pair_tag=1;
+    uint64_t value_mask=0;
     uint64_t previous=temp[0];
+    // Wide floating-point XORs often span the header word. Read
+    // again at the payload offset instead of abandoning the fast path
+    // for the entire block. The ninth byte is only needed across words.
+    auto wide=[&](size_t at,unsigned w){
+     uint64_t x;
+     const uint8_t* p=data_begin+(at>>3);
+     std::memcpy(&x,p,8);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+     x=__builtin_bswap64(x);
+#endif
+     const unsigned off=at&7;
+     x<<=off;
+     if(off+w>64)x|=uint64_t(p[8])>>(8-off);
+     return x>>(64-w);
+    };
     while(i<count && bytes-(pos>>3)>=8){
      uint64_t word;
      std::memcpy(&word,data_begin+(pos>>3),8);
@@ -183,13 +272,42 @@ inline bool decode_gorilla_block(const uint8_t* data,size_t size,size_t count,It
      word=__builtin_bswap64(word);
 #endif
      word<<=pos&7;
-     if((word&pair_mask)==pair_tag && pair_mask && i+1<count){
-      previous^=((word<<2)>>(64-width))<<trailing;
+     if((word&pair_mask)==pair_tag && i+1<count){
+      // A reused window has constant bit length. Inspect three pairs
+      // independently, then reconstruct their values in original order.
+      if(Raw && i+5<count && bytes-(pos>>3)>=22){
+       const unsigned jump=2*(width+2);
+       auto peek=[&](size_t off){
+        uint64_t bits;
+        std::memcpy(&bits,data_begin+(off>>3),8);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        bits=__builtin_bswap64(bits);
+#endif
+        return bits<<(off&7);
+       };
+       const auto y=peek(pos+jump),z=peek(pos+2*jump);
+       if((((y^pair_tag)|(z^pair_tag))&pair_mask)==0){
+        auto pair=[&](uint64_t bits){
+         const auto x0=((bits<<2)>>leading)&value_mask;
+         const auto x1=((bits<<(4+width))>>leading)&value_mask;
+         temp[i++]=previous^x0;
+         previous^=x0^x1;
+         temp[i++]=previous;
+        };
+        pair(word);pair(y);pair(z);
+        pos+=3*jump;
+        continue;
+       }
+      }
+      previous^=((word<<2)>>leading)&value_mask;
       temp[i++]=previous;
-      previous^=((word<<(4+width))>>(64-width))<<trailing;
+      previous^=((word<<(4+width))>>leading)&value_mask;
       pos+=2*(2+width);
      }else if((word>>62)==2 && width && width<=55){
-      previous^=((word<<2)>>(64-width))<<trailing;
+      previous^=((word<<2)>>leading)&value_mask;
+      pos+=2+width;
+     }else if((word>>62)==2 && width && bytes-(pos>>3)>=10){
+      previous^=wide(pos+2,width)<<trailing;
       pos+=2+width;
      }else if(!(word>>63)){
       ++pos;
@@ -197,13 +315,17 @@ inline bool decode_gorilla_block(const uint8_t* data,size_t size,size_t count,It
       const unsigned w=unsigned((word>>50)&63)+1;
       const unsigned l=unsigned((word>>56)&63);
       // A new window also carries two six-bit fields (14 header bits).
-      if(w>43 || w+l>64)break;
+      if(w+l>64 || (w>43 && bytes-(pos>>3)<11))break;
       leading=l;trailing=64-l-w;width=w;have=true;
       // Two consecutive 10 prefixes separated by width payload bits.
       // 2*(2+width) must fit in 57 bits. The mask tests only control bits.
       pair_tag=width<=26?((uint64_t(2)<<62)|(uint64_t(2)<<(60-width))):0;
       pair_mask=pair_tag|(pair_tag>>1);
-      previous^=((word<<14)>>(64-width))<<trailing;
+      if(!pair_mask)pair_tag=1;
+      // Place each reused payload at its final bit position and mask
+      // away following control bits. Both shifts are in [0, 63].
+      value_mask=(UINT64_MAX>>leading)&(UINT64_MAX<<trailing);
+      previous^=(width<=43?((word<<14)>>(64-width)):wide(pos+14,width))<<trailing;
       pos+=14+width;
      }else break;
      temp[i++]=previous;
@@ -235,6 +357,35 @@ inline bool decode_gorilla_block(const uint8_t* data,size_t size,size_t count,It
      if constexpr(CheckSegment){
       if(!version || version<min_version || version>max_version)
        fail("invalid segment record version");
+     }
+     if constexpr(QueryRead && !Raw){
+      if(irregular){
+       for(size_t stop=i+run;i<stop;++i){
+        std::memcpy(&out[i].t,&stamps[i],8);
+        if constexpr(CheckSegment){
+         if(i && out[i-1].t>=out[i].t)fail("unordered segment time column");
+        }
+        std::memcpy(&out[i].v,&temp[i],8);
+        out[i].version=version;
+       }
+       continue;
+      }
+     }
+     if(raw_times){
+      for(size_t stop=i+run;i<stop;++i){
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+       std::memcpy(&out[i].t,col[0]+8*i,8);
+#else
+       const auto stamp=get64(col[0]+8*i);
+       std::memcpy(&out[i].t,&stamp,8);
+#endif
+       if constexpr(CheckSegment){
+        if(i && out[i-1].t>=out[i].t)fail("unordered segment time column");
+       }
+       std::memcpy(&out[i].v,&temp[i],8);
+       out[i].version=version;
+      }
+      continue;
      }
      for(size_t stop=i+run;i<stop;++i){
       std::memcpy(&out[i].t,&first,8);
