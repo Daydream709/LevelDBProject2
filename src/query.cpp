@@ -313,6 +313,19 @@ class ScanImpl final:public ScanCursor {
     stream.summarized=std::exchange(stream.count,0);
     return stream.item;
    }
+   // A preceding prefix scan may already own every intersecting block.
+   // COUNT needs the first value; on a hit it can use the ordinary
+   // visible-prefix consumer without another block-index lookup.
+   if(operation==Operation::Count && windows.size()==1 && stream.entry.high>=end &&
+      stream.entry.block_count>1 && stream.segment->max_version<=view){
+    auto hit=s->segment_block_cache.find({stream.segment->file_id,
+               stream.entry.first_block+point/Segment::block_points});
+    if(hit){
+     stream.private_block=false;
+     stream.cached=std::move(hit);
+     return bind_block(stream,point,stream.cached->count);
+    }
+   }
    // The series bounds are also the block bounds for a single block.
    // If a boundary cuts it, a cached decode can bypass the index entirely.
    if(operation!=Operation::Sum&&operation!=Operation::Avg&&
@@ -1239,6 +1252,7 @@ class ScanImpl final:public ScanCursor {
   uint32_t block;
  };
  struct BlockPlan {
+  bool retain_jobs=false;
   std::unique_ptr<JobBlock[]> jobs;
   size_t total=0,wide=0;
   std::unique_ptr<uint32_t[]> row;
@@ -1295,9 +1309,9 @@ class ScanImpl final:public ScanCursor {
    for(size_t i=left;i<n;++i){order[i]=uint8_t(dst[i].series_id);dst[i].series_id=ids[order[i]];}
    return;
   }
-  constexpr unsigned bins=512;
-  const unsigned shift=delta<bins?0:64-__builtin_clzll(delta)-9;
-  uint64_t mask[11]={};
+  constexpr unsigned bins=1024;
+  const unsigned shift=delta<bins?0:64-__builtin_clzll(delta)-10;
+  uint64_t mask[19]={};
   if(delta>(UINT64_MAX>>8)){
    for(size_t i=0;i<n;++i){
     const auto& item=cols[i].scratch[row];
@@ -1323,7 +1337,7 @@ class ScanImpl final:public ScanCursor {
    mask[k/64]|=uint64_t(1)<<(k%64);
    table[k]=value;
   }
-  for(unsigned i=0;i<11;++i){
+  for(unsigned i=0;i<19;++i){
    auto bits=mask[i];
    while(bits){
     const auto packed=table[i*64+__builtin_ctzll(bits)];
@@ -1381,6 +1395,46 @@ class ScanImpl final:public ScanCursor {
   uint64_t lo=a[0]>>16,hi=lo;
   for(size_t i=1;i<n;++i){const auto t=a[i]>>16;lo=std::min(lo,t);hi=std::max(hi,t);}
   if(lo==hi)return;
+  // The input is stable by source and row. Two stable digit passes
+  // suffice for dense timestamps, even when all high bits coincide.
+  if(n>=2048 && hi-lo<(1u<<20)){
+   uint16_t lower[1024]={},upper[1024]={};
+   const uint64_t base=lo<<16;
+   for(size_t i=0;i<n;++i){
+    const auto t=(a[i]-base)>>16;
+    ++lower[t&1023];++upper[t>>10];
+   }
+   unsigned l=0,h=0;
+   for(unsigned i=0;i<1024;++i){
+    auto x=lower[i],y=upper[i];
+    lower[i]=l;l+=x;upper[i]=h;h+=y;
+   }
+   for(size_t i=0;i<n;++i)tmp[lower[((a[i]-base)>>16)&1023]++]=a[i];
+   for(size_t i=0;i<n;++i)a[upper[(tmp[i]-base)>>26]++]=tmp[i];
+   return;
+  }
+  // Direct placement for small, well-spread clusters. Retain the
+  // input until success so skewed keys can use stable subdivision.
+  if(n>=48 && n<=192 && hi-lo>=64 && depth==0 &&
+     (a[1]>>16)!=(a[0]>>16) && (a[n/2]>>16)!=(a[n/2+1]>>16)){
+   uint64_t cells[512+192],used[11]={};
+   const unsigned shift=16+(hi-lo<512?0:64-__builtin_clzll(hi-lo)-9);
+   const auto base=lo<<16;
+   size_t budget=n/2;
+   for(size_t i=0;i<n;++i){
+    auto v=a[i];unsigned k=(v-base)>>shift;
+    while(used[k>>6]&(uint64_t(1)<<(k&63))){
+     if(!budget--)goto subdivide;
+     const auto x=cells[k];cells[k]=std::min(x,v);v=std::max(x,v);++k;
+    }
+    cells[k]=v;used[k>>6]|=uint64_t(1)<<(k&63);
+   }
+   auto* out=a;
+   for(unsigned i=0;i<11;++i)for(auto m=used[i];m;m&=m-1)
+    *out++=cells[64*i+__builtin_ctzll(m)];
+   return;
+  }
+ subdivide:
   if(depth>=4 || n>512){distribute(a,tmp,n,0);return;}
   const uint64_t span=hi-lo;
   const unsigned shift=16+(span<64?0:64-__builtin_clzll(span)-6);
@@ -1406,19 +1460,65 @@ class ScanImpl final:public ScanCursor {
   }
   std::copy_n(tmp,n,a);
  }
- static void rank_times(uint64_t* a,uint64_t* tmp,size_t n,int64_t lo,int64_t hi){
-  const auto span=uint64_t(hi)-uint64_t(lo);
-  const unsigned shift=16+(span<2048?0:64-__builtin_clzll(span)-11);
+ // Count while constructing keys. Reuse the same permutation buffers
+ // as the ordinary stable radix path.
+ struct RankPass {
+  unsigned shift;
   uint16_t hist[2048]={};
-  for(size_t i=0;i<n;++i)++hist[a[i]>>shift];
-  unsigned total=0;
-  for(auto& x:hist){const auto len=x;x=total;total+=len;}
-  for(size_t i=0;i<n;++i)tmp[hist[a[i]>>shift]++]=a[i];
-  unsigned start=0;
-  if(shift>16)for(unsigned stop:hist){
-   if(stop-start>1)refine(tmp+start,a+start,stop-start,0);
-   start=stop;
+  explicit RankPass(uint64_t span):shift(16+(span<2048?0:64-__builtin_clzll(span)-11)){}
+  void add(uint64_t v){++hist[v>>shift];}
+  void scatter(uint64_t* a,uint64_t* tmp,size_t n){
+   unsigned total=0;
+   for(auto& x:hist){const auto len=x;x=total;total+=len;}
+   for(size_t i=0;i<n;++i)tmp[hist[a[i]>>shift]++]=a[i];
+   unsigned start=0;
+   if(shift>16)for(unsigned stop:hist){
+    if(stop-start>1)refine(tmp+start,a+start,stop-start,0);
+    start=stop;
+   }
   }
+ };
+ // A missing sample does not invalidate a regular time grid. Use the
+ // smallest sampled gap as a guess only; verify every offset exactly.
+ bool grid_order(Column* cols,size_t n,size_t rows,uint64_t low,uint64_t span,
+                 uint64_t* slots,Point* dst,uint8_t* order){
+  if(rows<16 || !span)return false;
+  uint64_t step=span;
+  for(size_t j=1;j<std::min<size_t>(rows,64);++j)
+   step=std::min(step,uint64_t(cols[0].scratch[j].t)-uint64_t(cols[0].scratch[j-1].t));
+  if(step<2 || span%step || span/step>=std::min<size_t>(8192,n*rows))return false;
+  const size_t width=span/step+1;
+  // The grid and column/row pair both fit in 16 bits. Use byte
+  // copies to share the key scratch without type punning.
+  auto* packed=reinterpret_cast<unsigned char*>(slots);
+  auto* perm=packed+2*n*rows;
+  uint16_t hist[8192];
+  std::fill_n(hist,width,0);
+  // For exact multiples the rounded-up reciprocal is exact here:
+  // offsets fit in 48 bits and the rounding error is less than one.
+  const uint64_t scale=UINT64_MAX/step+1;
+  for(size_t i=0;i<n;++i)for(size_t j=0;j<rows;++j){
+   const auto off=uint64_t(cols[i].scratch[j].t)-low;
+   const auto k=uint64_t((__uint128_t(off)*scale)>>64);
+   if(k>=width || k*step!=off)return false;
+   uint16_t bin=k;
+   std::memcpy(packed+2*(i*rows+j),&bin,2);++hist[k];
+  }
+  size_t sum=0;
+  for(size_t i=0;i<width;++i){auto len=hist[i];hist[i]=sum;sum+=len;}
+  // Stable scatter preserves the ID tie-breaker.
+  for(size_t i=0;i<n;++i)for(size_t j=0;j<rows;++j){
+   uint16_t bin,id=(i<<8)|j;
+   std::memcpy(&bin,packed+2*(i*rows+j),2);
+   std::memcpy(perm+2*hist[bin]++,&id,2);
+  }
+  for(size_t pos=0;pos<n*rows;++pos){
+   uint16_t id;std::memcpy(&id,perm+2*pos,2);
+   auto i=id>>8;
+   const auto& v=cols[i].scratch[uint8_t(id)];
+   order[pos]=uint8_t(i);dst[pos]={sorted[i],v.t,v.v};
+  }
+  return true;
  }
  void rank_overlap(size_t worker,Column* cols,size_t n,size_t rows,
                    int64_t low,int64_t high,Point* dst,uint8_t* order){
@@ -1430,9 +1530,11 @@ class ScanImpl final:public ScanCursor {
    if(!scratch)throw UnevenTimes{};
   }
   auto* a=scratch.get();
+  if(grid_order(cols,n,rows,uint64_t(low),uint64_t(high)-uint64_t(low),a,dst,order))return;
+  RankPass pass(uint64_t(high)-uint64_t(low));
   for(size_t i=0;i<n;++i)for(size_t j=0;j<rows;++j)
-   a[i*rows+j]=((uint64_t(cols[i].scratch[j].t)-uint64_t(low))<<16)|(i<<8)|j;
-  rank_times(a,a+n*rows,n*rows,low,high);a+=n*rows;
+   pass.add(a[i*rows+j]=((uint64_t(cols[i].scratch[j].t)-uint64_t(low))<<16)|(i<<8)|j);
+  pass.scatter(a,a+n*rows,n*rows);a+=n*rows;
   for(size_t j=0;j<n*rows;++j){
    const auto k=uint8_t(a[j]>>8);
    order[j]=k;
@@ -1478,7 +1580,9 @@ class ScanImpl final:public ScanCursor {
     const auto row=st.entry.first_block+base;
     if(run.file!=seg.file_id || run.first!=row){
      const auto nr=std::min<uint64_t>(span,st.entry.block_count-base);
-     if(!seg.page_cache->copy_run(seg.file_id,row,0,run.data.data(),nr*width)){
+     // Short runs are never published by this path. Avoid a shared
+     // cache lookup for every tiny fragment in a many-window scan.
+     if(st.entry.block_count<=2 || !seg.page_cache->copy_run(seg.file_id,row,0,run.data.data(),nr*width)){
       if(read_at(seg,run.data.data(),nr*width,off_t(seg.block_offset+row*width))!=nr*width)
        fail("truncated segment block run");
       seg.page_cache->record_run_read();
@@ -1519,10 +1623,11 @@ class ScanImpl final:public ScanCursor {
   if(page){
    auto* order=page->data.get()+bytes;
    if(order[expected*n]){
-    uint16_t pos[192]={};
+    const Item* next[192];
+    for(size_t i=0;i<n;++i)next[i]=cols[i].scratch.data();
     for(size_t j=0;j<expected*n;++j){
      const auto k=order[j];
-     const auto& v=cols[k].scratch[pos[k]++];
+     const auto& v=*next[k]++;
      *dst++={sorted[k],v.t,v.v};
     }
     return;
@@ -1574,16 +1679,33 @@ class ScanImpl final:public ScanCursor {
    const auto& j=jobs[i];
    const auto& seg=*heap.leaves[j.source].stream->segment;
    auto& c=cols[i];
-   c.count=seg.decode_block(j.meta,c.scratch,nullptr,nullptr,nullptr,true);
+   auto& decoded=s->segment_block_cache;
+   SegmentBlockKey block_key{seg.file_id,heap.leaves[j.source].stream->entry.first_block+j.block};
+   if(plan->retain_jobs){
+    if(auto b=decoded.find(block_key)){
+     c.count=b->count;
+     if(c.count!=j.meta.count)fail("invalid cached scan count");
+     std::copy_n(b->items.data(),c.count,c.scratch.data());
+    }else{
+     c.count=seg.decode_block(j.meta,c.scratch,nullptr,nullptr,nullptr,true);
+     if(c.count==j.meta.count && c.scratch[0].t==j.meta.first &&
+        c.scratch[c.count-1].t==j.meta.last)if(auto b=decoded.create(block_key)){
+      b->count=c.count;
+      std::copy_n(c.scratch.data(),c.count,b->items.data());
+      decoded.publish(block_key,std::move(b));
+     }
+    }
+   }else c.count=seg.decode_block(j.meta,c.scratch,nullptr,nullptr,nullptr,true);
    if(c.count!=j.meta.count || c.scratch[0].t!=j.meta.first ||
       c.scratch[c.count-1].t!=j.meta.last)fail("invalid scan block range");
   }
   plan->lengths[seq%slots]=count;
   if(page){
-   uint16_t pos[192]={};
+   const Item* next[192];
+   for(size_t i=0;i<n;++i)next[i]=cols[i].scratch.data();
    for(size_t j=0;j<count;++j){
     const auto k=page->data[bytes+j];
-    const auto& v=cols[k].scratch[pos[k]++];
+    const auto& v=*next[k]++;
     dst[j]={ids[k],v.t,v.v};
    }
    return;
@@ -1596,10 +1718,11 @@ class ScanImpl final:public ScanCursor {
    if(!scratch)throw UnevenTimes{};
   }
   auto* a=scratch.get();
+  RankPass pass(uint64_t(high)-uint64_t(low));
   size_t p=0;
   for(size_t i=0;i<n;++i)for(size_t j=0;j<cols[i].count;++j)
-   a[p++]=((uint64_t(cols[i].scratch[j].t)-uint64_t(low))<<16)|(i<<8)|j;
-  distribute(a,a+count,count,0);
+   pass.add(a[p++]=((uint64_t(cols[i].scratch[j].t)-uint64_t(low))<<16)|(i<<8)|j);
+  pass.scatter(a,a+count,count);a+=count;
   uint8_t order[192*stride_rows];
   for(size_t j=0;j<count;++j){
    const auto k=uint8_t(a[j]>>8);
@@ -1634,10 +1757,24 @@ class ScanImpl final:public ScanCursor {
    for(size_t i=0;i<size;++i){
     auto& st=*heap.leaves[i].stream;
     const auto& e=st.entry;
-    IndexPageCursor cursor;
+    const auto& seg=*st.segment;
+    if(e.first_block>seg.block_count || e.block_count>seg.block_count-e.first_block ||
+       (seg.block_entry_bytes!=Segment::summary_row && seg.block_entry_bytes!=Segment::base_row))
+     throw UnevenTimes{};
     uint64_t points=0;
+    // A planning pass touches many disjoint slices. Read just the
+    // matching index rows without displacing cached permutations.
+    uint8_t rows[Segment::BlockRun::index_bytes];
+    const auto width=seg.block_entry_bytes;
+    const size_t span=sizeof(rows)/width;
     for(uint32_t j=0;j<e.block_count;++j){
-     auto m=st.segment->read_block_index(e.first_block+j,false,&cursor);
+     if(j%span==0){
+      const auto len=std::min<size_t>(span,e.block_count-j)*width;
+      if(read_at(seg,rows,len,off_t(seg.block_offset+(e.first_block+j)*width))!=len)
+       fail("truncated scan block index");
+      if(seg.page_cache)seg.page_cache->record_run_read();
+     }
+     auto m=seg.parse_block_index(rows+(j%span)*width);
      if(!m.count || m.count>stride_rows || m.first>m.last ||
         m.first<e.low || m.last>e.high || (j && a[p-1].meta.last>=m.first))throw UnevenTimes{};
      a[p++]={m,uint32_t(i),j};points+=m.count;
@@ -1646,6 +1783,12 @@ class ScanImpl final:public ScanCursor {
    }
   }catch(const UnevenTimes&){release_tiles();return false;}
    catch(const std::runtime_error&){release_tiles();return false;}
+  // Keep all blocks that could contribute to this prefix, including
+  // the last intersecting block of each independently sampled series.
+  total=size_t(std::remove_if(a,a+total,[&](const JobBlock& j){
+   return j.meta.first>=end;
+  })-a);
+  if(total<groups*n){release_tiles();return false;}
   std::sort(a,a+total,[](const JobBlock& x,const JobBlock& y){
    return x.meta.first<y.meta.first || (x.meta.first==y.meta.first && x.source<y.source);
   });
@@ -1653,6 +1796,9 @@ class ScanImpl final:public ScanCursor {
    std::sort(a+i,a+std::min(i+n,total),[](const JobBlock& x,const JobBlock& y){
     return x.source<y.source || (x.source==y.source && x.block<y.block);
    });
+  // A clipped scan can fit the decoded LRU even when its full partition
+  // cannot. Retain whole validated blocks for the next aggregate.
+  plan->retain_jobs=windows.size()==1 && total<=s->segment_block_cache.capacity_blocks();
   plan->blocks=(total+n-1)/n;plan->total=total;plan->resume=start;
   slots=BlockPlan::depth;tile_width=n;tile_rows=stride_rows;
   start_tile(start);
@@ -1698,6 +1844,36 @@ class ScanImpl final:public ScanCursor {
   slots=4;tile_width=n;tile_rows=stride_rows;
   start_tile(start);
   return true;
+ }
+ // Large disjoint intervals: use two stable timestamp digits and
+ // finish the short runs in place. The low byte still orders tied IDs.
+ static void range_sort(uint64_t* a,uint64_t* tmp,size_t n){
+  if(n<32768){distribute<uint32_t>(a,tmp,n,0);return;}
+  uint64_t lo=a[0],hi=lo;
+  for(size_t i=1;i<n;++i){lo=std::min(lo,a[i]);hi=std::max(hi,a[i]);}
+  if(hi-lo<(1u<<18)){distribute<uint32_t>(a,tmp,n,0);return;}
+  const unsigned shift=64-__builtin_clzll(hi-lo)-18;
+  uint32_t hist[2048]={};
+  for(size_t i=0;i<n;++i)++hist[(a[i]-lo)>>(shift+7)];
+  uint32_t total=0;
+  for(auto& x:hist){auto len=x;x=total;total+=len;}
+  for(size_t i=0;i<n;++i)tmp[hist[(a[i]-lo)>>(shift+7)]++]=a[i];
+  size_t start=0;
+  for(const auto stop:hist){
+   if(stop==start)continue;
+   uint32_t bin[128]={};
+   for(auto i=start;i<stop;++i)++bin[((tmp[i]-lo)>>shift)&127];
+   total=start;
+   for(auto& x:bin){auto len=x;x=total;total+=len;}
+   for(auto i=start;i<stop;++i)a[bin[((tmp[i]-lo)>>shift)&127]++]=tmp[i];
+   for(const auto end:bin){
+    if(end==start+2){
+     auto x=a[start],y=a[start+1];
+     a[start]=std::min(x,y);a[start+1]=std::max(x,y);
+    }else if(end>start+2)distribute<uint32_t>(a+start,tmp+start,end-start,1);
+    start=end;
+   }
+  }
  }
  void order_range(size_t w,size_t p){
   auto* dst=tiles.get()+(p%slots)*plan->wide;
@@ -1755,12 +1931,28 @@ class ScanImpl final:public ScanCursor {
    }
    if(j!=pos[i]+e.count)fail("invalid range count");
   }
-  distribute<uint32_t>(a,a+count,count,0);
-  auto* order=reinterpret_cast<uint8_t*>(a+count);
+  // An already ordered majority column should not pass through
+  // every radix level. Sort the other keys and merge the two runs.
+  size_t major=0;
+  for(size_t i=0;i<n;++i){
+   const auto len=(i+1<n?pos[i+1]:count)-pos[i];
+   if(len>count/2){
+    major=len;
+    std::rotate(a,a+pos[i],a+pos[i]+len);
+    break;
+   }
+  }
+  auto* ordered=a;
+  if(major){
+   distribute<uint32_t>(a+major,a+count,count-major,0);
+   std::merge(a,a+major,a+major,a+count,a+count);
+   ordered=a+count;
+  }else range_sort(a,a+count,count);
+  auto* order=reinterpret_cast<uint8_t*>(major?a:a+count);
   for(j=0;j<count;++j){
-   const auto k=uint8_t(a[j]);order[j]=k;
+   const auto k=uint8_t(ordered[j]);order[j]=k;
    double value;std::memcpy(&value,vals+pos[k]++,sizeof(double));
-   dst[j]={ids[k],int64_t(uint64_t(low)+(a[j]>>8)),value};
+   dst[j]={ids[k],int64_t(uint64_t(low)+(ordered[j]>>8)),value};
   }
   if(cache)cache->publish_order(key,bytes,order,count);
  }
@@ -2127,7 +2319,15 @@ class ScanImpl final:public ScanCursor {
    }
   }
   if(j!=size || !points || !ensure_team())return false;
-  if(clipped)return !crossed_rows && try_blocks(start,size);
+  if(clipped){
+   if(crossed_rows)return false;
+   if(try_blocks(start,size))return true;
+   // Full blocks remain the unit of ordering and cache publication.
+   // The consumer already trims the visible slice at the query end.
+   for(size_t i=0;i<size;++i)
+    if(heap.leaves[i].stream->entry.low<start)return false;
+   return try_jobs(start,size);
+  }
   if(points*8<__int128(span)*n){
    if(!crossed_rows && (try_blocks(start,size) || try_ranges(start,size) || try_jobs(start,size)))return true;
    constexpr size_t rows=64,depth=4;
@@ -2539,6 +2739,157 @@ class ScanImpl final:public ScanCursor {
   static constexpr size_t batch=8,chunk=8;
  };
  std::unique_ptr<SparseWindow> sparse;
+ // Give each worker a whole series. Even when storage and aggregate
+ // boundaries differ, no floating-point partial sums need to be merged.
+ struct SeriesPlan {
+  bool reuse=false;
+  struct Lane {
+   size_t first=0,stop=0,block=0,pos=0,len=0;
+   Segment::BlockRun run;
+   std::array<Item,Segment::block_points> items;
+  };
+  MemoryCharge charge;
+  std::unique_ptr<Lane[]> lanes;
+  std::unique_ptr<typename SparseWindow::Input[]> inputs;
+  std::unique_ptr<AggregateResult[]> rows;
+  size_t buckets=0,base=0,take=0,read=0,last=0;
+  static constexpr size_t batch=8;
+ };
+ std::unique_ptr<SeriesPlan> series_plan;
+ bool prepare_series(int64_t start){
+  if(team_disabled || !heap.empty() || start!=aggregate_start ||
+     (operation!=Operation::Sum && operation!=Operation::Avg))return false;
+  const auto n=sorted.size(),files=segments.size();
+  if(n<8 || n>IndexPageCache::pack_limit || !files)return false;
+  // A large directory need not contain every selected ID in every
+  // file. Bound per-series storage and fall back on actual overflow.
+  const auto stride=std::min<size_t>(files,65536/n);
+  const auto last=bucket_for(end-1);
+  if(last>=512 || last<1)return false;
+  using Input=typename SparseWindow::Input;
+  auto q=std::unique_ptr<SeriesPlan>(new(std::nothrow) SeriesPlan);
+  if(!q || !q->charge.try_acquire(s->memory,sizeof(SeriesPlan)+n*(stride*sizeof(Input)+
+      sizeof(typename SeriesPlan::Lane)+SeriesPlan::batch*sizeof(AggregateResult))))return false;
+  q->lanes.reset(new(std::nothrow) typename SeriesPlan::Lane[n]);
+  q->inputs.reset(new(std::nothrow) Input[n*stride]);
+  if(!q->inputs || !q->lanes)return false;
+  for(size_t i=0;i<n;++i)q->lanes[i].first=q->lanes[i].stop=i*stride;
+  bool prefix=false;
+  uint64_t work=0;
+  size_t hits=0,active=0;
+  uint64_t points=0,largest=0;
+  for(const auto& ref:segments){
+   const auto& seg=*ref.segment;
+   if(!seg.series_count)continue;
+   if(seg.max_version>view || seg.block_entry_bytes!=Segment::summary_row)return false;
+   std::array<SegmentEntry,IndexPageCache::pack_limit> entries{};
+   if(!seg.page_cache || !seg.page_cache->find_pack(seg.file_id,sorted,entries.data())){
+    IndexPageCursor cursor;cursor.sparse=true;cursor.pack_probe=true;
+    visit_bounded(seg,cursor,[&](size_t i,const SegmentEntry& e){entries[i]=e;});
+   }
+   for(size_t i=0;i<n;++i){
+    const auto& e=entries[i];
+    if(!e.count || e.high<start || e.low>=end)continue;
+    if(q->lanes[i].stop==(i+1)*stride || !e.block_count || e.count>UINT64_MAX-points)return false;
+    // A left cut still needs a seek. A right cut can stop when the
+    // next item is past the last bucket. Estimate useful work only.
+    if(e.low<start && e.block_count>16)return false;
+    if(e.high>=end && e.block_count>16){
+     if(windows.size()!=1 || e.low<start)return false;
+     const auto span=uint64_t(e.high)-uint64_t(e.low);
+     const auto width=uint64_t(end)-uint64_t(e.low);
+     work+=uint64_t((__uint128_t(width)*e.count)/(__uint128_t(span)+1));
+     prefix=true;
+    }else work+=e.count;
+    q->inputs[q->lanes[i].stop++]={&seg,e};++hits;points+=e.count;
+   }
+  }
+  if(work<n*16*Segment::block_points ||
+     (!prefix && points<Segment::block_points*s->segment_block_cache.capacity_blocks()))return false;
+  for(size_t i=0;i<n;++i){
+   auto& l=q->lanes[i];
+   if(l.first==l.stop)continue;
+   ++active;
+   auto* a=q->inputs.get();
+   std::sort(a+l.first,a+l.stop,[](const Input& x,const Input& y){return x.e.low<y.e.low;});
+   uint64_t len=0;
+   for(auto j=l.first;j<l.stop;++j){
+    if(j>l.first && a[j-1].e.high>=a[j].e.low)return false;
+    len+=a[j].e.count;
+   }
+   largest=std::max(largest,len);
+  }
+  if(active<8 || largest>points/4)return false;
+  q->rows.reset(new(std::nothrow) AggregateResult[n*SeriesPlan::batch]);
+  if(!q->rows || !ensure_team())return false;
+  lease->reserve_heads(hits,0);
+  q->reuse=prefix;
+  q->buckets=last+1;
+  series_plan=std::move(q);team->reducing=this;
+  return true;
+ }
+ void sum_series(size_t i){
+  auto& q=*series_plan;
+  auto& lane=q.lanes[i];
+  for(size_t j=0;j<q.take;++j){
+   auto& row=q.rows[j*sorted.size()+i];
+   const auto bs=__int128(aggregate_start)+__int128(q.base+j)*aggregate_window;
+   const auto be=int64_t(std::min<__int128>(end,bs+aggregate_window));
+   row.count=0;
+   double sum=0;
+   for(;;){
+    if(lane.pos==lane.len){
+     if(lane.first==lane.stop)break;
+     const auto& in=q.inputs[lane.first];
+     if(in.e.low>=be)break;
+     auto block=q.reuse?s->segment_block_cache.find({in.seg->file_id,in.e.first_block+lane.block}):nullptr;
+     if(block){
+      lane.len=block->count;
+      std::copy_n(block->items.data(),lane.len,lane.items.data());
+     }else lane.len=in.seg->read_run_block(in.e,lane.block,lane.items,lane.run,true);
+     if(!lane.len || lane.items[0].t<in.e.low || lane.items[lane.len-1].t>in.e.high)
+      fail("invalid series aggregate block");
+     lane.pos=0;
+     if(++lane.block==in.e.block_count){lane.block=0;++lane.first;}
+    }
+    auto* items=lane.items.data();
+    if(!q.base && !j){
+     while(lane.pos<lane.len && items[lane.pos].t<aggregate_start)++lane.pos;
+     if(lane.pos==lane.len)continue;
+    }
+    if(items[lane.pos].t>=be)break;
+    size_t a=lane.pos,b=lane.len;
+    if(items[b-1].t>=be){
+     b=a+1;
+     while(items[b].t<be)++b;
+    }
+    if(!row.count)sum=items[a++].v;
+    for(;a<b;++a)sum+=items[a].v;
+    row.count+=b-lane.pos;lane.pos=b;
+   }
+   if(row.count)row={sorted[i],int64_t(bs),be,row.count,sum};
+  }
+ }
+ bool series_next(AggregateResult& out){
+  auto& q=*series_plan;
+  if(!test_pause_used){test_pause_used=true;pause_query_for_test("next");}
+  for(;;){
+   if(q.read<q.last){
+    const auto& row=q.rows[q.read++];
+    if(!row.count)continue;
+    out=row;
+    if(operation==Operation::Avg)out.value/=double(out.count);
+    if(q.read==q.last && q.base+q.take==q.buckets)close();
+    return true;
+   }
+   q.base+=q.take;
+   if(q.base==q.buckets){close();return false;}
+   q.take=std::min(q.base?SeriesPlan::batch:size_t(1),q.buckets-q.base);
+   q.read=0;q.last=q.take*sorted.size();
+   team->run(sorted.size());
+   while(q.last && !q.rows[q.last-1].count)--q.last;
+  }
+ }
  bool prepare_sparse(int64_t start){
   const size_t n=sorted.size();
   const auto width=s->time_window_ticks;
@@ -2588,6 +2939,7 @@ class ScanImpl final:public ScanCursor {
   return true;
  }
  void reduce_group(size_t job){
+  if(series_plan){sum_series(job);return;}
   auto& q=*sparse;
   const size_t first=job*SparseWindow::chunk;
   std::array<Item,Segment::block_points> items;
@@ -2772,7 +3124,7 @@ class ScanImpl final:public ScanCursor {
   }
 #if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN) && defined(TSDB_STREAM_SCAN_INDEX)
   if constexpr(AggregateOrder && Counting){
-   if(prepare_sparse(start))return true;
+   if(prepare_sparse(start) || prepare_series(start))return true;
   }
 #endif
 #if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN)
@@ -2829,6 +3181,13 @@ class ScanImpl final:public ScanCursor {
    if constexpr(!AggregateOrder && !Counting){
     if((e.low<start || e.high>=end) && windows.size()>1 && e.block_count>=3)
      covered_blocks+=e.block_count;
+    else if(windows.size()==1 && e.low>=start && e.high>=end && e.block_count>=3){
+     // A wide single partition can contain many sampling rates.
+     // Estimate only the covered fraction for scheduling, never for filtering.
+     const auto span=uint64_t(e.high)-uint64_t(e.low);
+     const auto prefix=uint64_t(end)-uint64_t(e.low);
+     covered_blocks+=size_t((__uint128_t(prefix)*e.block_count)/(__uint128_t(span)+1));
+    }
    }
    // Count only fully covered blocks for operations that need every value.
    // Keep short streams in the LRU: there is no reusable interior pair.
@@ -2967,6 +3326,18 @@ class ScanImpl final:public ScanCursor {
   // Estimate without multiplying: a stream can overflow the cache across partitions.
   const size_t partitions=AggregateOrder?1:std::max<size_t>(1,windows.size());
   stream_large_scan=capacity && covered_blocks>capacity/partitions;
+#if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN)
+  // A disk-only partition with a full wave of blocks per column can
+  // amortize a parallel plan even when the decoded LRU could hold it.
+  if constexpr(!AggregateOrder && !Counting){
+   if(!team_disabled && sorted.size()>=8 &&
+      sorted.size()<=DecodeTeam::capacity && capacity &&
+      ((windows.size()==1 && covered_blocks>=BlockPlan::depth*sorted.size()) ||
+       (windows.size()>1 && covered_blocks>=groups*sorted.size()) ||
+       (covered_blocks>=2*sorted.size() && partitions>=BlockPlan::depth)))
+    stream_large_scan=true;
+  }
+#endif
 #ifdef TSDB_STREAM_SCAN_INDEX
   if constexpr(AggregateOrder&&Counting){
    // Avoid probing for full runs on aggregate-only workloads where the
@@ -3061,6 +3432,7 @@ class ScanImpl final:public ScanCursor {
   try{
 #if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN) && defined(TSDB_STREAM_SCAN_INDEX)
    if(sparse)return sparse_next(out);
+   if(series_plan)return series_next(out);
 #endif
    if(!have_current){if(heap.empty()){close();return false;}current=heap.top();heap.pop();have_current=true;}
    const uint64_t row_bucket=current.bucket,row_id=current.id;
@@ -3146,7 +3518,7 @@ class ScanImpl final:public ScanCursor {
   team_charge=MemoryCharge{};
 #endif
 #if defined(TSDB_PARALLEL_DECODE) && defined(TSDB_FAST_QUERY_READS) && !defined(TSDB_BATCH_SCAN) && defined(TSDB_STREAM_SCAN_INDEX)
-  if constexpr(AggregateOrder && Counting)sparse.reset();
+  if constexpr(AggregateOrder && Counting){sparse.reset();series_plan.reset();}
 #endif
   reset_partition();
   std::vector<WindowRef>().swap(windows);

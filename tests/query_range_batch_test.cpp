@@ -1074,5 +1074,170 @@ int main(){auto root=std::filesystem::temp_directory_path()/("tsdb-query-range-b
   auto fresh=db->aggregate(ids,0,45056,1024,Operation::Count);
   while(fresh->next(a))assert(a.bucket_start>=8192);
  }
+
+ // A generous decoded cache should not prevent parallel scans over
+ // unequal series. Exercise partial blocks, timestamp ties and warm replay.
+ {
+  Options o;o.background_maintenance=false;
+  const auto path=(root/"adaptive-uneven").string();
+  auto db=DB::open(path,o);
+  std::vector<uint64_t> ids;
+  for(uint64_t id=1;id<=24;++id)ids.push_back(id);
+  std::vector<Point> model;
+  constexpr int64_t gap=1000000000000LL;
+  for(int phase=0;phase<2;++phase){
+   std::vector<Point> batch;
+   for(auto id:ids){
+    for(int j=0;j<4100;++j){
+     if(id==7 && j%5==0)continue;
+     batch.push_back({id,phase*gap+j*100+int64_t(id%3),double(id*5000+j)});
+    }
+   }
+   db->write_batch(batch);db->checkpoint();
+   model.insert(model.end(),batch.begin(),batch.end());
+  }
+  assert(db->metrics().adaptive_windows && db->metrics().time_windows>=2);
+  for(int round=0;round<2;++round){
+   verify_sparse(ids,*db,model,0,gap+500000,gap/2,Operation::Sum);
+   verify_sparse(ids,*db,model,51201,gap+308003,gap/2,Operation::Min);
+   auto cursor=db->scan(ids,0,gap+500000);
+   Point p;
+   for(int i=0;i<100;++i)assert(cursor->next(p));
+   cursor->close();
+   assert(!db->metrics().active_query_heads);
+  }
+ }
+ // Two compact bursts separated by a large gap. Check stable tie
+ // ordering at digit boundaries, including replay and partial ranges.
+ {
+  Options o;o.background_maintenance=false;
+  auto db=DB::open((root/"burst-order").string(),o);
+  std::vector<Point> model;
+  std::vector<uint64_t> ids;
+  for(uint64_t i=0;i<64;++i)ids.push_back(i);
+  constexpr int64_t span=100000000000LL;
+  for(int phase=0;phase<2;++phase){
+   std::vector<Point> batch;
+   for(auto id:ids)for(int j=0;j<1024;++j){
+    auto t=phase*span+int64_t(id%2)*span/2+j*1024+int64_t((id%5)*255);
+    batch.push_back({id,t,j%2?double(id):-0.0});
+   }
+   db->write_batch(batch);db->checkpoint();
+   model.insert(model.end(),batch.begin(),batch.end());
+  }
+  for(int i=0;i<2;++i)verify_sparse(ids,*db,model,0,2*span,span,Operation::Count);
+  verify_sparse(ids,*db,model,1023,2*span-1,span/2,Operation::Max);
+ }
+ // Parallel sums preserve series order across files, empty buckets,
+ // cancellation, and partial final buckets. Exercise early close too.
+ {
+  Options o;o.background_maintenance=false;o.segment_block_cache_bytes=1<<20;
+  auto db=DB::open((root/"series-sums").string(),o);
+  std::vector<uint64_t> ids;
+  for(uint64_t i=0;i<16;++i)ids.push_back(i);
+  const double values[]={1e16,1,-1e16,3,-0.,0.,std::numeric_limits<double>::infinity(),
+                         std::numeric_limits<double>::quiet_NaN()};
+  std::vector<Point> model;
+  for(int phase=0;phase<2;++phase){
+   std::vector<Point> batch;
+   for(auto id:ids)for(int j=0;j<3072;++j){
+    const auto t=phase*12000+j*3+int64_t(id%3);
+    batch.push_back({id,t,id==0?-0.:values[j%(id<12?6:8)]});
+   }
+   db->write_batch(batch);db->checkpoint();
+   model.insert(model.end(),batch.begin(),batch.end());
+  }
+  for(auto op:{Operation::Sum,Operation::Avg}){
+   verify_sparse(ids,*db,model,0,22000,471,op);
+   verify_sparse(ids,*db,model,51,21000,471,op);
+   auto scan=db->aggregate(ids,0,22000,471,op);
+   AggregateResult r;assert(scan->next(r));scan->close();
+   assert(!db->metrics().active_query_heads);
+  }
+ }
+ // Short fragments cross the producer ring several times. Move the
+ // majority column away from slot zero to test tie ordering after rotation.
+ for(bool skew:{false,true}){
+  Options o;o.background_maintenance=false;o.time_window_ticks=10000;
+  o.segment_block_cache_bytes=1<<20;
+  auto db=DB::open((root/(skew?"major-range":"paired-runs")).string(),o);
+  std::vector<uint64_t> ids;
+  for(uint64_t i=0;i<12;++i)ids.push_back(i);
+  std::vector<Point> model;
+  for(int w=0;w<12;++w){
+   std::vector<Point> batch;
+   for(auto id:ids){
+    int count=skew?(id==7?4500:250):400;
+    for(int j=0;j<count;++j)
+     batch.push_back({id,10000*w+j*(skew?2:24)+int64_t(id%2),double(j)});
+   }
+   db->write_batch(batch);db->checkpoint();
+   model.insert(model.end(),batch.begin(),batch.end());
+  }
+  for(int pass=0;pass<2;++pass)verify_sparse(ids,*db,model,0,120000,5000,Operation::Count);
+  auto it=db->scan(ids,0,120000);Point p;
+  for(int i=0;i<13000;++i)assert(it->next(p));
+  it->close();assert(!db->metrics().active_query_heads);
+ }
+ // Reuse a clipped block in a longer scan. Check grid ties, missing
+ // samples, and a late off-grid point against the sorted reference.
+ for(int mode=0;mode<3;++mode){
+  Options o;o.time_window_ticks=100000000;o.background_maintenance=false;
+  o.segment_block_cache_bytes=1<<20;
+  auto db=DB::open((root/("prefix-grid-"+std::to_string(mode))).string(),o);
+  std::vector<uint64_t> ids;
+  std::vector<Point> model;
+  for(uint64_t id=0;id<16;++id){
+   ids.push_back(id);
+   for(int j=0;j<6144;++j){
+    int64_t t=mode?(2*j+(j+id)%2)*100:j*(1+id%4*3);
+    if(mode==2 && id==13 && j==5354)++t;
+    model.push_back({id,t,double(j)});
+   }
+  }
+  db->write_batch(model);db->checkpoint();
+  int64_t end=mode?1140001:18013;
+  auto it=db->scan(ids,0,end);Point p;assert(it->next(p));it->close();
+  assert(!db->metrics().active_query_heads);
+  for(int pass=0;pass<2;++pass)verify_sparse(ids,*db,model,0,end,1000,Operation::Count);
+  verify_sparse(ids,*db,model,0,1500000,1000,Operation::Sum);
+  verify_sparse(ids,*db,model,101,end-14,1000,Operation::Min);
+ }
+ // One large window with unequal sampling rates and a right cut.
+ // The sum must keep its order across both cached and uncached blocks.
+ for(int mode=0;mode<2;++mode){
+  Options o;o.time_window_ticks=10000000;o.background_maintenance=false;
+  o.segment_block_cache_bytes=mode?8<<20:0;
+  auto db=DB::open((root/("prefix-reduce-"+std::to_string(mode))).string(),o);
+  std::vector<uint64_t> ids;
+  std::vector<Point> model;
+  const double values[]={1e16,1.,-1e16,-0.,3.};
+  for(uint64_t i=0;i<12;++i){
+   ids.push_back(i);
+   for(int j=0;j<9216;++j)model.push_back({i,j*int64_t(i<8?7:29),values[j%5]});
+  }
+  db->write_batch(model);db->checkpoint();
+  for(auto op:{Operation::Avg,Operation::Sum,Operation::Count})
+   verify_sparse(ids,*db,model,0,52143,999,op);
+  auto q=db->aggregate(ids,0,52143,999,Operation::Avg);
+  AggregateResult a;assert(q->next(a));q->close();
+  assert(!db->metrics().active_query_heads);
+ }
+ // Overlapping times and unequal columns within disjoint ranges.
+ {
+  Options o;o.time_window_ticks=100000000;o.background_maintenance=false;
+  auto db=DB::open((root/"range-digits").string(),o);
+  std::vector<uint64_t> ids;
+  std::vector<Point> model;
+  for(uint64_t id=0;id<16;++id)ids.push_back(id);
+  for(int w=0;w<4;++w){
+   std::vector<Point> batch;
+   for(auto id:ids)for(int j=0;j<2400+int(id)*35;++j)
+    batch.push_back({id,int64_t(w)*100000000+int64_t(j)*int64_t(30000-id*76),double(j)});
+   db->write_batch(batch);db->checkpoint();
+   model.insert(model.end(),batch.begin(),batch.end());
+  }
+  for(int i=0;i<2;++i)verify_sparse(ids,*db,model,0,400000000,1000000,Operation::Max);
+ }
  std::filesystem::remove_all(root);
 }
