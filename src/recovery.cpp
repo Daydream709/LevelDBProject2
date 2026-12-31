@@ -7,7 +7,8 @@ using namespace internal;
 namespace {
 // Validate the entire frame before reserving watermarks. A partial checkpoint
 // can retry this operation without having installed a prefix of the batch.
-void replay_compact(DB::State& state, Version version, const std::vector<uint8_t>& payload) {
+void replay_compact(DB::State& state, Version version, const std::vector<uint8_t>& payload,
+                    WindowLayout* next, const WindowDecision& decision) {
  const size_t points = get32(payload.data());
  const size_t runs = get32(payload.data() + 4);
  if (!points || points > max_wal_batch_points || !runs || runs > points ||
@@ -45,6 +46,7 @@ void replay_compact(DB::State& state, Version version, const std::vector<uint8_t
    last = item.t;
    known = true;
   });
+  if(next) next->estimate.observe(id, int64_t(get64(data+16)), last, count);
   ids.push_back(id);
   remaining -= count;
   offset += bytes;
@@ -53,6 +55,7 @@ void replay_compact(DB::State& state, Version version, const std::vector<uint8_t
  std::sort(ids.begin(), ids.end());
  if (std::adjacent_find(ids.begin(), ids.end()) != ids.end()) fail("duplicate compact WAL series");
  if (added > state.max_series - state.historical_series) fail("series limit exceeded during WAL replay");
+ if(next) next->replay_estimate(points,decision);
  if (!state.high->reserve_batch(ids)) throw ReplayCheckpointNeeded{};
 
  offset = 8;
@@ -62,6 +65,7 @@ void replay_compact(DB::State& state, Version version, const std::vector<uint8_t
   const auto count = get32(data + 8);
   int64_t last = 0;
   InstallRange(data, count, version, true).visit([&](const Item& item) {
+   if(next) next->assign(item.t);
    state.series->append(id, item);
    last = item.t;
   });
@@ -139,7 +143,7 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
  auto recovery_start=std::chrono::steady_clock::now();
  auto options=requested;
  options.flush_points=effective_flush_points(requested);
- if(!options.max_memory_bytes||!options.max_buffer_points||!options.flush_points||options.flush_points>options.max_buffer_points||!options.max_frozen_generations||!options.max_pending_flush_bytes||options.time_window_ticks<=0||options.segment_target_bytes<4096||options.compaction_trigger_files<2||options.compaction_backpressure_files<=options.compaction_trigger_files||options.compaction_max_input_bytes<options.segment_target_bytes||!options.max_active_queries||!options.max_query_series||!options.max_active_query_series||!options.max_active_query_heads||!options.max_series)fail("invalid memory, flush, window, compaction, query, series, or index limits");
+ if(!options.max_memory_bytes||!options.max_buffer_points||!options.flush_points||options.flush_points>options.max_buffer_points||!options.max_frozen_generations||!options.max_pending_flush_bytes||options.time_window_ticks<0||options.segment_target_bytes<4096||options.compaction_trigger_files<2||options.compaction_backpressure_files<=options.compaction_trigger_files||options.compaction_max_input_bytes<options.segment_target_bytes||!options.max_active_queries||!options.max_query_series||!options.max_active_query_series||!options.max_active_query_heads||!options.max_series)fail("invalid memory, flush, window, compaction, query, series, or index limits");
  if(options.group_commit_wait_us>1000000)fail("group commit wait exceeds one second");
  ensure_directory(dir);auto s=std::make_shared<State>();s->memory->maximum=options.max_memory_bytes;s->high=std::make_unique<WatermarkCache>(s->memory,options.high_watermark_cache_bytes);s->segment_block_cache.configure(s->memory,options.segment_block_cache_bytes);s->segment_index_cache.configure(s->memory,options.segment_index_cache_bytes);s->index_budget->page_cache=&s->segment_index_cache;auto block_reclaim=std::move(s->memory->reclaim);auto* index_cache=&s->segment_index_cache;s->memory->reclaim=[block_reclaim=std::move(block_reclaim),index_cache](size_t bytes){index_cache->reclaim(bytes);block_reclaim(bytes);};s->series=std::make_shared<Series>(s->budget,s->memory);s->directory=dir;s->budget->maximum=options.max_buffer_points;s->flush_points=options.flush_points;s->max_frozen_generations=options.max_frozen_generations;s->max_pending_flush_bytes=options.max_pending_flush_bytes;s->time_window_ticks=options.time_window_ticks;s->segment_target_bytes=options.segment_target_bytes;s->compaction_trigger_files=options.compaction_trigger_files;s->compaction_backpressure_files=options.compaction_backpressure_files;s->compaction_max_input_bytes=options.compaction_max_input_bytes;s->group_commit=options.group_commit;s->group_commit_wait_us=options.group_commit_wait_us;s->background_maintenance=options.background_maintenance;s->write_profiling=options.write_profiling;s->write_profile.enabled=options.write_profiling;
  s->reuse_install_workers=options.reuse_install_workers;
@@ -153,11 +157,13 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
  s->max_active_queries=options.max_active_queries;s->max_query_series=options.max_query_series;s->max_active_query_series=options.max_active_query_series;s->max_active_query_heads=options.max_active_query_heads;s->max_series=options.max_series;
  auto lock=dir+"/LOCK"; s->lock_fd=::open(lock.c_str(),O_CREAT|O_RDWR|O_CLOEXEC,0644); if(s->lock_fd<0) sysfail("open lock"); if(flock(s->lock_fd,LOCK_EX|LOCK_NB)<0) sysfail("database locked");
  bool established=root_exists(dir,s->time_window_ticks,s->root_format);
+ if(!established && !s->time_window_ticks) s->root_format=RootFormat::Adaptive;
  check_database_files(dir,established);
  auto path=dir+"/WAL"; s->fd=::open(path.c_str(),O_RDWR|O_APPEND|O_CLOEXEC|(established?0:O_CREAT),0644); if(s->fd<0) sysfail(established?"open required WAL":"open WAL");
  sync_directory(dir);
  struct stat initial_wal;if(fstat(s->fd,&initial_wal)<0)sysfail("stat recovery WAL");s->recovery.wal_size_bytes=uint64_t(initial_wal.st_size);
  auto checkpoint_start=std::chrono::steady_clock::now();auto manifest=load_manifest(dir,s->time_window_ticks,s->max_series,s->index_budget);
+ s->layout=s->checkpoint_layout=std::move(manifest.layout);
  fault("checkpoint_recovery_loaded");
  std::sort(manifest.segments.begin(),manifest.segments.end(),[](const auto& a,const auto& b){
   return std::tie(a.segment->window_id,a.segment->file_id)<std::tie(b.segment->window_id,b.segment->file_id);
@@ -185,11 +191,19 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
     fail("legacy WAL; open the previous version and export the data before creating a new database");
    if(n<sizeof head) {torn=true;break;}
    if(get32(head)!=wal_magic)fail("invalid WAL format at offset "+std::to_string(pos));
-   const uint32_t len=get32(head+4),type=get32(head+16);
+   const uint32_t length=get32(head+4),tag=get32(head+16);
+   const uint32_t type=tag & ~WindowDecision::flag;
+   const bool extended=tag!=type;
+   if(extended && (!s->layout || (type!=1 && type!=4 && type!=5)))
+    fail("invalid adaptive WAL record");
+   if(s->layout && type==4 && !extended)fail("missing bulk window policy");
+   const size_t extra=extended ? (type==4 ? WindowEstimator::encoded_bytes : WindowDecision::bytes) : 0;
+   if(length<extra)fail("invalid adaptive WAL length");
+   const size_t len=length-extra;
    const Version ver=get64(head+8);
    // Earlier bulk writes committed through MANIFEST. Their 8-byte version
    // markers can remain in the WAL after upgrading to reference frames.
-   const bool bulk_marker=type==4&&len==8;
+   const bool bulk_marker=type==4&&!extended&&len==8;
    if(type==3){
      // A crash after the new manifest is durable but before WAL rotation leaves
      // the older WAL intact. Its base marker can therefore precede the
@@ -206,12 +220,14 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
      if(wal_last==std::numeric_limits<Version>::max()||ver!=wal_last+1)fail("WAL version discontinuity");
    }
    // Only a complete frame advances the durable prefix or changes visible state.
-   const size_t frame_bytes=wal_header_bytes+len;
+   const size_t frame_bytes=wal_header_bytes+length;
    if(frame_bytes>size_t(std::numeric_limits<off_t>::max()-pos))fail("recovery WAL position overflow");
    MemoryCharge recovery_frame_memory;
    recovery_frame_memory.acquire(s->memory,len);
    std::vector<uint8_t> payload(len);
-   if(wal_read(payload.data(),len,pos+wal_header_bytes)!=len){torn=true;break;}
+   std::array<uint8_t, WindowEstimator::encoded_bytes> prefix;
+   if((extra && wal_read(prefix.data(),extra,pos+wal_header_bytes)!=extra) ||
+      wal_read(payload.data(),len,pos+wal_header_bytes+extra)!=len){torn=true;break;}
    if(type==3){
      if(get64(payload.data())!=ver)fail("WAL base marker requires matching checkpoint");
    }else if(bulk_marker){
@@ -223,9 +239,17 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
      }
    }else if(ver>checkpoint_version){
       auto apply=[&]{
-       if(type==4)s->replay_bulk(ver,payload);
-       else if(type==5)replay_compact(*s,ver,payload);
-       else s->apply(uint8_t(type),ver,payload.data(),len);
+       std::shared_ptr<WindowLayout> next;
+       WindowDecision decision;
+       if(s->layout) {
+        next=std::make_shared<WindowLayout>(*s->layout);
+        if(type==4) next->restore_bulk(prefix.data(),extra);
+        else if(extended) decision.decode(prefix.data());
+       }
+       if(type==4)s->replay_bulk(ver,payload,next.get());
+       else if(type==5)replay_compact(*s,ver,payload,next.get(),decision);
+       else s->apply(uint8_t(type),ver,payload.data(),len,next.get(),decision);
+       s->layout=std::move(next);
       };
       try{apply();}
       catch(const ReplayCheckpointNeeded&){
@@ -247,13 +271,19 @@ std::unique_ptr<DB> DB::open(const std::string& dir,const Options& requested) {
  if(wal_last<checkpoint_version)fail("WAL truncated before checkpoint boundary");
  if(torn&&ftruncate(s->fd,current_wal_offset(pos))<0)sysfail("truncate WAL tail");
  auto replay_end=std::chrono::steady_clock::now();s->recovery.wal_replay_us=std::chrono::duration_cast<std::chrono::microseconds>(replay_end-replay_start).count();
- if(!established) install_root(dir,s->time_window_ticks);
+ if(!established) install_root(dir,s->time_window_ticks,s->root_format);
  auto live=s->directory_view->flatten();
  cleanup_ingests(*s,live);
  cleanup_orphan_segment_files(dir,live);
  cleanup_orphan_watermarks(dir,s->checkpoint_version);
+ // A crash can leave the private manifest on either side of its file sync.
+ // Only MANIFEST participates in recovery. The directory lock is still held.
+ if (established) {
+  if (::unlink((dir + "/MANIFEST.tmp").c_str()) == 0) sync_directory(dir);
+  else if (errno != ENOENT) sysfail("remove abandoned temporary manifest");
+ }
  DB* owner=db.get();
- db->worker_=std::thread([owner]{auto state=owner->state_;for(;;){std::unique_lock<std::mutex> lock(state->mu);state->background_cv.wait(lock,[&]{return state->background_requested||state->background_stop;});if(state->background_stop)break;state->background_requested=false;lock.unlock();try{owner->checkpoint();std::lock_guard<std::mutex> guard(state->mu);if(state->background_error.rfind("checkpoint failed:",0)==0)state->background_error.clear();state->maintenance_cv.notify_all();}catch(const std::exception& e){std::lock_guard<std::mutex> guard(state->mu);state->background_error=std::string("checkpoint failed: ")+e.what();state->maintenance_cv.notify_all();}catch(...){std::lock_guard<std::mutex> guard(state->mu);state->background_error="checkpoint failed: unknown exception";state->maintenance_cv.notify_all();}}});
+ db->worker_=std::thread([owner]{auto state=owner->state_;for(;;){std::unique_lock<std::mutex> lock(state->mu);state->background_cv.wait(lock,[&]{return state->background_requested||state->background_stop;});if(state->background_stop)break;state->background_requested=false;lock.unlock();try{checkpoint_impl(state,true);std::lock_guard<std::mutex> guard(state->mu);if(state->background_error.rfind("checkpoint failed:",0)==0)state->background_error.clear();state->maintenance_cv.notify_all();}catch(const std::exception& e){std::lock_guard<std::mutex> guard(state->mu);state->background_error=std::string("checkpoint failed: ")+e.what();state->maintenance_cv.notify_all();}catch(...){std::lock_guard<std::mutex> guard(state->mu);state->background_error="checkpoint failed: unknown exception";state->maintenance_cv.notify_all();}}});
  db->compaction_worker_=std::thread([owner]{auto state=owner->state_;for(;;){std::unique_lock<std::mutex> lock(state->mu);state->compaction_cv.wait(lock,[&]{return state->compaction_requested||state->background_stop;});if(state->background_stop)break;state->compaction_requested=false;lock.unlock();try{owner->compact();std::lock_guard<std::mutex> guard(state->mu);if(state->background_error.rfind("compaction failed:",0)==0)state->background_error.clear();state->maintenance_cv.notify_all();}catch(const std::exception& e){std::lock_guard<std::mutex> guard(state->mu);state->background_error=std::string("compaction failed: ")+e.what();state->maintenance_cv.notify_all();}catch(...){std::lock_guard<std::mutex> guard(state->mu);state->background_error="compaction failed: unknown exception";state->maintenance_cv.notify_all();}}});
  bool flush_due=false,compaction_due=false;{
   auto& state=*db->state_;

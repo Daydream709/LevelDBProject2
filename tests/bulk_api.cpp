@@ -339,6 +339,8 @@ static void borrowed_columns(const fs::path& root, Options options) {
 }
 
 static void compact_borrowed_columns(const fs::path& root, Options options) {
+  // Keep all nine inputs in the same compaction window.
+  options.time_window_ticks = 1024;
   auto db = DB::open(root.string(), options);
   constexpr size_t width = 2600;
   std::vector<uint64_t> ids(width);

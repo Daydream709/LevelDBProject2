@@ -5,6 +5,54 @@
 #include <fcntl.h>
 #include <unistd.h>
 using namespace tsdb;
+
+// A bad leading block discovered by a parallel prefix read must close the
+// whole scan, and a retry must never consume a partially filled cache entry.
+void check_prefix_error(const std::filesystem::path& root) {
+ Options options;
+ options.background_maintenance=false;
+ options.time_window_ticks=10000;
+ auto db=DB::open(root.string(),options);
+ std::vector<uint64_t> ids;
+ std::vector<Point> data;
+ for(uint64_t id=1;id<=128;++id){
+  ids.push_back(id);
+  for(int t=0;t<32;++t)data.push_back({id,t,double(id+t)});
+ }
+ db->write_batch(data);
+ db->checkpoint();
+ std::filesystem::path file;
+ for(const auto& f:std::filesystem::directory_iterator(root))
+  if(f.path().filename().string().rfind("SEG7-",0)==0)file=f.path();
+ assert(!file.empty());
+ const auto id=std::stoull(file.filename().string().substr(5));
+ auto segment=load_segment(file.string(),id,ids.size(),std::make_shared<IndexBudget>());
+ SegmentEntry entry{};
+ assert(segment->find_disk_index(100,entry));
+ const auto offset=off_t(segment->read_block_index(entry.first_block).offset+4);
+ const int fd=::open(file.c_str(),O_RDWR|O_CLOEXEC);
+ uint8_t original;
+ const uint8_t invalid=2;
+ assert(fd>=0&&::pread(fd,&original,1,offset)==1);
+ assert(::pwrite(fd,&invalid,1,offset)==1);
+ bool failed=false;
+ Point point;
+ try{
+  auto scan=db->scan(ids,0,6);
+  while(scan->next(point)){}
+ }catch(const std::runtime_error& error){
+  failed=std::string(error.what()).find("invalid column encoding")!=std::string::npos;
+ }
+ assert(failed&&!db->metrics().active_queries&&!db->metrics().active_query_heads);
+ assert(::pwrite(fd,&original,1,offset)==1);
+ assert(::close(fd)==0);
+ auto scan=db->scan(ids,0,6);
+ for(int t=0;t<6;++t)
+  for(auto series:ids)
+   assert(scan->next(point)&&point.series_id==series&&point.timestamp==t&&point.value==double(series+t));
+ assert(!scan->next(point));
+}
+
 int main(){namespace fs=std::filesystem;using namespace tsdb::internal;auto root=fs::temp_directory_path()/("tsdb-query-prefix-exception-"+std::to_string(getpid()));Options o;o.background_maintenance=false;o.segment_block_cache_bytes=0;o.time_window_ticks=10000;
  {auto db=DB::open(root.string(),o);std::vector<Point> points;for(int t=0;t<600;++t){points.push_back({7,t,double(t)});points.push_back({8,t,1000+double(t)});}db->write_batch(points);db->checkpoint();}
  fs::path file;for(auto& entry:fs::directory_iterator(root))if(entry.path().filename().string().rfind("SEG7-",0)==0)file=entry.path();assert(!file.empty());
@@ -12,6 +60,9 @@ int main(){namespace fs=std::filesystem;using namespace tsdb::internal;auto root
  // Fail decoding the second series after the first has acquired its buffer.
  const auto offset=off_t(block.offset+4);
  auto db=DB::open(root.string(),o);int fd=::open(file.c_str(),O_RDWR|O_CLOEXEC);assert(fd>=0);
+ // Recovery reads indexes privately. Prime both shared index pages before
+ // comparing retained bytes across failures. The data cache is disabled.
+ {auto c=db->scan({7},0,1);Point point;assert(c->next(point));}
  uint8_t original;assert(::pread(fd,&original,1,offset)==1);
  const uint8_t invalid_encoding=2;
  assert(::pwrite(fd,&invalid_encoding,1,offset)==1);const auto before=db->metrics();
@@ -112,5 +163,6 @@ int main(){namespace fs=std::filesystem;using namespace tsdb::internal;auto root
  assert(::pwrite(fd,&original,1,bad_tile)==1);
  assert(::close(fd)==0);
  db.reset();
+ check_prefix_error(root/"prefix-error");
  fs::remove_all(root);
 }

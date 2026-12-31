@@ -31,11 +31,14 @@ struct Options {
   // Allow two overlapping generations. The pending flush byte limit and
   // the overall memory budget may require an earlier checkpoint.
   static constexpr size_t default_flush_points = 1048576;
-  size_t max_buffer_points = 3 * default_flush_points;
+  static constexpr size_t default_pending_flush_bytes = 224 * 1024 * 1024;
+  size_t max_buffer_points = 3600000;
   size_t flush_points = default_flush_points;
   size_t max_frozen_generations = 3;
-  size_t max_pending_flush_bytes = 192 * 1024 * 1024;
-  int64_t time_window_ticks = 1000000;
+  size_t max_pending_flush_bytes = default_pending_flush_bytes;
+  // Zero learns the partition width for new databases and reads the persisted
+  // policy on reopen. A positive value explicitly requests a fixed width.
+  int64_t time_window_ticks = 0;
   size_t segment_target_bytes = 16 * 1024 * 1024;
   size_t compaction_trigger_files = 8;
   size_t compaction_backpressure_files = 17;
@@ -46,7 +49,8 @@ struct Options {
   size_t max_active_query_heads = 1048576;
   size_t max_series = 1000000;
   size_t max_segment_index_entries = 8000000; // Deprecated; disk index entries are not capped.
-  size_t segment_block_cache_bytes = 16 * 1024 * 1024;
+  // Shared across cursors, allocated on demand and reclaimable by writers.
+  size_t segment_block_cache_bytes = 48 * 1024 * 1024;
   size_t segment_index_cache_bytes = 16 * 1024 * 1024;
   size_t high_watermark_cache_bytes = 16 * 1024 * 1024;
   bool group_commit = true;
@@ -158,6 +162,12 @@ struct Metrics {
   size_t frozen_generations;
   uint64_t write_backpressure_events;
   size_t time_windows;
+  bool adaptive_windows = false;
+  int64_t window_width_ticks = 0;
+  uint64_t estimated_step_ticks = 0;
+  size_t active_window_series = 0;
+  uint64_t window_adjustments = 0;
+  std::string window_adjustment_reason;
   uint64_t segment_bytes_written;
   uint64_t checkpoint_segment_read_requests;
   uint64_t checkpoint_segment_read_bytes;

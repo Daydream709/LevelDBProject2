@@ -23,6 +23,7 @@ class BulkSink {
 };
 
 struct BulkInput;
-BulkBuildStats build_bulk(DB::State&, BulkInput&, Version, BulkSink&);
+class WindowLayout;
+BulkBuildStats build_bulk(DB::State&, BulkInput&, Version, BulkSink&, WindowLayout*);
 
 } // namespace tsdb::internal

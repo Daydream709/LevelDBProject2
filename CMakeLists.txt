@@ -45,6 +45,7 @@ set(TSDB_CORE_SOURCES
   src/wal.cpp
   src/checkpoint.cpp
   src/segment.cpp
+  src/window_layout.cpp
   src/recovery.cpp
 )
 add_library(tsdb ${TSDB_CORE_SOURCES})
@@ -76,9 +77,11 @@ foreach(test_name IN ITEMS
   expiration_suffix_matrix_test
   checkpoint_blocks_test
   time_window_backend_test
+  adaptive_window_test
   window_snapshot_test
   query_cache_test
   write_profile_test
+  backpressure_accounting_test
   many_series_test
   query_mode_test
   query_budget_test
@@ -115,7 +118,7 @@ target_include_directories(tsdb_fault PUBLIC include)
 target_compile_definitions(tsdb_fault PRIVATE TSDB_FAULT_INJECTION)
 target_compile_options(tsdb_fault PRIVATE -Wall -Wextra)
 target_link_libraries(tsdb_fault PUBLIC pthread)
-foreach(fault_test IN ITEMS bulk_commit_test three_generations_test three_generations_crash_test three_generations_io_test three_generations_compaction_test multigeneration_candidate_io_test multigeneration_candidate_crash_test multigeneration_candidate_test pinned_generation_wakeup_test async_write_test wal_fault_test checkpoint_fault_test checkpoint_online_test backpressure_profile_test segment_pressure_profile_test checkpoint_compaction_concurrent_test checkpoint_concurrent_crash compaction_fault_test budget_test series_budget_test index_budget_test index_retry_test wal_rotate_test wal_stable_prefix_test levels_fault_test expiration_fault_test expiration_suffix_fault_test group_test group_fault_test slow_query_test commit_visibility_test pipeline_visibility_test pipeline_pressure_test pipeline_crash_test pipeline_barrier_test pipeline_snapshot_test shard_parallel_test storage_error_test)
+foreach(fault_test IN ITEMS bulk_commit_test three_generations_test three_generations_crash_test three_generations_io_test three_generations_compaction_test multigeneration_candidate_io_test multigeneration_candidate_crash_test multigeneration_candidate_test pinned_generation_wakeup_test async_write_test wal_fault_test checkpoint_fault_test flush_publish_test checkpoint_online_test backpressure_profile_test segment_pressure_profile_test checkpoint_compaction_concurrent_test checkpoint_concurrent_crash compaction_fault_test budget_test series_budget_test index_budget_test index_retry_test wal_rotate_test wal_stable_prefix_test levels_fault_test expiration_fault_test expiration_suffix_fault_test group_test group_fault_test slow_query_test commit_visibility_test pipeline_visibility_test pipeline_pressure_test pipeline_crash_test pipeline_barrier_test pipeline_snapshot_test shard_parallel_test storage_error_test)
   add_executable(tsdb_${fault_test} tests/${fault_test}.cpp)
   target_compile_definitions(tsdb_${fault_test} PRIVATE TSDB_FAULT_INJECTION)
   target_compile_options(tsdb_${fault_test} PRIVATE -UNDEBUG)
@@ -124,7 +127,7 @@ foreach(fault_test IN ITEMS bulk_commit_test three_generations_test three_genera
 endforeach()
 
 target_include_directories(tsdb_pipeline_pressure_test PRIVATE src)
-foreach(bulk_test IN ITEMS bulk_fd bulk_fault bulk_api bulk_handoff_test)
+foreach(bulk_test IN ITEMS bulk_fd bulk_fault bulk_api bulk_handoff_test adaptive_window_fault_test)
   add_executable(tsdb_${bulk_test} tests/${bulk_test}.cpp)
   target_compile_definitions(tsdb_${bulk_test} PRIVATE TSDB_FAULT_INJECTION)
   target_compile_options(tsdb_${bulk_test} PRIVATE -UNDEBUG)
@@ -195,6 +198,7 @@ target_link_libraries(tsdb_make_soak_fixture PRIVATE tsdb)
 add_executable(tsdb_tsbs_adapter bench/tsbs_adapter.cpp)
 target_link_libraries(tsdb_tsbs_adapter PRIVATE tsdb)
 add_executable(tsdb_longlong_generate bench/longlong_generate.cpp)
+add_executable(tsdb_iot_generate bench/iot_generate.cpp)
 
 add_executable(tsdb_tsbs_recovery bench/tsbs_recovery.cpp)
 target_link_libraries(tsdb_tsbs_recovery PRIVATE tsdb)

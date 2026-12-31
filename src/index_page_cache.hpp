@@ -80,7 +80,10 @@ class IndexPageCache {
  public:
  // A packed series lookup belongs to one immutable file. Compare the
  // entire sorted ID list. Entries with count zero represent absent IDs.
- static constexpr size_t pack_limit=256;
+ static constexpr size_t pack_limit=512;
+ bool can_pack(size_t n)const{
+  return n && n<=pack_limit && page_overhead+n*(sizeof(uint64_t)+sizeof(SegmentEntry))<=limit_/8;
+ }
  bool find_pack(uint64_t file,const std::vector<uint64_t>& ids,SegmentEntry* entries){
   if(ids.empty() || ids.size()>pack_limit)return false;
   const size_t n=ids.size(),key=n*sizeof(uint64_t);
@@ -108,7 +111,7 @@ class IndexPageCache {
   // Keep the complete ID key but omit absent entries in the payload.
   size_t hits=0;
   for(size_t i=0;i<ids.size();++i)hits+=entries[i].count!=0;
-  if(hits*(1+sizeof(SegmentEntry))<len-key){
+  if(ids.size()<=256 && hits*(1+sizeof(SegmentEntry))<len-key){
    uint8_t compact[pack_limit*(1+sizeof(SegmentEntry))];
    size_t pos=0;
    for(size_t i=0;i<ids.size();++i)if(entries[i].count){

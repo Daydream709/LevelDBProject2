@@ -25,6 +25,18 @@ int main(){
   assert(fails([&]{auto c=db->scan({1},0,2);Point p;while(c->next(p)){};}));
   assert(::pwrite(fd,&value,1,off_t(offset))==1);db.reset();
  }
+ // A valid, sorted watermark file can still disagree with a segment.
+ int water=::open((dir/"WATERMARK-1").c_str(),O_RDWR|O_CLOEXEC);
+ assert(water>=0);
+ for(auto offset:{24+8,24+16}){
+  uint8_t value=0;
+  assert(::pread(water,&value,1,offset)==1);
+  const uint8_t broken=offset==32?0:3;
+  assert(::pwrite(water,&broken,1,offset)==1);
+  assert(fails([&]{auto db=DB::open(dir.string(),o);}));
+  assert(::pwrite(water,&value,1,offset)==1);
+ }
+ assert(::close(water)==0);
  auto size=fs::file_size(segment);assert(::ftruncate(fd,off_t(size-1))==0);assert(fails([&]{auto db=DB::open(dir.string(),o);}));
  assert(::close(fd)==0);fs::remove_all(dir);
 }

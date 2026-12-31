@@ -168,23 +168,33 @@ int main() {
 
   // WAL rotation's real fsync failure occurs after the new manifest is
   // durable. Recovery must accept the old WAL prefix and retain all points.
-  create_fixture(root / "wal-rotate-fsync-eio", options);
-  db = DB::open((root / "wal-rotate-fsync-eio").string(), options);
-  db->write_batch({{1, 3, 13.0}, {2, 3, 23.0}});
-  assert(::setenv("TSDB_TEST_FSYNC_ERROR_AFTER", "5", 1) == 0);
-  failed = false;
-  try { db->checkpoint(); } catch (const std::exception&) { failed = true; }
-  assert(::unsetenv("TSDB_TEST_FSYNC_ERROR_AFTER") == 0);
-  assert(failed);
-  db.reset();
-  db = DB::open((root / "wal-rotate-fsync-eio").string(), options);
-  verify_through(*db, 3);
-  db->write_batch({{1, 4, 14.0}, {2, 4, 24.0}});
-  db->checkpoint();
-  db.reset();
-  db = DB::open((root / "wal-rotate-fsync-eio").string(), options);
-  verify_through(*db, 4);
-  db.reset();
+  // The index and its directory fence use other threads. On the caller
+  // the first three syncs cover the segment, manifest and manifest directory.
+  for (int step : {4, 5}) {
+    const auto path = root / (step == 4 ? "wal-rotate-fsync-eio" : "wal-rotate-dir-eio");
+    create_fixture(path, options);
+    db = DB::open(path.string(), options);
+    db->write_batch({{1, 3, 13.0}, {2, 3, 23.0}});
+    assert(::setenv("TSDB_TEST_FSYNC_ERROR_AFTER", std::to_string(step).c_str(), 1) == 0);
+    failed = false;
+    try {
+      db->checkpoint();
+    } catch (const std::exception& e) {
+      const auto target = step == 4 ? "sync rotated WAL" : "sync directory";
+      failed = std::string(e.what()).find(target) != std::string::npos;
+    }
+    assert(::unsetenv("TSDB_TEST_FSYNC_ERROR_AFTER") == 0);
+    assert(failed);
+    db.reset();
+    db = DB::open(path.string(), options);
+    verify_through(*db, 3);
+    db->write_batch({{1, 4, 14.0}, {2, 4, 24.0}});
+    db->checkpoint();
+    db.reset();
+    db = DB::open(path.string(), options);
+    verify_through(*db, 4);
+    db.reset();
+  }
 
   fs::remove_all(root);
 }

@@ -123,7 +123,7 @@ int main() {
   assert(fails([&] { auto corrupt = db->scan({1}, 0, 601); }));
   db.reset();
 
-  // Window width is part of database identity and must match on reopen.
+  // Omitted widths inherit the database identity. An explicit width must match.
   dir = root / "window-option";
   Options custom;
   custom.time_window_ticks = 10;
@@ -131,7 +131,11 @@ int main() {
   db->put({1, 1, 1});
   db->checkpoint();
   db.reset();
-  assert(fails([&] { auto wrong = DB::open(dir.string()); }));
+  db = DB::open(dir.string());
+  assert(!db->metrics().adaptive_windows && db->metrics().window_width_ticks == 10);
+  db.reset();
+  custom.time_window_ticks = 11;
+  assert(fails([&] { auto wrong = DB::open(dir.string(), custom); }));
   fs::remove_all(root);
   std::cout << "columnar segment blocks, flush counters, encoding bounds, and window option persistence passed\n";
 }

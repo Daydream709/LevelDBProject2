@@ -202,7 +202,7 @@ void read_size_option(const char* name, size_t& option) {
     throw std::runtime_error(std::string("invalid benchmark option: ") + name);
 }
 
-Options options_from_mib(uint64_t mib, bool longlong = false) {
+Options options_from_mib(uint64_t mib) {
   if (mib < 64 || mib > 3584)
     throw std::runtime_error("engine memory limit must be between 64 and 3584 MiB");
   Options options;
@@ -233,9 +233,11 @@ Options options_from_mib(uint64_t mib, bool longlong = false) {
     options.write_profiling = value == "1";
   }
   if (const char* pool=std::getenv("TSDB_REUSE_INSTALL_WORKERS")) {const std::string value(pool);if(value!="0"&&value!="1")throw std::runtime_error("invalid install worker setting");options.reuse_install_workers=value=="1";}
-  // TSBS timestamps are nanoseconds. A one-hour window avoids creating a
-  // separate window for each ten-second sample with the tick-based default.
-  if (longlong) options.time_window_ticks = 3600000000000LL;
+  size_t width = 0;
+  read_size_option("TSDB_BENCH_TIME_WINDOW_TICKS", width);
+  if (width > std::numeric_limits<int64_t>::max())
+    throw std::runtime_error("storage window exceeds int64 ticks");
+  options.time_window_ticks = static_cast<int64_t>(width);
   return options;
 }
 
@@ -405,7 +407,7 @@ int load(const std::string& input_path, const std::string& directory,
   std::ifstream input(input_path, std::ios::binary);
   if (!input) throw std::runtime_error("cannot open input: " + input_path);
 
-  const auto options = options_from_mib(memory_mib, sync || binary);
+  const auto options = options_from_mib(memory_mib);
   auto db = DB::open(directory, options);
   std::vector<Worker> workers(writer_count);
   std::vector<std::thread> threads;
@@ -628,6 +630,13 @@ int load(const std::string& input_path, const std::string& directory,
             << ",\"target_points_per_second\":" << target_rate
             << ",\"open_file_soft_limit\":" << []{ rlimit r{}; return getrlimit(RLIMIT_NOFILE, &r) ? 0ULL : static_cast<unsigned long long>(r.rlim_cur); }()
             << ",\"engine_memory_limit_mib\":" << memory_mib
+            << ",\"time_window_ticks\":" << options.time_window_ticks
+            << ",\"adaptive_windows\":" << (metrics.adaptive_windows ? "true" : "false")
+            << ",\"window_width_ticks\":" << metrics.window_width_ticks
+            << ",\"estimated_step_ticks\":" << metrics.estimated_step_ticks
+            << ",\"active_window_series\":" << metrics.active_window_series
+            << ",\"window_adjustments\":" << metrics.window_adjustments
+            << ",\"window_adjustment_reason\":" << std::quoted(metrics.window_adjustment_reason)
             << ",\"max_buffer_points\":" << options.max_buffer_points
             << ",\"flush_points\":" << tsdb::internal::effective_flush_points(options)
             << ",\"max_frozen_generations\":" << options.max_frozen_generations
@@ -710,7 +719,7 @@ int longlong_query_results(const std::string& directory, const std::vector<uint6
   for (auto id : ids)
     if (expected[id].count != expected_per_series)
       throw std::runtime_error("query source does not contain expected points per series");
-  auto db = DB::open(directory, options_from_mib(memory_mib, true));
+  auto db = DB::open(directory, options_from_mib(memory_mib));
   std::ofstream output(csv_path, std::ios::trunc);
   if (!output) throw std::runtime_error("cannot create query samples");
   output << "pass,kind,series_id,points,latency_ms,matched\n";

@@ -200,7 +200,9 @@ int main(int argc, char** argv) try {
     require(argc == 4, "usage: accept query DB once|repeat OR accept recover DB INPUT");
     Options options;
     options.max_memory_bytes = 384 * 1024 * 1024;
+#ifdef LEGACY_FIXED_WINDOWS
     options.time_window_ticks = 3600000000000LL;
+#endif
     std::cout << std::setprecision(12);
     if (std::string(argv[1]) == "query") {
         queries(argv[2], options, std::string(argv[3]) == "repeat");

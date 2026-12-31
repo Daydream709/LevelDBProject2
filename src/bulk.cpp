@@ -35,6 +35,7 @@ struct Reader {
 
 struct Transaction final : BulkSink {
  DB::State& state;
+ std::shared_ptr<WindowLayout> layout;
  std::unique_ptr<BulkOutput> output;
  std::shared_ptr<Ingest> ingest=std::make_shared<Ingest>();
  MemoryCharge staging;
@@ -58,7 +59,9 @@ struct Transaction final : BulkSink {
   if (!known && ++added > state.max_series - state.historical_series)
    fail("series limit exceeded");
  }
- explicit Transaction(DB::State& s,Version v):state(s),output(bulk_output(s)) {
+ Transaction(DB::State& s,Version v,const LayoutRef& base,WindowLayout* replay=nullptr)
+     :state(s),layout(base ? std::make_shared<WindowLayout>(*base) : nullptr),
+      output(bulk_output(s,{s.time_window_ticks,replay ? replay : layout.get()})) {
   ingest->version=v;
   ingest->charge.acquire(s.memory,512);
  }
@@ -85,6 +88,10 @@ struct Transaction final : BulkSink {
   rows[positions.at(id)].last=timestamp;
  }
  void block(int64_t window,uint64_t id,const SegmentBlock& meta,const uint8_t* data) override {
+  if(layout){
+   const auto bounds=layout->assign(meta.last);
+   if(bounds.start!=window||meta.first<window)fail("bulk block crosses time partition");
+  }
   last_window = window;
   output->block(window,id,meta,data);
  }
@@ -115,19 +122,23 @@ struct Transaction final : BulkSink {
   }
   state.historical_series+=added;
   state.pending_ingests.push_back(ingest);
+  if(layout)state.layout=layout;
   state.version=ingest->version;
   keep=true;
  }
  void encode(DB::State::CommitGroup& group) {
   const size_t size=prefix_bytes+output->files.size()*file_bytes+rows.size()*delta_bytes;
-  bool external=!pinned||size>bulk_inline_limit;
-  const size_t length=external?prefix_bytes:size;
+  const size_t extra=layout ? WindowEstimator::encoded_bytes : 0;
+  const bool external=!pinned||size>bulk_inline_limit-extra;
+  const size_t length=extra+(external?prefix_bytes:size);
   group.wal_bytes=wal_header_bytes+length;
   group.wal_memory.acquire(state.memory,group.wal_bytes+65536);
   auto& wal=group.wal;
   wal.resize(wal_header_bytes);
   wal.reserve(group.wal_bytes);
-  encode_wal_header(wal.data(),uint32_t(length),ingest->version,4);
+  encode_wal_header(wal.data(),uint32_t(length),ingest->version,
+                    4|(layout?WindowDecision::flag:0));
+  if(layout)layout->estimate.encode(wal);
   u32(wal,1);
   u32(wal,external?1:0);
   u64(wal,ingest->version);
@@ -141,7 +152,7 @@ struct Transaction final : BulkSink {
    ingest->descriptor=descriptor_path(state,ingest->version);
    temp=ingest->descriptor+".tmp";
    buffer.reserve(65536);
-   buffer.insert(buffer.end(),wal.begin()+wal_header_bytes,wal.end());
+   buffer.insert(buffer.end(),wal.begin()+wal_header_bytes+extra,wal.end());
    fd=::open(temp.c_str(),O_CREAT|O_EXCL|O_CLOEXEC|O_WRONLY,0644);
    if(fd<0)sysfail("create bulk descriptor");
   }
@@ -249,11 +260,13 @@ std::vector<WindowRef> DB::State::query_windows(int64_t first,int64_t last) cons
 
 Version DB::State::commit_bulk(BulkInput& source, bool sync, uint64_t wait_us, BulkTurn& turn) {
  Version next;
+ LayoutRef base;
  {
   std::lock_guard<std::mutex> lock(mu);
   if(failed||write_shutdown)fail("database unavailable for bulk commit");
   if(version==UINT64_MAX)fail("commit version exhausted");
   next = (turn.predecessor ? turn.predecessor : version) + 1;
+  base = turn.predecessor ? std::move(turn.predecessor_layout) : layout;
   ++queue_requests;
   queue_wait_microseconds+=wait_us;
   max_queue_wait_microseconds=std::max(max_queue_wait_microseconds,wait_us);
@@ -263,12 +276,16 @@ Version DB::State::commit_bulk(BulkInput& source, bool sync, uint64_t wait_us, B
  BulkBuildStats stats;
  bool overlap = false;
  for (;;) {
-  auto& tx = building.emplace(*this, next);
+  auto& tx = building.emplace(*this, next, base);
+  if (tx.layout) {
+   std::lock_guard<std::mutex> guard(mu);
+   window_feedback(*tx.layout);
+  }
   tx.defer_validation = turn.predecessor != 0;
   // Only replayable spans receive a predecessor. Keep the original input
   // intact until its tentative version is confirmed.
   BulkInput input = source;
-  stats = build_bulk(*this, input, next, tx);
+  stats = build_bulk(*this, input, next, tx, tx.layout.get());
   if (!stats.points) return next - 1;
   tx.ingest->points = stats.points;
   if (!turn.eligible) break;
@@ -282,10 +299,11 @@ Version DB::State::commit_bulk(BulkInput& source, bool sync, uint64_t wait_us, B
    {
     std::lock_guard<std::mutex> guard(mu);
     if (failed || write_shutdown) fail("database unavailable for bulk commit");
-    if (version != expected) {
+    if (version != expected || layout != base) {
      // No WAL frame was committed. The next emplace discards the private
      // files, then rebuilds once at the first available version.
      next = version + 1;
+     base = layout;
      continue;
     }
    }
@@ -307,6 +325,7 @@ Version DB::State::commit_bulk(BulkInput& source, bool sync, uint64_t wait_us, B
   if (available >= bulk_workspace_bytes && available - bulk_workspace_bytes >= bulk_workspace_bytes / 2) {
    std::lock_guard<std::mutex> guard(queue_mu);
    bulk_handoff = next;
+   bulk_handoff_layout = tx.layout;
    queue_cv.notify_all();
   }
  }
@@ -424,7 +443,7 @@ Version DB::State::commit_bulk(BulkInput& source, bool sync, uint64_t wait_us, B
  return next;
 }
 
-void DB::State::replay_bulk(Version ver,const std::vector<uint8_t>& payload) {
+void DB::State::replay_bulk(Version ver,const std::vector<uint8_t>& payload,WindowLayout* replay_layout) {
  const auto* p=payload.data();
  if(root_format<RootFormat::Bulk||ver!=version+1||payload.size()<prefix_bytes||get32(p)!=1||
     get32(p+4)>1||get64(p+8)!=ver)fail("invalid bulk reference");
@@ -434,7 +453,7 @@ void DB::State::replay_bulk(Version ver,const std::vector<uint8_t>& payload) {
     files>(INT64_MAX-prefix_bytes-series_count*delta_bytes)/file_bytes)
   fail("invalid bulk descriptor counts");
  const uint64_t length=prefix_bytes+files*file_bytes+series_count*delta_bytes;
- Transaction tx(*this,ver);
+ Transaction tx(*this,ver,nullptr,replay_layout);
  tx.keep=true; // Never remove committed files during a failed open.
  tx.ingest->points=points;
  std::unique_ptr<Reader> external;
@@ -463,11 +482,17 @@ void DB::State::replay_bulk(Version ver,const std::vector<uint8_t>& payload) {
   const auto* r=read(file_bytes);
   uint64_t id=get64(r);
   auto s=load_segment(segment_path(directory,id),id,max_series,index_budget);
-  if(id<=previous_id||s->window_id<previous_window||s->time_window_ticks!=time_window_ticks||
+  if(id<=previous_id||s->window_id<previous_window||s->adaptive!=bool(replay_layout)||
+     (!replay_layout&&s->time_window_ticks!=time_window_ticks)||
      s->window_id!=int64_t(get64(r+8))||s->file_bytes!=get64(r+16)||s->point_count!=get64(r+24)||
      s->min_version!=ver||s->max_version!=ver||s->min_timestamp!=int64_t(get64(r+32))||
      s->max_timestamp!=int64_t(get64(r+40))||s->point_count>points-total)
    fail("bulk segment reference mismatch");
+  if(replay_layout){
+   const auto bounds=replay_layout->assign(s->max_timestamp);
+   if(bounds.start!=s->window_id||bounds.width()!=s->time_window_ticks||
+      s->min_timestamp<bounds.start)fail("bulk time partition mismatch");
+  }
   total+=s->point_count;
   previous_id=id;
   previous_window=s->window_id;

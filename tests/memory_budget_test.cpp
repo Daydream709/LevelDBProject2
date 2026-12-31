@@ -31,12 +31,23 @@ int main(){
   assert(effective_flush_points(o)==32768);
  }
  auto root=fs::temp_directory_path()/("tsdb-memory-budget-"+std::to_string(getpid()));fs::remove_all(root);
- {
-  Options o;o.max_memory_bytes=16*1024;o.flush_points=1000;
-  auto db=DB::open((root/"admission").string(),o);
+ for(bool adaptive : {false,true}){
+  // Account for both the committed and private sampling state during a write.
+  Options o;o.max_memory_bytes=(adaptive?24:16)*1024;o.flush_points=1000;
+  if(!adaptive)o.time_window_ticks=1000000;
+  auto db=DB::open((root/(adaptive?"adaptive-admission":"admission")).string(),o);
+  const auto initial=db->metrics();
+  assert(initial.adaptive_windows==adaptive);
   std::vector<Point> too_many;for(int i=0;i<100;++i)too_many.push_back({1,i,double(i)});
   auto e=error([&]{db->write_batch(too_many);});assert(e.find("memory byte budget")!=std::string::npos);
-  assert(db->metrics().memory_used_bytes<=o.max_memory_bytes);
+  const auto retained=db->metrics().memory_used_bytes;
+  assert(retained<=o.max_memory_bytes);
+  for(int retry=0;retry<3;++retry){
+   assert(error([&]{db->write_batch(too_many);})==e);
+   const auto m=db->metrics();
+   assert(m.memory_used_bytes==retained&&m.window_adjustments==initial.window_adjustments);
+   assert(m.estimated_step_ticks==initial.estimated_step_ticks);
+  }
   assert(db->put({1,0,0})==1);
   std::vector<uint64_t> ids(100,1);e=error([&]{auto c=db->scan(ids,0,1);});assert(e.find("memory byte budget")!=std::string::npos);
   assert(db->metrics().active_queries==0&&db->metrics().memory_used_bytes<=o.max_memory_bytes);

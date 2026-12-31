@@ -9,7 +9,7 @@
 using namespace tsdb; namespace fs=std::filesystem;
 static void check(ScanCursor& c,const std::vector<Point>& want){Point p;for(const auto& expected:want){assert(c.next(p));assert(p.series_id==expected.series_id&&p.timestamp==expected.timestamp&&p.value==expected.value);}assert(!c.next(p));}
 int main(){
- auto dir=fs::temp_directory_path()/("tsdb-flat-index-"+std::to_string(getpid()));fs::remove_all(dir);Options o;o.background_maintenance=false;
+ auto dir=fs::temp_directory_path()/("tsdb-flat-index-"+std::to_string(getpid()));fs::remove_all(dir);Options o;o.background_maintenance=false;o.time_window_ticks=1000000;
  auto db=DB::open(dir.string(),o);const auto max=std::numeric_limits<uint64_t>::max();
  db->write_batch({{0,1,10},{2,1,20},{max,1,30}});db->checkpoint();
  {

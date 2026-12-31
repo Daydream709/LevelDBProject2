@@ -9,15 +9,20 @@ constexpr size_t dense_batch_points = 150000;
 constexpr size_t install_point_bytes = 48;
 constexpr size_t range_bytes = sizeof(InstallRange);
 
-// A large ordinary request commits alone. With room for two larger
-// generations, keep the target near half the buffer and align to a batch.
-// Preserve explicit targets and the denser policy for smaller buffers.
-size_t generation_target(size_t base, size_t capacity, size_t points) {
+// A request larger than half a commit group cannot share it with
+// another request of the same size. Align regular imports to complete
+// batches only when two half-window generations can coexist.
+size_t generation_target(const DB::State& state, size_t points, const WindowLayout* layout) {
+ const size_t base = state.flush_points;
+ const size_t capacity = state.budget->maximum;
  if (base != Options::default_flush_points) return base;
  if (capacity >= 3 * base) {
   const size_t target = base + base / 2;
-  if (points > max_group_points)
-   return (target / points) * points;
+  const auto aligned = layout ? layout->estimate.aligned_flush_points() : 0;
+  if (points > max_group_points / 2 && aligned && capacity >= 2 * aligned &&
+      state.max_pending_flush_bytes >= Options::default_pending_flush_bytes && aligned % points == 0)
+   return aligned;
+  if (points > max_group_points) return (target / points) * points;
   return target;
  }
  return points >= dense_batch_points ? base + base / 8 : base;
@@ -319,6 +324,7 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
   if (at_head && (queue_active == 0 || pipeline_follower || bulk_follower)) {
    if (bulk_follower) {
     turn.predecessor = bulk_handoff;
+    turn.predecessor_layout = std::move(bulk_handoff_layout);
     bulk_handoff = 0;
    }
    auto predecessor=single_sync_pipeline?std::move(pipeline_followup_completion):std::shared_ptr<CommitCompletion>{};
@@ -379,7 +385,7 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
    lock.lock();
    // A builder that failed before validation still completes in FIFO order.
    if (turn.predecessor) queue_cv.wait(lock, [&] { return queue_active == 1; });
-   if (turn.eligible) bulk_handoff = 0;
+   if (turn.eligible) { bulk_handoff = 0; bulk_handoff_layout.reset(); }
    if(trace_sampled){event.id=trace_id;event.requests=count;event.points=points_in_group;event.elapsed_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-trace_start).count());for(size_t i=0;i<count;++i)event.failures+=bool(selected[i]->error);std::lock_guard<std::mutex> profile_lock(write_profile_mu);try{if(write_profile.trace_groups.size()<WriteProfileMetrics::trace_capacity)write_profile.trace_groups.push_back(event);else ++write_profile.trace_groups_dropped;}catch(const std::bad_alloc&){++write_profile.trace_groups_dropped;}}
    for(size_t i=0;i<count;++i)selected[i]->done=true;
    --queue_active;if(!queue_active){pipeline_admission_ready=false;if(single_sync_pipeline)pipeline_followup_completion=selected[0]->release_signal.completion;}queue_cv.notify_all();
@@ -398,22 +404,35 @@ Version DB::State::submit(uint8_t type,const Point* points,size_t point_count,in
 // The first flush is the calibration sample. Slow writers pass immediately.
 void DB::State::pace_compact_write(std::unique_lock<std::mutex>& lock, const Request& head,
                                    WriteTraceGroup* trace) {
- if (!head.compact || head.sync || head.error || single_sync_pipeline ||
-     !checkpoint_running || frozen.empty() || !completed_flushes) return;
+ if (!head.compact || head.sync || head.error || single_sync_pipeline || frozen.empty()) return;
  const auto used = series->points.load(std::memory_order_relaxed);
  const auto pinned = budget->points.load(std::memory_order_relaxed) - used;
  const auto available = budget->maximum - pinned;
- if (!used || head.point_count > available || used > available - head.point_count) return;
- const auto slots = available / head.point_count;
- const double progress = double(used) / (slots * head.point_count);
- const auto average_us = std::min<uint64_t>(250000, flush_microseconds / completed_flushes);
- const auto deadline = flush_started + std::chrono::microseconds(uint64_t(average_us * progress * 1.1));
+ if (head.point_count > available || used > available - head.point_count) return;
+
+ // If a commit passes the worker before it captures an aligned generation,
+ // checkpoint also freezes that new batch. Keep the next generation empty
+ // for a bounded handoff, then fall back to normal admission on a slow worker.
  const auto start = std::chrono::steady_clock::now();
- if (deadline <= start) return;
- // Limit a single delay to one batch interval or 3 ms on a stalled SSD.
- const auto cap = std::chrono::microseconds(std::min<uint64_t>(3000, average_us / slots));
+ auto deadline = start;
+ if (!used) {
+  if (!layout || adopting_through == version || flush_points != Options::default_flush_points) return;
+  const auto target = layout->estimate.aligned_flush_points();
+  if (!target || frozen.back()->points.load(std::memory_order_relaxed) != target) return;
+  deadline += std::chrono::microseconds(3000);
+ } else {
+  if (!checkpoint_running || !completed_flushes) return;
+  const auto slots = available / head.point_count;
+  const double progress = double(used) / (slots * head.point_count);
+  const auto average_us = std::min<uint64_t>(250000, flush_microseconds / completed_flushes);
+  const auto due = flush_started + std::chrono::microseconds(uint64_t(average_us * progress * 1.1));
+  if (due <= start) return;
+  const auto cap = std::chrono::microseconds(std::min<uint64_t>(3000, average_us / slots));
+  deadline = std::min(due, start + cap);
+ }
  ++write_backpressure_events;
- maintenance_cv.wait_until(lock, std::min(deadline, start + cap), [&] {
+ maintenance_cv.wait_until(lock, deadline, [&] {
+  if (!used && adopting_through == version) return true;
   return frozen.empty() || failed || write_shutdown;
  });
  if (write_shutdown) fail("database is closing");
@@ -428,6 +447,26 @@ void DB::State::pace_compact_write(std::unique_lock<std::mutex>& lock, const Req
   record_write_stage(&WriteProfileMetrics::backpressure_wait, event.duration_us);
   if (trace) trace->backpressure_us += event.duration_us;
  }
+}
+
+void DB::State::window_feedback(WindowLayout& next) const {
+ // The newest window may still be filling. Observe only completed neighbours,
+ // without scanning unrelated historical files on every admission.
+ const auto& windows = directory_view->windows;
+ if (windows.size() < 2) return;
+ const auto& prior = *windows[windows.size() - 2];
+ if (prior.id <= next.estimate.feedback_key) return;
+ next.estimate.feedback_key = prior.id;
+ size_t points = 0, blocks = 0, covered = 0;
+ uint64_t rewritten = 0;
+ for (const auto& ref : prior.files) {
+  const auto& segment = *ref.segment;
+  points += segment.point_count;
+  blocks += segment.block_count;
+  if (segment.block_entry_bytes == Segment::summary_row) covered += segment.point_count;
+  if (ref.level) rewritten += segment.file_bytes;
+ }
+ next.estimate.feedback(prior.files.size(), points, blocks, covered, rewritten);
 }
 
 void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<CommitCompletion> predecessor,WriteTraceGroup* trace) noexcept {
@@ -541,20 +580,51 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
   };
   std::unordered_set<int64_t> affected_windows;
   bool compact_wal = false;
-  for (const auto& item : prepared) {
-   if (item.type != 1) continue;
+  if (layout && !prepared.empty()) {
+   const auto& base = commits_pending ? *pending_groups[commits_pending-1]->layout : *layout;
+   group.layout = std::make_shared<WindowLayout>(base);
+  }
+  for (auto& item : prepared) {
+   auto* next = group.layout.get();
    const auto& request = *item.request;
+   if (item.type == 2) {
+    if (next) next->expire(request.cutoff);
+    continue;
+   }
    compact_wal |= request.compact;
-   if (!background_maintenance) continue;
+   if (next) {
+    const WindowDecision previous(next->estimate);
+    window_feedback(*next);
+    for (const auto& entry : request.batch_series)
+     next->estimate.observe(entry.id, entry.first, entry.last, entry.payload_count, entry.step);
+    item.decision = next->decide(request.point_count, previous);
+   } else if (!background_maintenance) continue;
+
+   // For a single window, equal series endpoints imply the same high mark.
+   // A crossing needs the actual high mark of every intermediate partition.
+   const BatchSeries* previous = nullptr;
    for (const auto& entry : request.batch_series) {
-    const auto first = window_id(entry.first, time_window_ticks);
-    affected_windows.insert(first);
-    if (first != window_id(entry.last, time_window_ticks)) {
-     // The original input remains valid until this request completes.
-     for (size_t i = 0; i < request.point_count; ++i)
-      affected_windows.insert(window_id(request.points[i].timestamp, time_window_ticks));
-     break;
+    if (previous && entry.first == previous->first && entry.last == previous->last) continue;
+    previous = &entry;
+    if (next) {
+     const auto first = next->assign(entry.first);
+     if (background_maintenance) affected_windows.insert(first.start);
+     if (entry.first == entry.last) continue;
+     const auto last = next->assign(entry.last);
+     if (first.start == last.start) continue;
+    } else {
+     const auto first = window_id(entry.first,time_window_ticks);
+     affected_windows.insert(first);
+     if (first == window_id(entry.last,time_window_ticks)) continue;
     }
+    // A sparse series may skip arbitrary windows. Register only actual points.
+    for (size_t i = 0; i < request.point_count; ++i) {
+     const auto t = request.points[i].timestamp;
+     if (i && t == request.points[i-1].timestamp) continue;
+     const auto key = next ? next->assign(t).start : window_id(t,time_window_ticks);
+     if (background_maintenance) affected_windows.insert(key);
+    }
+    break;
    }
   }
   auto file_pressure=[&](){if(!background_maintenance)return false;for(auto window:affected_windows){size_t files=window_files(window);if(files>=compaction_backpressure_files)return true;}return false;};
@@ -582,7 +652,7 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
    if(pending_high.size()>std::numeric_limits<size_t>::max()/(memory_series_charge+WatermarkCache::entry_charge))staging=std::numeric_limits<size_t>::max();else add_estimate(pending_high.size()*(memory_series_charge+WatermarkCache::entry_charge));
    add_estimate(4096+sizeof(Series)+64+sizeof(CommitCompletion)+64);
    for(const auto& item:prepared)
-    add_estimate(2*(wal_header_bytes+(item.type==2?8:0)));
+    add_estimate(2*(wal_header_bytes+item.decision.size()+(item.type==2?8:0)));
    const size_t used=memory->used.load(std::memory_order_relaxed);
    if(used>memory->maximum||staging>memory->maximum-used){commit_cv.wait(lock,[&]{return failed||write_shutdown||predecessor->remaining==0;});if(write_shutdown)fail("database is closing");if(failed)fail("engine poisoned; reopen required");predecessor.reset();goto retry_pipeline_pressure;}
   }
@@ -612,7 +682,7 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
   }
   watermark_reserved=true;
   if(single_sync_pipeline){group.completion=std::make_shared<CommitCompletion>();group.completion->charge.acquire(memory,sizeof(CommitCompletion)+64);group.completion->remaining=count;for(size_t i=0;i<count;++i)requests[i]->release_signal.completion=group.completion;}
-  const size_t freeze_limit = generation_target(flush_points, budget->maximum, reserved_points);
+  const size_t freeze_limit = generation_target(*this, reserved_points, group.layout.get());
   bool freeze_after_commit = background_maintenance &&
       series->points.load(std::memory_order_relaxed) + reserved_points >= freeze_limit;
 #if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
@@ -659,7 +729,7 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
    for(size_t shard=0;shard<series_shards;++shard){if(shard_points[shard]>(std::numeric_limits<size_t>::max()-shard_series[shard]*memory_series_charge)/memory_point_charge)fail("buffer memory estimate overflow");storage_memory[shard].acquire(memory,shard_points[shard]*memory_point_charge+shard_series[shard]*memory_series_charge);}
    if(write_profiling)record_write_stage(&WriteProfileMetrics::storage_budget_reserve,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-reserve_storage_start).count()));
    for(const auto& item:prepared){
-    const size_t frame_bytes=wal_header_bytes+item.payload.size();
+    const size_t frame_bytes=wal_header_bytes+item.decision.size()+item.payload.size();
     if(frame_bytes>std::numeric_limits<size_t>::max()-wal_bytes)fail("WAL memory estimate overflow");
     wal_bytes+=frame_bytes;
    }
@@ -700,13 +770,13 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
   if(direct_wal){
    auto& item=prepared.front();
    auto& header=group.wal_header;
-   encode_wal_header(header.data(),uint32_t(item.payload.size()),item.version,item.frame_type());
-   group.wal_vectors[0]={header.data(),header.size()};
+   item.write_header(header.data());
+   group.wal_vectors[0]={header.data(),wal_header_bytes+item.decision.size()};
    group.wal_vectors[1]={item.payload.data(),item.payload.size()};
   }else for(const auto& item:prepared){
    const size_t begin=wal.size();
-   wal.resize(begin+wal_header_bytes);
-   encode_wal_header(wal.data()+begin,uint32_t(item.payload.size()),item.version,item.frame_type());
+   wal.resize(begin+wal_header_bytes+item.decision.size());
+   item.write_header(wal.data()+begin);
    wal.insert(wal.end(),item.payload.begin(),item.payload.end());
   }
   if(write_profiling)record_write_stage(&WriteProfileMetrics::wal_encode,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-wal_encode_start).count()));
@@ -785,6 +855,7 @@ void DB::State::process_group(Request** requests,size_t count,std::shared_ptr<Co
     auto publish_lock_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     lock.lock();if(write_profiling)record_write_stage(&WriteProfileMetrics::publish_lock_wait,uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-publish_lock_start).count()));auto publish_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     auto publish_high_start=write_profiling?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+    layout = group.layout;
     historical_series+=reserved_series;
     for(auto& item:prepared){
      if(item.type==1){for(const auto& entry:item.request->batch_series)high->publish_reserved(entry.id,entry.last,item.version);if(checkpoint_running)++write_transactions_during_checkpoint;if(compaction_running)++write_transactions_during_compaction;}

@@ -72,4 +72,40 @@ int main(){
  assert(success==1);assert(multi->metrics().active_query_heads==1);
  release=true;for(auto& t:threads)t.join();assert(multi->metrics().active_query_heads==0&&multi->metrics().active_queries==0);
  multi.reset();std::filesystem::remove_all(dir2);
+ // Packed projections include absent IDs, a gap and a one-point series.
+ // Each cursor pays for exactly the sources that intersect its range.
+ Options packed;
+ packed.background_maintenance=false;
+ packed.max_active_query_heads=10;
+ packed.time_window_ticks=1000;
+ auto cached=DB::open(dir2.string(),packed);
+ std::vector<Point> data;
+ std::vector<uint64_t> requested;
+ for(uint64_t id=0;id<500;++id){
+  requested.push_back(id);
+  if(id<8)for(int t=0;t<18;++t)data.push_back({id,t,double(t)});
+ }
+ data.push_back({8,5,55});
+ data.push_back({9,0,0});
+ data.push_back({9,25,25});
+ cached->write_batch(data);
+ cached->checkpoint();
+ for(int repeat=0;repeat<2;++repeat){
+  auto scan=cached->scan(requested,2,12);
+  assert(cached->metrics().active_query_heads==9);
+  auto last=cached->scan({0},0,1);
+  assert(cached->metrics().active_query_heads==10);
+  fails([&]{cached->aggregate(requested,0,15,5,Operation::Count);},"merge head capacity");
+  assert(cached->metrics().active_query_heads==10);
+  last->close();
+  scan->close();
+  auto count=cached->aggregate(requested,0,15,5,Operation::Count);
+  assert(cached->metrics().active_query_heads==10);
+  uint64_t total=0;
+  while(count->next(result))total+=result.count;
+  assert(total==122);
+  assert(!cached->metrics().active_query_heads);
+ }
+ cached.reset();
+ std::filesystem::remove_all(dir2);
 }

@@ -29,6 +29,7 @@ int count(DB& db){
 // the covered marker when upgrading the same WAL to segment references.
 void check_marker_upgrade(const std::filesystem::path& dir) {
  Options options;
+ options.time_window_ticks=1000000;
  options.background_maintenance=false;
  auto db=DB::open(dir.string(),options);
  assert(db->put({0,0,0})==1);

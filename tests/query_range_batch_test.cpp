@@ -48,7 +48,97 @@ void verify_sparse(const std::vector<uint64_t>& ids,DB& db,const std::vector<Poi
  for(auto kv:rows){auto a=kv.second;if(op==Operation::Avg)a.value/=a.count;assert(agg->next(out));assert(out.series_id==a.series_id&&out.bucket_start==a.bucket_start&&out.bucket_end==a.bucket_end&&out.count==a.count);if(op!=Operation::Count&&std::isnan(a.value))assert(std::isnan(out.value));else assert(bits(out.value)==bits(a.value));}assert(!agg->next(out));
  assert(db.metrics().active_queries==0&&db.metrics().active_query_heads==0);
 }
+
+// A clipped scan over synchronized series can warm many leading blocks at
+// once. Readers must never decode into each other's published cache entries.
+void check_short_prefix(const std::filesystem::path& path,int64_t window,int rows) {
+ Options options;
+ options.background_maintenance=false;
+ options.time_window_ticks=window;
+ options.segment_block_cache_bytes=4*1024*1024;
+ const auto end=10*rows;
+ auto db=DB::open(path.string(),options);
+ std::vector<Point> data;
+ std::vector<uint64_t> ids;
+ for(uint64_t id=0;id<256;++id){
+  ids.push_back(id);
+  for(int t=0;t<128;++t)data.push_back({id,10*t,double(id*1000+t)});
+ }
+ db->write_batch(data);
+ db->checkpoint();
+ Point point;
+ auto early=db->scan(ids,0,end);
+ assert(early->next(point)&&point.series_id==0&&point.timestamp==0);
+ early->close();
+
+ auto read=[&](ScanCursor& cursor){
+  Point p;
+  for(int t=0;t<rows;++t){
+   for(auto id:ids){
+    assert(cursor.next(p));
+    assert(p.series_id==id&&p.timestamp==10*t&&p.value==double(id*1000+t));
+   }
+  }
+  assert(!cursor.next(p));
+ };
+ auto first=db->scan(ids,0,end);
+ auto second=db->scan(ids,0,end);
+ db->expire_before(40);
+ std::thread other([&]{read(*first);});
+ read(*second);
+ other.join();
+ auto recent=db->scan(ids,0,end);
+ for(int t=4;t<rows;++t)
+  for(auto id:ids)
+   assert(recent->next(point)&&point.series_id==id&&point.timestamp==10*t&&point.value==double(id*1000+t));
+ assert(!recent->next(point));
+ assert(!db->metrics().active_queries&&!db->metrics().active_query_heads);
+}
+
 int main(){auto root=std::filesystem::temp_directory_path()/("tsdb-query-range-batch-"+std::to_string(getpid()));
+ check_short_prefix(root/"short-prefix",10000,6);
+ // Two complete windows and a clipped third exceed the shared cache.
+ // Race the readers through window changes after the cutoff advances.
+ check_short_prefix(root/"window-prefix",300,85);
+ // The smallest ID has a gap at the lower bound. A deferred seek must
+ // replay it behind the other tied sources, including an in-memory point.
+ for(size_t cache:{0u, 4u*1024*1024}){
+  Options o;
+  o.time_window_ticks=1000;
+  o.segment_block_cache_bytes=cache;
+  o.background_maintenance=false;
+  auto db=DB::open((root/("deferred-"+std::to_string(cache))).string(),o);
+  std::vector<Point> data;
+  std::vector<uint64_t> ids;
+  for(uint64_t id=0;id<24;++id){
+   ids.push_back(id);
+   data.push_back({id,0,-1.});
+   data.push_back({id,10+int64_t((23-id)%5),double(id)});
+   data.push_back({id,20,100.+id});
+  }
+  db->write_batch(data);
+  db->checkpoint();
+  db->put({24,10,24});
+  ids.push_back(24);
+  auto c=db->scan(ids,10,25);
+  db->expire_before(19);
+  db->checkpoint();
+  db->compact();
+  Point p;
+  for(int64_t t=10;t<=14;++t){
+   for(uint64_t id=0;id<24;++id)if(10+int64_t((23-id)%5)==t){
+    assert(c->next(p)&&p.timestamp==t&&p.series_id==id&&p.value==double(id));
+   }
+   if(t==10)assert(c->next(p)&&p.series_id==24&&p.timestamp==10&&p.value==24);
+  }
+  for(uint64_t id=0;id<24;++id)
+   assert(c->next(p)&&p.timestamp==20&&p.series_id==id&&p.value==100.+id);
+  assert(!c->next(p));
+  auto early=db->scan(ids,19,21);
+  assert(early->next(p)&&p.timestamp==20&&p.series_id==0&&p.value==100.);
+  early->close();
+  assert(!db->metrics().active_query_heads&&!db->metrics().active_queries);
+ }
  for(size_t cache:{size_t(0),size_t(8192),size_t(16*1024*1024)}){
   Options o;o.background_maintenance=false;o.segment_block_cache_bytes=cache;o.time_window_ticks=10000;auto db=DB::open((root/std::to_string(cache)).string(),o);std::vector<Point> model;
   uint64_t nanbits=0x7ff8000000000042ULL;double nan;std::memcpy(&nan,&nanbits,8);double vals[]={1e16,1,-1e16,3,-0.,0.,nan,std::numeric_limits<double>::infinity()};
